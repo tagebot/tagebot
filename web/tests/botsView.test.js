@@ -9,8 +9,15 @@ import { transform } from 'esbuild'
 
 test('robot controls open, submit only changed settings and register a webhook', async () => {
   const dom = new JSDOM('<div id="app"></div>', { url: 'https://admin.example.test/bots' })
-  for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'Event']) globalThis[key] = dom.window[key]
+  for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'Event', 'localStorage']) globalThis[key] = dom.window[key]
   const requests = []
+  let groupRefreshes = 0
+  let groupReloadFails = false
+  const groupStore = {
+    groups: [], currentGroupId: '', currentGroup: null,
+    async loadGroups() { groupRefreshes++; if (groupReloadFails) throw new Error('offline') },
+  }
+  globalThis.__botUiTestGroupStore = groupStore
   const bot = { id: 'bot-1', name: 'Original', mode: 'polling', is_active: true, webhook_url: '', username: 'test_bot', tg_bot_id: 123 }
   globalThis.__botUiTestApi = async (path, options = {}) => {
     requests.push({ path, options })
@@ -24,6 +31,7 @@ test('robot controls open, submit only changed settings and register a webhook',
   const script = compileScript(descriptor, { id: 'bots-test', inlineTemplate: true }).content
     .replace("from 'naive-ui'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../api/client'", "from './fixtures/bot-ui-stubs.mjs'")
+    .replace("from '../stores/group'", "from './fixtures/bot-ui-stubs.mjs'")
   const output = await transform(script, { loader: 'ts', format: 'esm' })
   const tmp = new URL(`./.bots-${randomUUID()}.mjs`, import.meta.url)
   await fs.writeFile(tmp, output.code)
@@ -64,6 +72,21 @@ test('robot controls open, submit only changed settings and register a webhook',
     await tick()
     const update = requests.find(x => x.path === '/api/bots/bot-1' && x.options.method === 'PUT')
     assert.deepEqual(JSON.parse(update.options.body), { name: 'Updated' })
+    button('删除').click()
+    await tick()
+    assert.equal(requests.some(x => x.path === '/api/bots/bot-1' && x.options.method === 'DELETE'), true)
+    assert.equal(groupRefreshes, 1)
+    groupStore.groups = [{ id: 'g1', bot_id: 'bot-1' }, { id: 'g2', bot_id: 'bot-2' }]
+    groupStore.currentGroupId = 'g1'
+    groupStore.currentGroup = groupStore.groups[0]
+    dom.window.localStorage.setItem('teleops_current_group_id', 'g1')
+    groupReloadFails = true
+    button('删除').click()
+    await tick()
+    assert.deepEqual(groupStore.groups, [{ id: 'g2', bot_id: 'bot-2' }])
+    assert.equal(groupStore.currentGroupId, '')
+    assert.equal(groupStore.currentGroup, null)
+    assert.equal(dom.window.localStorage.getItem('teleops_current_group_id'), null)
     button('检查接收状态').click()
     await tick()
     assert.match(document.querySelector('[role="dialog"]').textContent, /不一致/)
@@ -72,6 +95,7 @@ test('robot controls open, submit only changed settings and register a webhook',
     app?.unmount()
     await fs.unlink(tmp).catch(() => {})
     delete globalThis.__botUiTestApi
+    delete globalThis.__botUiTestGroupStore
     dom.window.close()
   }
 })

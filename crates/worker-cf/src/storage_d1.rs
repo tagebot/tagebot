@@ -751,14 +751,14 @@ impl StorageRepo for D1Storage {
     async fn list_groups(&self, bot_id: Option<&str>, owner_user_id: Option<&str>) -> AppResult<Vec<GroupRecord>> {
         let rows = match (bot_id, owner_user_id) {
             (Some(bid), Some(owner)) => d1_all!(self, isolation_queries::GROUPS_BY_BOT_AND_OWNER, vec![Self::jv_str(bid), Self::jv_str(owner)], GroupRow)?,
-            (Some(bid), None) => d1_all!(self, "SELECT * FROM groups WHERE bot_id = ? ORDER BY updated_at DESC", vec![Self::jv_str(bid)], GroupRow)?,
+            (Some(bid), None) => d1_all!(self, isolation_queries::GROUPS_BY_BOT, vec![Self::jv_str(bid)], GroupRow)?,
             (None, Some(owner)) => d1_all!(
                 self,
                 "SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = ? ORDER BY g.updated_at DESC",
                 vec![Self::jv_str(owner)],
                 GroupRow
             )?,
-            (None, None) => d1_all!(self, "SELECT * FROM groups ORDER BY updated_at DESC", vec![], GroupRow)?,
+            (None, None) => d1_all!(self, isolation_queries::GROUPS_ALL, vec![], GroupRow)?,
         };
         Ok(rows.into_iter().map(Into::into).collect())
     }

@@ -32,5 +32,6 @@ export const NSelect = defineComponent({
   setup(props, { emit }) { return () => h('select', { value: props.value, onChange: e => emit('update:value', e.target.value) }, props.options.map(o => h('option', { value: o.value }, o.label))) },
 })
 export const NSwitch = wrapper()
-export function useMessage() { return { success() {}, error() {} } }
+export function useMessage() { return { success() {}, error() {}, warning() {} } }
 export function apiFetch(...args) { return globalThis.__botUiTestApi(...args) }
+export function useGroupStore() { return globalThis.__botUiTestGroupStore }

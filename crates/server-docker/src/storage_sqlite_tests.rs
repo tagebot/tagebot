@@ -1,6 +1,36 @@
 use super::*;
 
 #[tokio::test]
+async fn deleted_bot_groups_are_hidden_but_history_is_preserved() {
+    let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(r#"
+        INSERT INTO bots(id,owner_user_id,name,token_encrypted,webhook_secret,created_at,updated_at) VALUES
+          ('old','owner','old','x','x',1,1), ('other','owner','other','x','x',1,1);
+        INSERT INTO groups(id,bot_id,tg_chat_id,created_at,updated_at) VALUES
+          ('old-group','old',-10,1,1), ('other-group','other',-11,1,1);
+        INSERT INTO group_members(id,group_id,tg_user_id,points,joined_at,updated_at) VALUES
+          ('old-member','old-group',20,123,1,1), ('other-member','other-group',21,4,1,1);
+        INSERT INTO points_ledger(id,group_id,tg_user_id,delta,balance_after,source,created_at)
+          VALUES ('old-ledger','old-group',20,123,123,'test',1);
+        INSERT INTO lotteries(id,bot_id,group_id,tg_chat_id,title,prize,status,created_at)
+          VALUES ('old-lottery','old','old-group',-10,'test','test','active',1);
+        INSERT INTO pending_verifications(id,bot_id,group_id,tg_chat_id,tg_user_id,expected_answer,expires_at,status,created_at)
+          VALUES ('old-verification','old','old-group',-10,20,'x',10,'pending',1);
+    "#).execute(&db).await.unwrap();
+    let repo = SqliteStorage { pool: db };
+    repo.delete_bot("old").await.unwrap();
+    assert!(repo.list_groups(Some("old"), None).await.unwrap().is_empty());
+    assert_eq!(repo.list_groups(None, None).await.unwrap().iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), vec!["other-group"]);
+    assert_eq!(repo.list_groups(None, Some("owner")).await.unwrap().len(),1);
+    let stats = repo.get_dashboard_stats(None).await.unwrap();
+    assert_eq!((stats.total_groups, stats.total_members, stats.total_points_issued, stats.active_lotteries, stats.pending_verifications), (1,1,4,0,0));
+    let retained: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM points_ledger WHERE id='old-ledger'").fetch_one(&repo.pool).await.unwrap();
+    assert_eq!(retained, 1);
+    assert_eq!(repo.get_member("old-group",20).await.unwrap().unwrap().points,123);
+}
+
+#[tokio::test]
 async fn migration_preserves_group_data_is_idempotent_and_refuses_collisions() {
     let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();

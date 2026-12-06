@@ -15,6 +15,48 @@ async fn fixture() -> (Arc<PostgresStorage>, String) {
 
 #[tokio::test]
 #[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn deleted_bot_is_excluded_from_global_groups_and_dashboard() {
+    let url = std::env::var("TELEOPS_TEST_POSTGRES_URL").unwrap();
+    let admin = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+    // Isolate global counts from the other tests running in parallel.
+    let schema = format!("teleops_delete_test_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\"")).execute(&admin).await.unwrap();
+    let selected_schema = schema.clone();
+    let pool = PgPoolOptions::new().max_connections(3).after_connect(move |conn, _| {
+        let query = format!("SET search_path TO \"{selected_schema}\"");
+        Box::pin(async move { sqlx::query(&query).execute(conn).await?; Ok(()) })
+    }).connect(&url).await.unwrap();
+    crate::postgres_migrations::migrate(&pool).await.unwrap();
+    sqlx::raw_sql(r#"
+        INSERT INTO bots(id,owner_user_id,name,token_encrypted,webhook_secret,created_at,updated_at) VALUES
+          ('old','owner','old','x','x',1,1), ('other','owner','other','x','x',1,1);
+        INSERT INTO groups(id,bot_id,tg_chat_id,created_at,updated_at) VALUES
+          ('old-group','old',-10,1,1), ('other-group','other',-11,1,1);
+        INSERT INTO group_members(id,group_id,tg_user_id,points,joined_at,updated_at) VALUES
+          ('old-member','old-group',20,123,1,1), ('other-member','other-group',21,4,1,1);
+        INSERT INTO points_ledger(id,group_id,tg_user_id,delta,balance_after,source,created_at)
+          VALUES ('old-ledger','old-group',20,123,123,'test',1);
+        INSERT INTO lotteries(id,bot_id,group_id,tg_chat_id,title,prize,status,created_at)
+          VALUES ('old-lottery','old','old-group',-10,'test','test','active',1);
+        INSERT INTO pending_verifications(id,bot_id,group_id,tg_chat_id,tg_user_id,expected_answer,expires_at,status,created_at)
+          VALUES ('old-verification','old','old-group',-10,20,'x',10,'pending',1);
+    "#).execute(&pool).await.unwrap();
+    let repo = PostgresStorage { pool };
+    repo.delete_bot("old").await.unwrap();
+    assert!(repo.list_groups(Some("old"), None).await.unwrap().is_empty());
+    assert_eq!(repo.list_groups(None,None).await.unwrap().iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),vec!["other-group"]);
+    let stats = repo.get_dashboard_stats(None).await.unwrap();
+    assert_eq!((stats.total_groups,stats.total_members,stats.total_points_issued,stats.active_lotteries,stats.pending_verifications),(1,1,4,0,0));
+    assert_eq!(repo.get_member("old-group",20).await.unwrap().unwrap().points,123);
+    let ledger: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM points_ledger WHERE id='old-ledger'").fetch_one(&repo.pool).await.unwrap();
+    assert_eq!(ledger,1);
+    repo.pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA \"{schema}\" CASCADE")).execute(&admin).await.unwrap();
+    admin.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn entities_settings_scope_and_bigint_ids() {
     let (repo, prefix) = fixture().await;
     let user = User {
@@ -122,8 +164,17 @@ async fn entities_settings_scope_and_bigint_ids() {
     assert_eq!(saved.id, group.id);
     assert_eq!(saved.chat_type, "supergroup");
     assert!(saved.settings.block_links);
+    let member_id = format!("{prefix}-member");
+    sqlx::query("INSERT INTO group_members(id,group_id,tg_user_id,points,joined_at,updated_at) VALUES($1,$2,42,123,1,1)")
+        .bind(&member_id).bind(&group.id).execute(&repo.pool).await.unwrap();
+    assert_eq!(repo.get_dashboard_stats(Some(&user.id)).await.unwrap().total_points_issued,123);
     repo.delete_bot(&bot.id).await.unwrap();
     assert!(repo.get_bot(&bot.id).await.unwrap().is_none());
+    assert!(repo.list_groups(Some(&bot.id),None).await.unwrap().is_empty());
+    assert!(!repo.list_groups(None,None).await.unwrap().iter().any(|g| g.id == group.id));
+    let stats = repo.get_dashboard_stats(Some(&user.id)).await.unwrap();
+    assert_eq!((stats.total_groups,stats.total_members,stats.total_points_issued),(0,0,0));
+    assert_eq!(repo.get_member(&group.id,42).await.unwrap().unwrap().points,123);
     repo.delete_user(&user.id).await.unwrap();
     assert!(repo.get_user_by_id(&user.id).await.unwrap().is_none());
 }

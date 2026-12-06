@@ -8,12 +8,16 @@ export const useGroupStore = defineStore('group', {
     currentGroup: null as any,
     loading: false,
     saving: false,
+    loadVersion: 0,
   }),
   actions: {
     async loadGroups() {
+      const version = ++this.loadVersion
       this.loading = true
       try {
         const res = await apiFetch('/api/groups')
+        // An older request may finish after a deletion-triggered refresh.
+        if (version !== this.loadVersion) return
         this.groups = res.groups || []
         if (this.groups.length > 0) {
           const exists = this.groups.some((g) => g.id === this.currentGroupId)
@@ -25,21 +29,34 @@ export const useGroupStore = defineStore('group', {
         } else {
           this.currentGroupId = ''
           this.currentGroup = null
+          localStorage.removeItem('teleops_current_group_id')
         }
       } finally {
-        this.loading = false
+        if (version === this.loadVersion) this.loading = false
       }
     },
     async selectGroup(groupId: string) {
       this.currentGroupId = groupId
-      localStorage.setItem('teleops_current_group_id', groupId)
+      this.currentGroup = null
       if (!groupId) {
-        this.currentGroup = null
+        localStorage.removeItem('teleops_current_group_id')
         return
       }
-      const res = await apiFetch(`/api/groups/${groupId}`)
-      this.currentGroup = res.group
-      this.ensureNestedDefaults()
+      localStorage.setItem('teleops_current_group_id', groupId)
+      try {
+        const res = await apiFetch(`/api/groups/${groupId}`)
+        // Ignore responses for a selection that has since been cleared or changed.
+        if (this.currentGroupId !== groupId) return
+        this.currentGroup = res.group
+        this.ensureNestedDefaults()
+      } catch (error) {
+        if (this.currentGroupId === groupId) {
+          this.currentGroupId = ''
+          this.currentGroup = null
+          localStorage.removeItem('teleops_current_group_id')
+        }
+        throw error
+      }
     },
     ensureNestedDefaults() {
       if (!this.currentGroup?.settings) return

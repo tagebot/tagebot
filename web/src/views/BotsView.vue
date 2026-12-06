@@ -5,8 +5,10 @@ import {
   NTag, NSpace, NEmpty, NAlert, useMessage
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
+import { useGroupStore } from '../stores/group'
 
 const message = useMessage()
+const groupStore = useGroupStore()
 const bots = ref<any[]>([])
 const showCreate = ref(false)
 const saving = ref(false)
@@ -203,9 +205,23 @@ async function registerWebhook() {
 
 async function deleteBot(id: string) {
   try {
+    const removedGroupIds = new Set(groupStore.groups.filter((g: any) => g.bot_id === id).map((g: any) => g.id))
     await apiFetch(`/api/bots/${id}`, { method: 'DELETE' })
     message.success('机器人已删除')
     await loadBots()
+    try {
+      await groupStore.loadGroups()
+    } catch {
+      // The deletion succeeded even if the subsequent reload fails. Never
+      // leave the removed bot's groups selectable from stale local state.
+      groupStore.groups = groupStore.groups.filter((g: any) => g.bot_id !== id)
+      if (removedGroupIds.has(groupStore.currentGroupId) || groupStore.currentGroup?.bot_id === id) {
+        groupStore.currentGroupId = ''
+        groupStore.currentGroup = null
+        localStorage.removeItem('teleops_current_group_id')
+      }
+      message.warning('机器人已删除，但群组列表刷新失败，请刷新页面重试')
+    }
   } catch (e: any) {
     message.error(e.message)
   }

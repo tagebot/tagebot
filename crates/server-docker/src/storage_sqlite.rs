@@ -568,7 +568,7 @@ impl StorageRepo for SqliteStorage {
                     .map_err(map_err)?
             }
             (Some(bid), None) => {
-                sqlx::query("SELECT * FROM groups WHERE bot_id = ? ORDER BY updated_at DESC")
+                sqlx::query("SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE g.bot_id = ? ORDER BY g.updated_at DESC")
                     .bind(bid)
                     .fetch_all(&self.pool)
                     .await
@@ -583,7 +583,7 @@ impl StorageRepo for SqliteStorage {
                 .await
                 .map_err(map_err)?
             }
-            (None, None) => sqlx::query("SELECT * FROM groups ORDER BY updated_at DESC")
+            (None, None) => sqlx::query("SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id ORDER BY g.updated_at DESC")
                 .fetch_all(&self.pool)
                 .await
                 .map_err(map_err)?,
@@ -2305,26 +2305,26 @@ impl StorageRepo for SqliteStorage {
             .fetch_one(&self.pool)
             .await
             .map_err(map_err)?;
-        let total_groups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups")
+        let total_groups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups g JOIN bots b ON g.bot_id = b.id")
             .fetch_one(&self.pool)
             .await
             .map_err(map_err)?;
-        let total_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_members")
+        let total_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_members m JOIN groups g ON m.group_id = g.id JOIN bots b ON g.bot_id = b.id")
             .fetch_one(&self.pool)
             .await
             .map_err(map_err)?;
         let total_points_issued: i64 =
-            sqlx::query_scalar("SELECT COALESCE(SUM(points), 0) FROM group_members")
+            sqlx::query_scalar("SELECT COALESCE(SUM(m.points), 0) FROM group_members m JOIN groups g ON m.group_id = g.id JOIN bots b ON g.bot_id = b.id")
                 .fetch_one(&self.pool)
                 .await
                 .map_err(map_err)?;
         let active_lotteries: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM lotteries WHERE status = 'active'")
+            sqlx::query_scalar("SELECT COUNT(*) FROM lotteries l JOIN bots b ON l.bot_id = b.id WHERE l.status = 'active'")
                 .fetch_one(&self.pool)
                 .await
                 .map_err(map_err)?;
         let pending_verifications: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pending_verifications WHERE status = 'pending'",
+            "SELECT COUNT(*) FROM pending_verifications v JOIN bots b ON v.bot_id = b.id WHERE v.status = 'pending'",
         )
         .fetch_one(&self.pool)
         .await

@@ -141,3 +141,15 @@ async fn dashboard_counts_exclude_other_tenants_and_keep_admin_totals() {
     assert_eq!(counts(&unknown), [0, 0, 0, 0, 0, 0, 0, 1]);
     assert_eq!(counts(&global), [3, 2, 3, 3, 108, 2, 2, 2]);
 }
+
+#[tokio::test]
+async fn deleting_bot_hides_its_groups_and_stats_but_keeps_history() {
+    let db = fixture().await;
+    sqlx::query("DELETE FROM bots WHERE id='a1'").execute(&db).await.unwrap();
+    assert!(sqlx::query(isolation_queries::GROUPS_BY_BOT).bind("a1").fetch_all(&db).await.unwrap().is_empty());
+    let groups = sqlx::query(isolation_queries::GROUPS_ALL).fetch_all(&db).await.unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(counts(&sqlx::query(isolation_queries::DASHBOARD_ALL).fetch_one(&db).await.unwrap()), [2,1,2,2,97,1,1,2]);
+    let points: i64 = sqlx::query_scalar("SELECT points FROM group_members WHERE id='ma'").fetch_one(&db).await.unwrap();
+    assert_eq!(points,11);
+}
