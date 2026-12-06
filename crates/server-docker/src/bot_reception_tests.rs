@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use axum::{extract::{Path, State}, Json};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use teleops_core::api::bots::{create_bot, set_webhook, sync_commands, update_bot, CreateBotReq, SetWebhookReq, UpdateBotReq};
+use teleops_core::api::bots::{create_bot, reception_status, set_webhook, sync_commands, sync_profile, update_bot, CreateBotReq, SetWebhookReq, UpdateBotReq};
 use teleops_core::api::middleware::AuthUser;
 use teleops_core::crypto::{encrypt_aes_gcm, JwtClaims};
 use teleops_core::error::{AppError, AppResult};
@@ -25,11 +25,108 @@ impl HttpClient for FakeTelegram {
         match method.as_str() {
             "getMe" => Ok(json!({"ok":true,"result":{"id":if url.contains("botfixture-token/") {99} else {42},"is_bot":true,"first_name":"Test","username":"testbot"}})),
             "getUpdates" => Ok(json!({"ok":true,"result":[]})),
+            "getWebhookInfo" => Ok(json!({"ok":true,"result":{"url":"https://example.invalid/api/webhook/bot","pending_update_count":3,"last_error_date":42,"last_error_message":"delivery failed","allowed_updates":["message","my_chat_member"]}})),
             "getChat" => Ok(json!({"ok":true,"result":{"id":-1000000000001_i64,"type":"supergroup","title":"Test","accent_color_id":0}})),
             _ => Ok(json!({"ok":true,"result":*self.succeed.lock().unwrap()})),
         }
     }
     async fn get_json(&self, _: &str) -> AppResult<Value> { Err(AppError::Telegram("unexpected request".into())) }
+}
+
+#[tokio::test]
+async fn reception_status_requires_owner_and_reports_telegram_delivery_state() {
+    let (state, http, path) = fixture().await;
+    let mut outsider = auth(); outsider.0.role = "tenant_admin".into(); outsider.0.sub = "other".into();
+    assert!(matches!(reception_status(State(state.clone()), outsider, Path("bot".into())).await, Err(AppError::Forbidden(_))));
+    assert!(!http.calls.lock().unwrap().iter().any(|(method,_)| method == "getWebhookInfo"));
+    let Json(result) = reception_status(State(state.clone()), auth(), Path("bot".into())).await.unwrap();
+    assert_eq!(result["mode"], "webhook");
+    assert_eq!(result["webhook_configured"], true);
+    assert_eq!(result["webhook_matches"], true);
+    assert_eq!(result["pending_update_count"], 3);
+    assert_eq!(result["last_error_message"], "delivery failed");
+    assert!(result.get("token").is_none() && result.get("webhook_url").is_none());
+    let mut bot = state.storage.get_bot("bot").await.unwrap().unwrap();
+    bot.mode = "polling".into();
+    state.storage.update_bot(&bot).await.unwrap();
+    let Json(polling) = reception_status(State(state.clone()), auth(), Path("bot".into())).await.unwrap();
+    assert_eq!(polling["webhook_matches"], false);
+    drop(state); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn invalid_webhook_addresses_are_rejected_before_contacting_telegram() {
+    let (state, http, path) = fixture().await;
+    for base in ["http://example.com", "https://localhost", "https://example.com:8080", "https://user@example.com", "https://example.com/?token=x"] {
+        let req = SetWebhookReq { public_base_url:Some(base.into()) };
+        assert!(matches!(set_webhook(State(state.clone()), auth(), Path("bot".into()), Json(req)).await, Err(AppError::BadRequest(_))), "{base}");
+    }
+    assert!(!http.calls.lock().unwrap().iter().any(|(method,_)| method == "setWebhook"));
+    drop(state); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn profile_sync_repairs_unverified_identity_and_rejects_duplicates() {
+    let (state, _http, path) = fixture().await;
+    let mut bot = state.storage.get_bot("bot").await.unwrap().unwrap();
+    bot.tg_bot_id = 0; bot.username.clear();
+    state.storage.update_bot(&bot).await.unwrap();
+    let mut outsider = auth(); outsider.0.role = "tenant_admin".into(); outsider.0.sub = "other".into();
+    assert!(matches!(sync_profile(State(state.clone()), outsider, Path("bot".into())).await, Err(AppError::Forbidden(_))));
+    let _ = sync_profile(State(state.clone()), auth(), Path("bot".into())).await.unwrap();
+    let refreshed = state.storage.get_bot("bot").await.unwrap().unwrap();
+    assert_eq!(refreshed.tg_bot_id, 42);
+    assert_eq!(refreshed.username, "testbot");
+    let mut duplicate = refreshed.clone(); duplicate.id = "second".into();
+    state.storage.create_bot(&duplicate).await.unwrap();
+    assert!(matches!(sync_profile(State(state.clone()), auth(), Path("bot".into())).await, Err(AppError::Conflict(_))));
+    drop(state); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn profile_sync_preserves_parallel_config_and_rejects_changed_token() {
+    use tokio::sync::Semaphore;
+    struct PausedTelegram { started: Semaphore, resume: Semaphore }
+    #[async_trait]
+    impl HttpClient for PausedTelegram {
+        async fn post_json(&self, url: &str, _: &Value) -> AppResult<Value> {
+            assert!(url.ends_with("/getMe"));
+            self.started.add_permits(1);
+            self.resume.acquire().await.unwrap().forget();
+            Ok(json!({"ok":true,"result":{"id":42,"is_bot":true,"first_name":"Test","username":"fresh_bot"}}))
+        }
+        async fn get_json(&self, _: &str) -> AppResult<Value> { Err(AppError::Telegram("unexpected request".into())) }
+    }
+    let (mut state, _http, path) = fixture().await;
+    let paused = Arc::new(PausedTelegram {started:Semaphore::new(0), resume:Semaphore::new(0)});
+    state.http = paused.clone();
+    let mut before = state.storage.get_bot("bot").await.unwrap().unwrap();
+    before.tg_bot_id = 0; before.username.clear();
+    state.storage.update_bot(&before).await.unwrap();
+    let request_state = state.clone();
+    let task = tokio::spawn(async move { sync_profile(State(request_state), auth(), Path("bot".into())).await });
+    paused.started.acquire().await.unwrap().forget();
+    let mut edit = state.storage.get_bot("bot").await.unwrap().unwrap();
+    edit.name = "edited name".into(); edit.mode = "polling".into(); edit.webhook_url.clear();
+    state.storage.update_bot(&edit).await.unwrap();
+    paused.resume.add_permits(1);
+    let _ = task.await.unwrap().unwrap();
+    let after = state.storage.get_bot("bot").await.unwrap().unwrap();
+    assert_eq!((after.name.as_str(), after.mode.as_str(), after.webhook_url.as_str()), ("edited name", "polling", ""));
+    assert_eq!((after.tg_bot_id, after.username.as_str()), (42, "fresh_bot"));
+
+    let request_state = state.clone();
+    let task = tokio::spawn(async move { sync_profile(State(request_state), auth(), Path("bot".into())).await });
+    paused.started.acquire().await.unwrap().forget();
+    let mut edit = state.storage.get_bot("bot").await.unwrap().unwrap();
+    edit.token_encrypted = encrypt_aes_gcm(&state.app_secret, "rotated-token").unwrap();
+    state.storage.update_bot(&edit).await.unwrap();
+    paused.resume.add_permits(1);
+    assert!(matches!(task.await.unwrap(), Err(AppError::Conflict(_))));
+    let after = state.storage.get_bot("bot").await.unwrap().unwrap();
+    assert_eq!(after.token_encrypted, edit.token_encrypted);
+    assert_eq!((after.tg_bot_id, after.username.as_str()), (42, "fresh_bot"));
+    drop(state); let _ = std::fs::remove_file(path);
 }
 
 fn auth() -> AuthUser { AuthUser(JwtClaims { sub:"owner".into(), username:"owner".into(), role:"super_admin".into(), exp:9999999999, iat:1, account_version:Some(1) }) }

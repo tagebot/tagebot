@@ -470,6 +470,14 @@ impl StorageRepo for SqliteStorage {
         Ok(())
     }
 
+    async fn set_bot_identity_if_unchanged(&self, id: &str, token_encrypted: &str, expected_tg_bot_id: i64, tg_bot_id: i64, username: &str, now: i64) -> AppResult<bool> {
+        let result = sqlx::query("UPDATE bots SET tg_bot_id=?, username=?, updated_at=CASE WHEN updated_at > ? THEN updated_at ELSE ? END WHERE id=? AND token_encrypted=? AND tg_bot_id=? AND NOT EXISTS (SELECT 1 FROM bots other WHERE other.tg_bot_id=? AND other.id<>?)")
+            .bind(tg_bot_id).bind(username).bind(now).bind(now).bind(id).bind(token_encrypted)
+            .bind(expected_tg_bot_id).bind(tg_bot_id).bind(id)
+            .execute(&self.pool).await.map_err(map_err)?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn delete_bot(&self, id: &str) -> AppResult<()> {
         sqlx::query("DELETE FROM bots WHERE id = ?")
             .bind(id)

@@ -29,6 +29,9 @@ pub trait StorageRepo: Send + Sync {
     async fn get_bot(&self, id: &str) -> AppResult<Option<BotRecord>>;
     async fn list_bots(&self, owner_user_id: Option<&str>) -> AppResult<Vec<BotRecord>>;
     async fn update_bot(&self, bot: &BotRecord) -> AppResult<()>;
+    /// Update only Telegram identity if the credential and previously observed
+    /// ID still match; leave concurrent reception configuration untouched.
+    async fn set_bot_identity_if_unchanged(&self, id: &str, token_encrypted: &str, expected_tg_bot_id: i64, tg_bot_id: i64, username: &str, now: i64) -> AppResult<bool>;
     async fn delete_bot(&self, id: &str) -> AppResult<()>;
 
     // --- Groups ---

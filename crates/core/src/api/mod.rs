@@ -43,6 +43,8 @@ pub fn build_api_router(state: AppState) -> Router {
             put(bots::update_bot).delete(bots::delete_bot),
         )
         .route("/api/bots/:id/webhook", post(bots::set_webhook))
+        .route("/api/bots/:id/reception-status", get(bots::reception_status))
+        .route("/api/bots/:id/sync-profile", post(bots::sync_profile))
         .route("/api/bots/:id/sync-commands", post(bots::sync_commands))
         .route("/api/bots/:id/sync-group", post(bot_group_sync::sync_group))
         // Groups, Filters & Broadcasts

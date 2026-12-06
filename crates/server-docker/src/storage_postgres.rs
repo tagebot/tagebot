@@ -365,6 +365,13 @@ impl StorageRepo for PostgresStorage {
         Ok(())
     }
 
+    async fn set_bot_identity_if_unchanged(&self, id: &str, token_encrypted: &str, expected_tg_bot_id: i64, tg_bot_id: i64, username: &str, now: i64) -> AppResult<bool> {
+        let result = sqlx::query("UPDATE bots SET tg_bot_id=$1, username=$2, updated_at=CASE WHEN updated_at > $3 THEN updated_at ELSE $3 END WHERE id=$4 AND token_encrypted=$5 AND tg_bot_id=$6 AND NOT EXISTS (SELECT 1 FROM bots other WHERE other.tg_bot_id=$1 AND other.id<>$4)")
+            .bind(tg_bot_id).bind(username).bind(now).bind(id).bind(token_encrypted).bind(expected_tg_bot_id)
+            .execute(&self.pool).await.map_err(map_err)?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn delete_bot(&self, id: &str) -> AppResult<()> {
         sqlx::query("DELETE FROM bots WHERE id = $1")
             .bind(id)

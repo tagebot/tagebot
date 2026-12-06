@@ -57,6 +57,10 @@ impl TelegramClient {
             .await
     }
 
+    pub async fn get_webhook_info(&self) -> AppResult<WebhookInfo> {
+        self.call("getWebhookInfo", json!({})).await
+    }
+
     pub async fn get_updates(&self, offset: i64, timeout: i64) -> AppResult<Vec<Update>> {
         self.call(
             "getUpdates",

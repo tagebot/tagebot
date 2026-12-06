@@ -244,6 +244,84 @@ pub struct SetWebhookReq {
     pub public_base_url: Option<String>,
 }
 
+fn webhook_base_url(raw: &str) -> AppResult<String> {
+    let base = raw.trim().trim_end_matches('/');
+    let uri: axum::http::Uri = base.parse().map_err(|_| AppError::BadRequest("Webhook 地址格式无效".into()))?;
+    let authority = uri.authority().ok_or_else(|| AppError::BadRequest("Webhook 需要公网 HTTPS 域名".into()))?;
+    if uri.scheme_str() != Some("https") || authority.host().is_empty()
+        || authority.as_str().contains('@') || base.contains('#')
+        || uri.path_and_query().and_then(|p| p.query()).is_some()
+    {
+        return Err(AppError::BadRequest("Webhook 需要不含账号、查询参数或片段的公网 HTTPS 地址".into()));
+    }
+    if authority.host().eq_ignore_ascii_case("localhost")
+        || authority.host() == "127.0.0.1" || authority.host() == "[::1]"
+    {
+        return Err(AppError::BadRequest("Telegram 无法访问本机地址，请填写公网 HTTPS 域名".into()));
+    }
+    if let Some(port) = authority.port_u16() {
+        if !matches!(port, 443 | 80 | 88 | 8443) {
+            return Err(AppError::BadRequest("Telegram Webhook 仅支持端口 443、80、88 或 8443".into()));
+        }
+    } else if authority.port().is_some() {
+        return Err(AppError::BadRequest("Webhook 端口无效".into()));
+    }
+    Ok(base.to_owned())
+}
+
+/// Returns Telegram's view of update delivery; this is not a poller-health check.
+pub async fn reception_status(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let bot = crate::api::middleware::ensure_bot_access(&state, &auth, &id).await?;
+    let info = state.tg_client(&bot)?.get_webhook_info().await?;
+    let configured = !info.url.is_empty();
+    let matches = if bot.mode == "polling" {
+        !configured
+    } else {
+        configured && !bot.webhook_url.is_empty() && info.url == bot.webhook_url
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "mode": bot.mode,
+        "webhook_configured": configured,
+        "webhook_matches": matches,
+        "pending_update_count": info.pending_update_count,
+        "last_error_date": info.last_error_date,
+        "last_error_message": info.last_error_message,
+        "allowed_updates": info.allowed_updates,
+    })))
+}
+
+/// Refresh the bot identity for old installations created without getMe.
+pub async fn sync_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let bot = crate::api::middleware::ensure_bot_access(&state, &auth, &id).await?;
+    let me = state.tg_client(&bot)?.get_me().await?;
+    if !me.is_bot || me.id <= 0 {
+        return Err(AppError::Telegram("Telegram 返回的机器人身份无效".into()));
+    }
+    if bot.tg_bot_id != 0 && bot.tg_bot_id != me.id {
+        return Err(AppError::Conflict("Token 与已保存的机器人身份不一致".into()));
+    }
+    if state.storage.list_bots(None).await?.iter().any(|other| other.id != bot.id && other.tg_bot_id == me.id) {
+        return Err(AppError::Conflict("该 Telegram 机器人已注册，请勿重复添加".into()));
+    }
+    let username = me.username.unwrap_or_default();
+    if !state.storage.set_bot_identity_if_unchanged(
+        &bot.id, &bot.token_encrypted, bot.tg_bot_id, me.id, &username, Utc::now().timestamp()
+    ).await? {
+        return Err(AppError::Conflict("机器人凭据或身份已变更，请刷新后重试".into()));
+    }
+    let bot = crate::api::middleware::ensure_bot_access(&state, &auth, &id).await?;
+    Ok(Json(json!({"ok":true,"bot":bot})))
+}
+
 pub async fn set_webhook(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -269,7 +347,8 @@ pub async fn set_webhook(
         ));
     }
 
-    let url = format!("{}/api/webhook/{}", base.trim_end_matches('/'), bot.id);
+    let base = webhook_base_url(&base)?;
+    let url = format!("{}/api/webhook/{}", base, bot.id);
     let tg = state.tg_client(&bot)?;
     reception_succeeded(tg.set_webhook(&url, &bot.webhook_secret).await?, "setting the webhook")?;
 

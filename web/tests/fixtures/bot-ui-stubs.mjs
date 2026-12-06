@@ -1,0 +1,36 @@
+import { defineComponent, h } from 'vue'
+
+const wrapper = (tag = 'div') => defineComponent({
+  inheritAttrs: false,
+  setup(_, { slots, attrs }) { return () => h(tag, attrs, slots.default?.()) },
+})
+export const NCard = wrapper()
+export const NSpace = wrapper()
+export const NTag = wrapper()
+export const NEmpty = wrapper()
+export const NAlert = wrapper()
+export const NForm = wrapper('form')
+export const NFormItem = wrapper('label')
+export const NButton = defineComponent({
+  inheritAttrs: false,
+  emits: ['click'],
+  setup(_, { slots, attrs, emit }) {
+    return () => h('button', { ...attrs, type: 'button', onClick: event => emit('click', event) }, slots.default?.())
+  },
+})
+export const NModal = defineComponent({
+  props: ['show', 'title'],
+  emits: ['update:show'],
+  setup(props, { slots }) { return () => props.show ? h('section', { role: 'dialog' }, [h('h2', props.title), slots.default?.()]) : null },
+})
+export const NInput = defineComponent({
+  props: ['value', 'placeholder', 'type'], emits: ['update:value'],
+  setup(props, { emit }) { return () => h('input', { value: props.value, placeholder: props.placeholder, type: props.type || 'text', onInput: e => emit('update:value', e.target.value) }) },
+})
+export const NSelect = defineComponent({
+  props: ['value', 'options'], emits: ['update:value'],
+  setup(props, { emit }) { return () => h('select', { value: props.value, onChange: e => emit('update:value', e.target.value) }, props.options.map(o => h('option', { value: o.value }, o.label))) },
+})
+export const NSwitch = wrapper()
+export function useMessage() { return { success() {}, error() {} } }
+export function apiFetch(...args) { return globalThis.__botUiTestApi(...args) }

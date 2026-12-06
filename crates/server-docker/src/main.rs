@@ -20,6 +20,8 @@ mod pg_accounting_tests;
 #[cfg(test)]
 mod bot_reception_tests;
 #[cfg(test)]
+mod checkin_engine_tests;
+#[cfg(test)]
 mod group_sync_tests;
 
 use crate::http_reqwest::ReqwestHttpClient;

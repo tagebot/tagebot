@@ -7,6 +7,16 @@ pub struct TgResponse<T> {
     pub description: Option<String>,
 }
 
+/// Delivery status reported by Telegram's getWebhookInfo method.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebhookInfo {
+    pub url: String,
+    pub pending_update_count: i64,
+    pub last_error_date: Option<i64>,
+    pub last_error_message: Option<String>,
+    pub allowed_updates: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Update {
     pub update_id: i64,

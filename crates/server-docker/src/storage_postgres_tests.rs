@@ -58,6 +58,9 @@ async fn entities_settings_scope_and_bigint_ids() {
         repo.get_bot(&bot.id).await.unwrap().unwrap().tg_bot_id,
         bot.tg_bot_id
     );
+    assert!(!repo.set_bot_identity_if_unchanged(&bot.id, "wrong-token", bot.tg_bot_id, bot.tg_bot_id, "changed_bot", 2).await.unwrap());
+    assert!(repo.set_bot_identity_if_unchanged(&bot.id, "fixture", bot.tg_bot_id, bot.tg_bot_id, "changed_bot", 2).await.unwrap());
+    assert_eq!(repo.get_bot(&bot.id).await.unwrap().unwrap().username, "changed_bot");
     let group = GroupRecord {
         id: format!("{prefix}-group"),
         bot_id: bot.id.clone(),

@@ -675,6 +675,15 @@ impl StorageRepo for D1Storage {
         Ok(())
     }
 
+    async fn set_bot_identity_if_unchanged(&self, id: &str, token_encrypted: &str, expected_tg_bot_id: i64, tg_bot_id: i64, username: &str, now: i64) -> AppResult<bool> {
+        let result = d1_exec!(self,
+            "UPDATE bots SET tg_bot_id=?, username=?, updated_at=CASE WHEN updated_at > ? THEN updated_at ELSE ? END WHERE id=? AND token_encrypted=? AND tg_bot_id=? AND NOT EXISTS (SELECT 1 FROM bots other WHERE other.tg_bot_id=? AND other.id<>?)",
+            vec![Self::jv_i64(tg_bot_id), Self::jv_str(username), Self::jv_i64(now), Self::jv_i64(now),
+                Self::jv_str(id), Self::jv_str(token_encrypted), Self::jv_i64(expected_tg_bot_id),
+                Self::jv_i64(tg_bot_id), Self::jv_str(id)])?;
+        Ok(result.meta().map_err(d1_err)?.and_then(|m| m.changes).unwrap_or(0) == 1)
+    }
+
     async fn delete_bot(&self, id: &str) -> AppResult<()> {
         d1_exec!(self, "DELETE FROM bots WHERE id = ?", vec![Self::jv_str(id)])?;
         Ok(())

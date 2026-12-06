@@ -1,4 +1,4 @@
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::{
     BotRecord, CheckinRecord, CustomButton, GroupMember, GroupRecord, PointsLedger, ScheduledJob,
 };
@@ -93,6 +93,46 @@ async fn schedule_auto_delete(
     let _ = state.storage.enqueue_job(&job).await;
 }
 
+// The database commit precedes Telegram delivery. Only retry a send on a
+// definite Telegram validation rejection; retrying an uncertain network error
+// could send two messages even though the first request actually succeeded.
+async fn send_checkin_result(
+    state: &AppState, bot: &BotRecord, group: &GroupRecord, tg: &TelegramClient,
+    msg: &Message, text: &str, markup: Option<InlineKeyboardMarkup>,
+    fallback: &str, delete_secs: i64,
+) {
+    let result = tg.send_message(group.tg_chat_id, text, Some("HTML"), markup,
+        Some(msg.message_id), msg.message_thread_id).await;
+    let result = match result {
+        Ok(sent) => Ok(sent),
+        Err(error) => {
+            tracing::warn!(bot_id = %bot.id, group_id = %group.id, error = %error,
+                "Telegram failed to deliver check-in result");
+            let invalid_payload = match &error {
+                AppError::Telegram(description) => {
+                    let s = description.to_ascii_lowercase();
+                    s.starts_with("bad request:") && (s.contains("can't parse entities") || s.contains("cannot parse entities")
+                        || s.contains("message text is empty")
+                        || s.contains("button_url_invalid") || s.contains("button_data_invalid")
+                        || s.contains("message to be replied not found")
+                        || s.contains("replied message not found"))
+                }
+                _ => false,
+            };
+            if !invalid_payload { return; }
+            // The rejected request was not sent. A plain text fallback without
+            // buttons or a reply target remains valid when a template, button,
+            // or the original message is invalid.
+            tg.send_message(group.tg_chat_id, fallback, None, None, None, msg.message_thread_id).await
+        }
+    };
+    match result {
+        Ok(sent) => schedule_auto_delete(state, &bot.id, group.tg_chat_id, sent.message_id, delete_secs).await,
+        Err(error) => tracing::warn!(bot_id = %bot.id, group_id = %group.id, error = %error,
+            "Telegram failed to deliver check-in fallback"),
+    }
+}
+
 pub async fn grant_points(
     state: &AppState,
     group_id: &str,
@@ -125,6 +165,11 @@ pub async fn handle_checkin(
     member: &mut GroupMember,
 ) -> AppResult<()> {
     if !group.settings.checkin_enabled {
+        if let Err(error) = tg.send_message(group.tg_chat_id, "本群尚未开启签到，请联系群管理员。", None, None,
+            Some(msg.message_id), msg.message_thread_id).await {
+            tracing::warn!(bot_id = %bot.id, group_id = %group.id, error = %error,
+                "Telegram failed to deliver disabled check-in notice");
+        }
         return Ok(());
     }
 
@@ -171,19 +216,8 @@ pub async fn handle_checkin(
             .replace("{rank}", member.rank_title())
             .replace("{date}", &today);
         let kb = build_markup(vec![], &group.settings.checkin_duplicate_buttons);
-        if let Ok(sent) = tg
-            .send_message(
-                group.tg_chat_id,
-                &text,
-                Some("HTML"),
-                kb,
-                Some(msg.message_id),
-                msg.message_thread_id,
-            )
-            .await
-        {
-            schedule_auto_delete(state, &bot.id, group.tg_chat_id, sent.message_id, delete_secs).await;
-        }
+        let fallback = format!("您今天已经签到，当前积分：{}。", member.points);
+        send_checkin_result(state, bot, group, tg, msg, &text, kb, &fallback, delete_secs).await;
         return Ok(());
     }
 
@@ -206,19 +240,8 @@ pub async fn handle_checkin(
         .replace("{date}", &today);
     let kb = build_markup(vec![], &group.settings.checkin_success_buttons);
 
-    if let Ok(sent) = tg
-        .send_message(
-            group.tg_chat_id,
-            &text,
-            Some("HTML"),
-            kb,
-            Some(msg.message_id),
-            msg.message_thread_id,
-        )
-        .await
-    {
-        schedule_auto_delete(state, &bot.id, group.tg_chat_id, sent.message_id, delete_secs).await;
-    }
+    let fallback = format!("签到成功，获得 {earned} 积分，当前积分：{}。", member.points);
+    send_checkin_result(state, bot, group, tg, msg, &text, kb, &fallback, delete_secs).await;
     Ok(())
 }
 

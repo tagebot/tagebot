@@ -2,7 +2,7 @@
 import { ref, onMounted } from 'vue'
 import {
   NCard, NButton, NModal, NForm, NFormItem, NInput, NSelect, NSwitch,
-  NTag, NSpace, NEmpty, useMessage
+  NTag, NSpace, NEmpty, NAlert, useMessage
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
 
@@ -22,6 +22,79 @@ const webhookModal = ref<{ show: boolean; botId: string; url: string }>({
   url: window.location.origin,
 })
 const groupSync = ref({ show: false, botId: '', chatId: '' })
+const webhookSaving = ref(false)
+const webhookError = ref('')
+const editing = ref(false)
+const editForm = ref({ botId: '', name: '', token: '', mode: 'polling', originalName: '', originalMode: 'polling', webhookUrl: '' })
+const editSaving = ref(false)
+const editError = ref('')
+const statusModal = ref(false)
+const statusLoading = ref(false)
+const statusError = ref('')
+const receptionStatus = ref<any>(null)
+
+function openWebhook(bot: any) {
+  // Browser globals are available in setup, not as implicit template bindings.
+  let url = window.location.protocol === 'https:' ? window.location.origin : ''
+  if (bot.webhook_url) {
+    url = bot.webhook_url.replace(/\/api\/webhook\/[^/]+\/?$/, '')
+  }
+  webhookError.value = ''
+  webhookModal.value = { show: true, botId: bot.id, url }
+}
+
+function openEdit(bot: any) {
+  editForm.value = { botId: bot.id, name: bot.name, token: '', mode: bot.mode,
+    originalName: bot.name, originalMode: bot.mode, webhookUrl: bot.webhook_url || '' }
+  editError.value = ''
+  editing.value = true
+}
+
+async function saveEdit() {
+  const f = editForm.value
+  editError.value = ''
+  if (!f.name.trim()) {
+    editError.value = '请输入机器人备注名称'
+    return
+  }
+  if (f.mode === 'webhook' && f.originalMode !== 'webhook' && !f.webhookUrl) {
+    editError.value = '请先使用“设置 Webhook”注册公网 HTTPS 地址，再切换到 Webhook 模式。'
+    return
+  }
+  const changes: Record<string, string> = {}
+  if (f.name.trim() !== f.originalName) changes.name = f.name.trim()
+  if (f.token.trim()) changes.token = f.token.trim()
+  if (f.mode !== f.originalMode) changes.mode = f.mode
+  if (Object.keys(changes).length === 0) {
+    editing.value = false
+    return
+  }
+  editSaving.value = true
+  try {
+    await apiFetch(`/api/bots/${f.botId}`, { method: 'PUT', body: JSON.stringify(changes) })
+    message.success('机器人配置已保存')
+    editing.value = false
+    await loadBots()
+  } catch (e: any) {
+    editError.value = e.message || '保存失败'
+  } finally {
+    editSaving.value = false
+  }
+}
+
+async function checkReception(botId: string) {
+  statusModal.value = true
+  statusLoading.value = true
+  statusError.value = ''
+  receptionStatus.value = null
+  try {
+    receptionStatus.value = await apiFetch(`/api/bots/${botId}/reception-status`)
+  } catch (e: any) {
+    statusError.value = e.message || '无法获取接收状态'
+  } finally {
+    statusLoading.value = false
+  }
+}
 
 async function loadBots() {
   try {
@@ -74,6 +147,16 @@ async function syncCommands(botId: string) {
   }
 }
 
+async function syncProfile(botId: string) {
+  try {
+    await apiFetch(`/api/bots/${botId}/sync-profile`, { method: 'POST' })
+    message.success('机器人身份已同步')
+    await loadBots()
+  } catch (e: any) {
+    message.error(e.message || '机器人身份同步失败')
+  }
+}
+
 async function syncGroup() {
   const chatId = groupSync.value.chatId.trim()
   if (!/^-\d+$/.test(chatId)) {
@@ -93,16 +176,28 @@ async function syncGroup() {
 }
 
 async function registerWebhook() {
+  webhookError.value = ''
+  const base = webhookModal.value.url.trim()
+  try {
+    const parsed = new URL(base)
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error()
+  } catch {
+    webhookError.value = '请输入有效的公网 HTTPS 地址，且不要包含账号、密码、查询参数或片段。'
+    return
+  }
+  webhookSaving.value = true
   try {
     const res = await apiFetch(`/api/bots/${webhookModal.value.botId}/webhook`, {
       method: 'POST',
-      body: JSON.stringify({ public_base_url: webhookModal.value.url }),
+      body: JSON.stringify({ public_base_url: base }),
     })
     message.success(`Webhook 已注册：${res.webhook_url}`)
     webhookModal.value.show = false
     await loadBots()
   } catch (e: any) {
-    message.error(e.message)
+    webhookError.value = e.message || 'Webhook 注册失败'
+  } finally {
+    webhookSaving.value = false
   }
 }
 
@@ -150,6 +245,7 @@ async function deleteBot(id: string) {
         </div>
 
         <NSpace>
+          <NButton size="small" @click="openEdit(bot)">编辑配置</NButton>
           <NButton size="small" @click="toggleActive(bot)">
             {{ bot.is_active ? '停用' : '启用' }}
           </NButton>
@@ -157,13 +253,15 @@ async function deleteBot(id: string) {
             size="small"
             type="info"
             secondary
-            @click="webhookModal = { show: true, botId: bot.id, url: window.location.origin }"
+            @click="openWebhook(bot)"
           >
             设置 Webhook
           </NButton>
           <NButton size="small" secondary @click="syncCommands(bot.id)">
             同步命令菜单
           </NButton>
+          <NButton size="small" secondary @click="syncProfile(bot.id)">同步机器人身份</NButton>
+          <NButton size="small" secondary @click="checkReception(bot.id)">检查接收状态</NButton>
           <NButton size="small" secondary @click="groupSync = { show: true, botId: bot.id, chatId: '' }">
             按群 ID 同步
           </NButton>
@@ -180,7 +278,7 @@ async function deleteBot(id: string) {
           <NInput v-model:value="form.name" placeholder="例如：官方主群运营助手" />
         </NFormItem>
         <NFormItem label="Bot Token（AES-256-GCM 加密存储）">
-          <NInput v-model:value="form.token" placeholder="123456:ABC-DEF1234..." />
+          <NInput v-model:value="form.token" type="password" show-password-on="click" placeholder="请输入 Bot Token" />
         </NFormItem>
         <NFormItem label="接收消息模式">
           <NSelect
@@ -198,13 +296,50 @@ async function deleteBot(id: string) {
       </NForm>
     </NModal>
 
+    <NModal v-model:show="editing" preset="card" title="编辑机器人配置" class="max-w-lg">
+      <NForm @submit.prevent="saveEdit">
+        <NAlert v-if="editError" type="error" class="mb-3">{{ editError }}</NAlert>
+        <NFormItem label="机器人备注名称">
+          <NInput v-model:value="editForm.name" placeholder="请输入备注名称" />
+        </NFormItem>
+        <NFormItem label="更换 Bot Token（留空表示不更换）">
+          <NInput v-model:value="editForm.token" type="password" show-password-on="click" placeholder="留空保持原 Token" />
+        </NFormItem>
+        <NFormItem label="接收消息模式">
+          <NSelect v-model:value="editForm.mode" :options="[
+            { label: 'Long Polling（Docker 局域网/无域名推荐）', value: 'polling' },
+            { label: 'Webhook（公网 HTTPS 推荐）', value: 'webhook' },
+          ]" />
+        </NFormItem>
+        <p class="mb-3 text-sm text-slate-500">切换到 Polling 会停用已有 Webhook；首次启用 Webhook 请使用“设置 Webhook”。</p>
+        <NButton type="primary" block :loading="editSaving" @click="saveEdit">保存配置</NButton>
+      </NForm>
+    </NModal>
+
     <NModal v-model:show="webhookModal.show" preset="card" title="注册 Telegram Webhook" class="max-w-lg">
       <NForm>
+        <NAlert v-if="webhookError" type="error" class="mb-3">{{ webhookError }}</NAlert>
+        <p class="mb-3 text-sm text-slate-500">填写 Telegram 可以从公网访问的 HTTPS 基础地址。注册成功后将切换为 Webhook 模式。</p>
         <NFormItem label="公网 HTTPS 域名">
           <NInput v-model:value="webhookModal.url" placeholder="https://bot.yourdomain.com" />
         </NFormItem>
-        <NButton type="primary" block @click="registerWebhook">立即注册 Webhook</NButton>
+        <NButton type="primary" block :loading="webhookSaving" @click="registerWebhook">立即注册 Webhook</NButton>
       </NForm>
+    </NModal>
+
+    <NModal v-model:show="statusModal" preset="card" title="机器人接收状态" class="max-w-lg">
+      <p v-if="statusLoading">正在向 Telegram 查询接收配置…</p>
+      <NAlert v-else-if="statusError" type="error">{{ statusError }}</NAlert>
+      <div v-else-if="receptionStatus" class="space-y-3 text-sm">
+        <NAlert :type="receptionStatus.webhook_matches ? 'success' : 'warning'">
+          {{ receptionStatus.webhook_matches ? 'Telegram 接收方式与后台配置一致' : 'Telegram 接收方式与后台配置不一致，请重新配置' }}
+        </NAlert>
+        <p>当前模式：{{ receptionStatus.mode === 'polling' ? 'Polling' : 'Webhook' }}</p>
+        <p>Telegram 待投递更新：{{ receptionStatus.pending_update_count }}</p>
+        <p v-if="receptionStatus.last_error_message">最近错误：{{ receptionStatus.last_error_message }}</p>
+        <p v-if="receptionStatus.last_error_date">错误时间：{{ new Date(receptionStatus.last_error_date * 1000).toLocaleString() }}</p>
+        <p class="text-slate-500">配置一致不代表服务进程在线或机器人能够收到群消息。</p>
+      </div>
     </NModal>
 
     <NModal v-model:show="groupSync.show" preset="card" title="同步已加入的群组" class="max-w-lg">
