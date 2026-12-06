@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NLayout, NLayoutSider, NLayoutHeader, NLayoutContent,
@@ -26,9 +26,21 @@ function collapseAll() {
   expandedKeys.value = []
 }
 
+let groupRefreshTimer: ReturnType<typeof setInterval> | undefined
+function refreshVisibleGroups() {
+  if (document.visibilityState === 'visible' && auth.isLoggedIn && !groupStore.loading) {
+    groupStore.loadGroups().catch(() => {})
+  }
+}
 onMounted(async () => {
+  groupRefreshTimer = setInterval(refreshVisibleGroups, 30_000)
+  document.addEventListener('visibilitychange', refreshVisibleGroups)
   await auth.fetchMe()
   await groupStore.loadGroups().catch(() => {})
+})
+onBeforeUnmount(() => {
+  if (groupRefreshTimer) clearInterval(groupRefreshTimer)
+  document.removeEventListener('visibilitychange', refreshVisibleGroups)
 })
 
 const menuOptions = computed(() => {

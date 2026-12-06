@@ -1148,20 +1148,20 @@ impl StorageRepo for D1Storage {
         Ok(())
     }
 
-    async fn list_points_ledger(&self, group_id: &str, tg_user_id: Option<i64>, limit: i64) -> AppResult<Vec<PointsLedger>> {
+    async fn list_points_ledger(&self, group_id: &str, tg_user_id: Option<i64>, limit: i64) -> AppResult<Vec<PointsLedgerRecord>> {
         if let Some(uid) = tg_user_id {
             d1_all!(
                 self,
-                "SELECT * FROM points_ledger WHERE group_id = ? AND tg_user_id = ? ORDER BY created_at DESC LIMIT ?",
+                "SELECT l.*, COALESCE(m.username, '') AS username, COALESCE(m.first_name, '') AS first_name, COALESCE(m.last_name, '') AS last_name FROM points_ledger l LEFT JOIN group_members m ON m.group_id = l.group_id AND m.tg_user_id = l.tg_user_id WHERE l.group_id = ? AND l.tg_user_id = ? ORDER BY l.created_at DESC LIMIT ?",
                 vec![Self::jv_str(group_id), Self::jv_i64(uid), Self::jv_i64(limit)],
-                PointsLedger
+                PointsLedgerRecord
             )
         } else {
             d1_all!(
                 self,
-                "SELECT * FROM points_ledger WHERE group_id = ? ORDER BY created_at DESC LIMIT ?",
+                "SELECT l.*, COALESCE(m.username, '') AS username, COALESCE(m.first_name, '') AS first_name, COALESCE(m.last_name, '') AS last_name FROM points_ledger l LEFT JOIN group_members m ON m.group_id = l.group_id AND m.tg_user_id = l.tg_user_id WHERE l.group_id = ? ORDER BY l.created_at DESC LIMIT ?",
                 vec![Self::jv_str(group_id), Self::jv_i64(limit)],
-                PointsLedger
+                PointsLedgerRecord
             )
         }
     }

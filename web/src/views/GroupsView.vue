@@ -225,6 +225,7 @@ async function sendBroadcast() {
             <NFormItem label="关键词触发额外奖励积分">
               <NInputNumber v-model:value="currentGroup.settings.keyword_points_amount" :min="0" />
             </NFormItem>
+            <p class="mb-3 text-sm text-slate-500">关键词奖励可单独开启，支持文字和媒体附文；与发言积分共用冷却和每日上限（上限为 0 时不发放），奖励直接到账，不自动发送群回复。</p>
             <NFormItem label="开启邀请裂变奖励">
               <NSwitch v-model:value="currentGroup.settings.referral_enabled" />
             </NFormItem>

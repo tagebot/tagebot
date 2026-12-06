@@ -1,6 +1,28 @@
 use super::*;
 
 #[tokio::test]
+async fn ledger_enriches_current_member_without_losing_or_crossing_groups() {
+    let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(r#"
+        INSERT INTO group_members(id,group_id,tg_user_id,username,first_name,last_name,joined_at,updated_at) VALUES
+          ('m1','g1',10,'alice','Alice','One',1,1),
+          ('m2','g2',10,'other','Other','Group',1,1),
+          ('m3','g2',11,'secret','Wrong','Group',1,1);
+        INSERT INTO points_ledger(id,group_id,tg_user_id,delta,balance_after,source,created_at) VALUES
+          ('a','g1',10,5,5,'checkin',2), ('b','g1',11,3,3,'test',1);
+    "#).execute(&db).await.unwrap();
+    let repo = SqliteStorage { pool: db };
+    let rows = repo.list_points_ledger("g1", None, 10).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((&rows[0].username[..], &rows[0].first_name[..], &rows[0].last_name[..]), ("alice", "Alice", "One"));
+    assert_eq!((&rows[1].username[..], &rows[1].first_name[..], &rows[1].last_name[..]), ("", "", ""));
+    let filtered = repo.list_points_ledger("g1", Some(10), 10).await.unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].username, "alice");
+}
+
+#[tokio::test]
 async fn deleted_bot_groups_are_hidden_but_history_is_preserved() {
     let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();

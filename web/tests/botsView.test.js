@@ -21,6 +21,7 @@ test('robot controls open, submit only changed settings and register a webhook',
   const bot = { id: 'bot-1', name: 'Original', mode: 'polling', is_active: true, webhook_url: '', username: 'test_bot', tg_bot_id: 123 }
   globalThis.__botUiTestApi = async (path, options = {}) => {
     requests.push({ path, options })
+    if (path === '/api/bots' && options.method === 'POST') return { ok: true, webhook_setup: 'failed' }
     if (path === '/api/bots') return { bots: [bot] }
     if (path.endsWith('/reception-status')) return { mode: 'polling', webhook_matches: false, pending_update_count: 3, last_error_message: 'conflict' }
     if (path.endsWith('/webhook')) return { webhook_url: 'https://admin.example.test/api/webhook/bot-1' }
@@ -72,6 +73,21 @@ test('robot controls open, submit only changed settings and register a webhook',
     await tick()
     const update = requests.find(x => x.path === '/api/bots/bot-1' && x.options.method === 'PUT')
     assert.deepEqual(JSON.parse(update.options.body), { name: 'Updated' })
+    button('+ 添加机器人').click()
+    await tick()
+    const createDialog = document.querySelector('[role="dialog"]')
+    const mode = createDialog.querySelector('select')
+    mode.value = 'webhook'
+    mode.dispatchEvent(new Event('change', { bubbles: true }))
+    await tick()
+    const publicUrl = [...createDialog.querySelectorAll('input')].find(el => el.placeholder.includes('PUBLIC_URL'))
+    assert.equal(publicUrl.value, 'https://admin.example.test')
+    button('保存机器人').click()
+    await tick()
+    assert.match(document.body.textContent, /机器人已添加，但 Webhook 自动注册未能确认/)
+    const create = requests.find(x => x.path === '/api/bots' && x.options.method === 'POST')
+    assert.equal(JSON.parse(create.options.body).public_base_url, 'https://admin.example.test')
+    assert.ok(button('设置 Webhook'))
     button('删除').click()
     await tick()
     assert.equal(requests.some(x => x.path === '/api/bots/bot-1' && x.options.method === 'DELETE'), true)

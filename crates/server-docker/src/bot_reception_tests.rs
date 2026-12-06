@@ -181,9 +181,59 @@ async fn telegram_false_never_reports_webhook_or_commands_as_success() {
 }
 
 #[tokio::test]
+async fn webhook_creation_registers_after_persisting_and_reports_partial_failure() {
+    let (state, http, path) = fixture().await;
+    let req = || CreateBotReq { name:"Other".into(), token:"fixture-token".into(), mode:"webhook".into(), skip_verify:false, public_base_url:Some("https://new.example.invalid".into()) };
+    // A failed registration leaves an accessible bot for a safe manual retry.
+    let Json(result) = create_bot(State(state.clone()), auth(), Json(req())).await.unwrap();
+    assert_eq!(result["webhook_setup"], "failed");
+    let id = result["bot"]["id"].as_str().unwrap().to_owned();
+    assert!(state.storage.get_bot(&id).await.unwrap().unwrap().webhook_url.is_empty());
+    *http.succeed.lock().unwrap() = true;
+    let Json(retry) = set_webhook(State(state.clone()), auth(), Path(id.clone()), Json(SetWebhookReq { public_base_url:Some("https://new.example.invalid".into()) })).await.unwrap();
+    assert_eq!(retry["webhook_url"], format!("https://new.example.invalid/api/webhook/{id}"));
+    assert_eq!(state.storage.get_bot(&id).await.unwrap().unwrap().mode, "webhook");
+    drop(state); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn webhook_creation_validates_url_and_registers_without_losing_pending_updates() {
+    let (state, http, path) = fixture().await;
+    *http.succeed.lock().unwrap() = true;
+    let mut request = CreateBotReq { name:"Other".into(), token:"fixture-token".into(), mode:"webhook".into(), skip_verify:false, public_base_url:Some("http://localhost".into()) };
+    assert!(matches!(create_bot(State(state.clone()), auth(), Json(request)).await, Err(AppError::BadRequest(_))));
+    assert_eq!(state.storage.list_bots(None).await.unwrap().len(), 1);
+    assert!(!http.calls.lock().unwrap().iter().any(|(method,_)| method == "setWebhook"));
+    request = CreateBotReq { name:"Other".into(), token:"fixture-token".into(), mode:"webhook".into(), skip_verify:false, public_base_url:None };
+    let Json(result) = create_bot(State(state.clone()), auth(), Json(request)).await.unwrap();
+    assert_eq!(result["webhook_setup"], "registered");
+    let id = result["bot"]["id"].as_str().unwrap();
+    assert_eq!(result["bot"]["webhook_url"], format!("https://example.invalid/api/webhook/{id}"));
+    let calls = http.calls.lock().unwrap();
+    let payload = &calls.iter().find(|(method,_)| method == "setWebhook").unwrap().1;
+    assert!(payload["drop_pending_updates"].is_null() || payload["drop_pending_updates"] == false);
+    assert!(payload["allowed_updates"].as_array().unwrap().iter().any(|item| item == "my_chat_member"));
+    drop(calls); drop(state); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn webhook_creation_without_public_url_or_in_offline_mode_never_calls_telegram_registration() {
+    let (mut state, http, path) = fixture().await;
+    state.public_url.clear();
+    let request = CreateBotReq { name:"Other".into(), token:"fixture-token".into(), mode:"webhook".into(), skip_verify:false, public_base_url:None };
+    let Json(result) = create_bot(State(state.clone()), auth(), Json(request)).await.unwrap();
+    assert_eq!(result["webhook_setup"], "missing_url");
+    let request = CreateBotReq { name:"Offline".into(), token:"offline".into(), mode:"webhook".into(), skip_verify:true, public_base_url:Some("https://example.invalid".into()) };
+    let Json(result) = create_bot(State(state.clone()), auth(), Json(request)).await.unwrap();
+    assert_eq!(result["webhook_setup"], "skipped");
+    assert!(!http.calls.lock().unwrap().iter().any(|(method,_)| method == "setWebhook"));
+    drop(state); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn adding_a_polling_bot_disables_an_existing_webhook_or_fails() {
     let (state, http, path) = fixture().await;
-    let req = || CreateBotReq { name:"Other".into(), token:"fixture-token".into(), mode:"polling".into(), skip_verify:false };
+    let req = || CreateBotReq { name:"Other".into(), token:"fixture-token".into(), mode:"polling".into(), skip_verify:false, public_base_url:None };
     assert!(create_bot(State(state.clone()), auth(), Json(req())).await.is_err());
     assert_eq!(state.storage.list_bots(None).await.unwrap().len(), 1);
     *http.succeed.lock().unwrap() = true;
@@ -197,7 +247,7 @@ async fn adding_a_polling_bot_disables_an_existing_webhook_or_fails() {
 async fn duplicate_bot_is_rejected_before_touching_telegram_webhook() {
     let (state, http, path) = fixture().await;
     *http.succeed.lock().unwrap() = true;
-    let request = CreateBotReq { name:"Duplicate".into(), token:"same-token".into(), mode:"polling".into(), skip_verify:false };
+    let request = CreateBotReq { name:"Duplicate".into(), token:"same-token".into(), mode:"polling".into(), skip_verify:false, public_base_url:None };
     assert!(matches!(create_bot(State(state.clone()), auth(), Json(request)).await, Err(AppError::Conflict(_))));
     assert_eq!(state.storage.list_bots(None).await.unwrap().len(), 1);
     assert!(!http.calls.lock().unwrap().iter().any(|(method,_)| method == "deleteWebhook"));

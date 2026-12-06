@@ -106,7 +106,7 @@ pub trait StorageRepo: Send + Sync {
         &self, entry: &PointsLedger, local_day: &str, cooldown_secs: i64, daily_cap: i64,
     ) -> AppResult<GroupMember>;
     async fn add_points_ledger(&self, entry: &PointsLedger) -> AppResult<()>;
-    async fn list_points_ledger(&self, group_id: &str, tg_user_id: Option<i64>, limit: i64) -> AppResult<Vec<PointsLedger>>;
+    async fn list_points_ledger(&self, group_id: &str, tg_user_id: Option<i64>, limit: i64) -> AppResult<Vec<PointsLedgerRecord>>;
     async fn upsert_referral(&self, r: &ReferralLog) -> AppResult<()>;
     async fn get_pending_referral(&self, group_id: &str, invitee_tg_id: i64) -> AppResult<Option<ReferralLog>>;
     async fn mark_referral_rewarded(&self, id: &str, reward_points: i64) -> AppResult<()>;

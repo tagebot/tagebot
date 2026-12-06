@@ -1216,9 +1216,9 @@ impl StorageRepo for SqliteStorage {
         Ok(())
     }
 
-    async fn list_points_ledger(&self, group_id: &str, tg_user_id: Option<i64>, limit: i64) -> AppResult<Vec<PointsLedger>> {
+    async fn list_points_ledger(&self, group_id: &str, tg_user_id: Option<i64>, limit: i64) -> AppResult<Vec<PointsLedgerRecord>> {
         let rows = if let Some(uid) = tg_user_id {
-            sqlx::query("SELECT * FROM points_ledger WHERE group_id = ? AND tg_user_id = ? ORDER BY created_at DESC LIMIT ?")
+            sqlx::query("SELECT l.*, COALESCE(m.username, '') AS username, COALESCE(m.first_name, '') AS first_name, COALESCE(m.last_name, '') AS last_name FROM points_ledger l LEFT JOIN group_members m ON m.group_id = l.group_id AND m.tg_user_id = l.tg_user_id WHERE l.group_id = ? AND l.tg_user_id = ? ORDER BY l.created_at DESC LIMIT ?")
                 .bind(group_id)
                 .bind(uid)
                 .bind(limit)
@@ -1226,7 +1226,7 @@ impl StorageRepo for SqliteStorage {
                 .await
                 .map_err(map_err)?
         } else {
-            sqlx::query("SELECT * FROM points_ledger WHERE group_id = ? ORDER BY created_at DESC LIMIT ?")
+            sqlx::query("SELECT l.*, COALESCE(m.username, '') AS username, COALESCE(m.first_name, '') AS first_name, COALESCE(m.last_name, '') AS last_name FROM points_ledger l LEFT JOIN group_members m ON m.group_id = l.group_id AND m.tg_user_id = l.tg_user_id WHERE l.group_id = ? ORDER BY l.created_at DESC LIMIT ?")
                 .bind(group_id)
                 .bind(limit)
                 .fetch_all(&self.pool)
@@ -1235,7 +1235,7 @@ impl StorageRepo for SqliteStorage {
         };
         Ok(rows
             .iter()
-            .map(|r| PointsLedger {
+            .map(|r| PointsLedgerRecord {
                 id: r.get("id"),
                 group_id: r.get("group_id"),
                 tg_user_id: r.get("tg_user_id"),
@@ -1244,6 +1244,9 @@ impl StorageRepo for SqliteStorage {
                 source: r.get("source"),
                 remark: r.get("remark"),
                 created_at: r.get("created_at"),
+                username: r.get("username"),
+                first_name: r.get("first_name"),
+                last_name: r.get("last_name"),
             })
             .collect())
     }

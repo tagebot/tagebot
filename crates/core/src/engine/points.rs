@@ -96,18 +96,18 @@ async fn schedule_auto_delete(
 // The database commit precedes Telegram delivery. Only retry a send on a
 // definite Telegram validation rejection; retrying an uncertain network error
 // could send two messages even though the first request actually succeeded.
-async fn send_checkin_result(
+async fn send_checkin_response(
     state: &AppState, bot: &BotRecord, group: &GroupRecord, tg: &TelegramClient,
     msg: &Message, text: &str, markup: Option<InlineKeyboardMarkup>,
-    fallback: &str, delete_secs: i64,
+    fallback: &str, delete_secs: i64, operation: &str,
 ) {
     let result = tg.send_message(group.tg_chat_id, text, Some("HTML"), markup,
         Some(msg.message_id), msg.message_thread_id).await;
     let result = match result {
         Ok(sent) => Ok(sent),
         Err(error) => {
-            tracing::warn!(bot_id = %bot.id, group_id = %group.id, error = %error,
-                "Telegram failed to deliver check-in result");
+            tracing::warn!(bot_id = %bot.id, group_id = %group.id, operation, error = %error,
+                "Telegram failed to deliver check-in response");
             let invalid_payload = match &error {
                 AppError::Telegram(description) => {
                     let s = description.to_ascii_lowercase();
@@ -128,7 +128,7 @@ async fn send_checkin_result(
     };
     match result {
         Ok(sent) => schedule_auto_delete(state, &bot.id, group.tg_chat_id, sent.message_id, delete_secs).await,
-        Err(error) => tracing::warn!(bot_id = %bot.id, group_id = %group.id, error = %error,
+        Err(error) => tracing::warn!(bot_id = %bot.id, group_id = %group.id, operation, error = %error,
             "Telegram failed to deliver check-in fallback"),
     }
 }
@@ -217,7 +217,7 @@ pub async fn handle_checkin(
             .replace("{date}", &today);
         let kb = build_markup(vec![], &group.settings.checkin_duplicate_buttons);
         let fallback = format!("您今天已经签到，当前积分：{}。", member.points);
-        send_checkin_result(state, bot, group, tg, msg, &text, kb, &fallback, delete_secs).await;
+        send_checkin_response(state, bot, group, tg, msg, &text, kb, &fallback, delete_secs, "duplicate").await;
         return Ok(());
     }
 
@@ -241,7 +241,7 @@ pub async fn handle_checkin(
     let kb = build_markup(vec![], &group.settings.checkin_success_buttons);
 
     let fallback = format!("签到成功，获得 {earned} 积分，当前积分：{}。", member.points);
-    send_checkin_result(state, bot, group, tg, msg, &text, kb, &fallback, delete_secs).await;
+    send_checkin_response(state, bot, group, tg, msg, &text, kb, &fallback, delete_secs, "checkin").await;
     Ok(())
 }
 
@@ -346,19 +346,8 @@ pub async fn handle_checkin_rank(
     }
 
     let (text, kb) = render_checkin_rank_page(state, group, 1).await?;
-    if let Ok(sent) = tg
-        .send_message(
-            group.tg_chat_id,
-            &text,
-            Some("HTML"),
-            kb,
-            Some(msg.message_id),
-            msg.message_thread_id,
-        )
-        .await
-    {
-        schedule_auto_delete(state, &bot.id, group.tg_chat_id, sent.message_id, delete_secs).await;
-    }
+    send_checkin_response(state, bot, group, tg, msg, &text, kb,
+        "签到排行暂时无法显示，请稍后重试或联系管理员。", delete_secs, "rank").await;
     Ok(())
 }
 
@@ -487,19 +476,8 @@ pub async fn handle_checkin_calendar(
             .replace("{points}", &member.points.to_string())
     };
 
-    if let Ok(sent) = tg
-        .send_message(
-            group.tg_chat_id,
-            &text,
-            Some("HTML"),
-            kb,
-            Some(msg.message_id),
-            msg.message_thread_id,
-        )
-        .await
-    {
-        schedule_auto_delete(state, &bot.id, group.tg_chat_id, sent.message_id, delete_secs).await;
-    }
+    send_checkin_response(state, bot, group, tg, msg, &text, kb,
+        "签到日历暂时无法显示，请稍后重试或联系管理员。", delete_secs, "calendar").await;
     Ok(())
 }
 
@@ -685,41 +663,42 @@ pub fn recompute_streak(desc_dates: &[String], today_str: &str) -> i64 {
     streak.max(1)
 }
 
+/// Match keywords in either text or media captions, independent of whether
+/// ordinary message points are enabled. Commands are handled separately.
+pub fn matches_keyword_reward(group: &GroupRecord, text: &str) -> bool {
+    if !group.settings.keyword_points_enabled || group.settings.keyword_points_amount <= 0 {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    group.settings.keyword_points_list.split(|c| c == ',' || c == '，')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .any(|kw| lower.contains(&kw))
+}
+
 pub async fn maybe_award_message_points(
     state: &AppState,
     group: &GroupRecord,
     member: &mut GroupMember,
     text: &str,
     message_id: i64,
+    valid_ordinary_message: bool,
 ) -> AppResult<()> {
     let now = Utc::now().timestamp();
     let (today, _) = group_today_date(group.settings.timezone_offset_hours);
-    let mut keyword_bonus = 0;
-    let eligible = group.settings.msg_points_enabled
-        && group.settings.msg_points_amount > 0
-        && text.trim().chars().count() >= 2;
-    if eligible && group.settings.keyword_points_enabled && group.settings.keyword_points_amount > 0 {
-        let lower = text.to_lowercase();
-        let matched = group
-            .settings
-            .keyword_points_list
-            .split(|c| c == ',' || c == '，')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .any(|kw| lower.contains(&kw));
-        if matched {
-            keyword_bonus = group.settings.keyword_points_amount;
-        }
-    }
+    let keyword_bonus = if matches_keyword_reward(group, text) {
+        group.settings.keyword_points_amount
+    } else { 0 };
+    let base = if valid_ordinary_message && group.settings.msg_points_enabled {
+        group.settings.msg_points_amount.max(0)
+    } else { 0 };
     let (source, remark) = if keyword_bonus > 0 {
         ("keyword", "群内关键词晒单/打卡奖励")
     } else {
         ("message", "群内活跃发言")
     };
-    let requested = if eligible {
-        group.settings.msg_points_amount.checked_add(keyword_bonus)
-            .ok_or_else(|| crate::error::AppError::BadRequest("积分奖励超出范围".into()))?
-    } else { 0 };
+    let requested = base.checked_add(keyword_bonus)
+        .ok_or_else(|| crate::error::AppError::BadRequest("积分奖励超出范围".into()))?;
     let entry = PointsLedger {
         id: format!("message:{}:{message_id}", group.id),
         group_id: group.id.clone(),

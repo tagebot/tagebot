@@ -4,12 +4,12 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::sync::{Arc, Mutex};
-use teleops_core::engine::moderation::handle_admin_command;
+use teleops_core::engine::moderation::{check_message_filters, handle_admin_command};
 use teleops_core::error::{AppError, AppResult};
 use teleops_core::models::{GroupRecord, GroupSettings};
 use teleops_core::state::AppState;
 use teleops_core::telegram::{Message, TelegramClient, User};
-use teleops_core::traits::HttpClient;
+use teleops_core::traits::{HttpClient, StorageRepo};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -63,6 +63,32 @@ fn message() -> Message {
 
 fn sender() -> User {
     serde_json::from_value(json!({"id":101,"first_name":"Admin"})).unwrap()
+}
+
+#[tokio::test]
+async fn filters_only_query_admin_status_when_a_rule_matches() {
+    let path = std::env::temp_dir().join(format!("teleops-filter-admin-{}.sqlite", Uuid::new_v4()));
+    let storage = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
+    let db = SqlitePoolOptions::new().max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+    sqlx::query("INSERT INTO group_members (id,group_id,tg_user_id,points,joined_at,updated_at) VALUES ('member','group',101,0,1,1)")
+        .execute(&db).await.unwrap();
+    let http = Arc::new(FakeTelegram { admin_id:101, can_restrict:true, can_delete:true, outcome:Outcome::Success, calls:Mutex::new(Vec::new()) });
+    let state = AppState { storage:storage.clone(), http:http.clone(), app_secret:"fixture".into(), public_url:String::new() };
+    let tg = TelegramClient::new(http.clone(), "test-token".into());
+    let mut member = storage.get_member("group", 101).await.unwrap().unwrap();
+    let mut g = group();
+    g.settings.block_links = true;
+    let mut msg = message();
+    msg.text = Some("签到".into());
+    assert!(!check_message_filters(&state, &g, &tg, &msg, &sender(), &mut member).await.unwrap());
+    assert!(http.calls.lock().unwrap().is_empty());
+    msg.text = Some("https://example.com".into());
+    assert!(!check_message_filters(&state, &g, &tg, &msg, &sender(), &mut member).await.unwrap());
+    let calls = http.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "getChatMember");
+    drop(calls); drop(db); drop(state); drop(storage); let _ = std::fs::remove_file(path);
 }
 
 #[tokio::test]

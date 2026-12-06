@@ -526,10 +526,24 @@ async fn handle_group_message(
     if engagement::check_and_charge_chat_cost(state, &group, tg, msg, sender, &mut member).await? {
         return Ok(());
     }
-    if pipeline::is_valid_message(msg, &group.settings.valid_message) {
-        let _ = engagement::update_speech_streak(state, &group, tg, sender, msg.message_thread_id).await;
-        points::maybe_award_message_points(state, &group, &mut member, text, msg.message_id).await?;
-        let _ = engagement::maybe_trigger_random_drop(&group, tg, msg.message_thread_id).await;
+    let ordinary_valid = pipeline::is_valid_message(msg, &group.settings.valid_message);
+    let reward_text = msg.text.as_deref().or(msg.caption.as_deref()).unwrap_or("").trim();
+    // A configured one-character keyword must be usable even when ordinary
+    // messages require more characters. Preserve all other valid-message
+    // restrictions (e.g. forwarded messages and emoji-only messages).
+    let keyword_valid = if points::matches_keyword_reward(&group, reward_text) {
+        let mut keyword_policy = group.settings.valid_message.clone();
+        keyword_policy.min_chars = 1;
+        pipeline::is_valid_message(msg, &keyword_policy)
+    } else { false };
+    if ordinary_valid || keyword_valid {
+        if ordinary_valid {
+            let _ = engagement::update_speech_streak(state, &group, tg, sender, msg.message_thread_id).await;
+        }
+        points::maybe_award_message_points(state, &group, &mut member, reward_text, msg.message_id, ordinary_valid).await?;
+        if ordinary_valid {
+            let _ = engagement::maybe_trigger_random_drop(&group, tg, msg.message_thread_id).await;
+        }
     }
     Ok(())
 }

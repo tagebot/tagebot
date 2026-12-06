@@ -15,6 +15,27 @@ async fn fixture() -> (Arc<PostgresStorage>, String) {
 
 #[tokio::test]
 #[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn ledger_enriches_member_and_retains_unmatched_rows() {
+    let (repo, prefix) = fixture().await;
+    let group = format!("{prefix}-group");
+    let other_group = format!("{prefix}-other");
+    sqlx::query("INSERT INTO group_members(id,group_id,tg_user_id,username,first_name,last_name,joined_at,updated_at) VALUES ($1,$2,10,'alice','Alice','One',1,1), ($3,$4,11,'secret','Other','Group',1,1)")
+        .bind(format!("{prefix}-m1")).bind(&group).bind(format!("{prefix}-m2")).bind(&other_group)
+        .execute(&repo.pool).await.unwrap();
+    sqlx::query("INSERT INTO points_ledger(id,group_id,tg_user_id,delta,balance_after,source,created_at) VALUES ($1,$2,10,5,5,'checkin',2), ($3,$2,11,3,3,'test',1)")
+        .bind(format!("{prefix}-l1")).bind(&group).bind(format!("{prefix}-l2"))
+        .execute(&repo.pool).await.unwrap();
+    let rows = repo.list_points_ledger(&group, None, 10).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((&rows[0].username[..], &rows[0].first_name[..], &rows[0].last_name[..]), ("alice", "Alice", "One"));
+    assert_eq!((&rows[1].username[..], &rows[1].first_name[..], &rows[1].last_name[..]), ("", "", ""));
+    assert_eq!(repo.list_points_ledger(&group, Some(10), 10).await.unwrap()[0].username, "alice");
+    sqlx::query("DELETE FROM points_ledger WHERE group_id = $1").bind(&group).execute(&repo.pool).await.unwrap();
+    sqlx::query("DELETE FROM group_members WHERE group_id = $1 OR group_id = $2").bind(&group).bind(&other_group).execute(&repo.pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn deleted_bot_is_excluded_from_global_groups_and_dashboard() {
     let url = std::env::var("TELEOPS_TEST_POSTGRES_URL").unwrap();
     let admin = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();

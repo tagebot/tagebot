@@ -26,6 +26,8 @@ pub struct CreateBotReq {
     pub mode: String, // webhook | polling
     #[serde(default)]
     pub skip_verify: bool,
+    #[serde(default)]
+    pub public_base_url: Option<String>,
 }
 
 fn default_mode() -> String {
@@ -64,6 +66,14 @@ pub async fn create_bot(
         return Err(AppError::BadRequest("Invalid bot reception mode".into()));
     }
 
+    // Validate before persisting anything. An omitted URL falls back to the
+    // configured public URL; never infer an external host from request headers.
+    let webhook_base = if req.mode == "webhook" && !req.skip_verify {
+        let raw = req.public_base_url.as_deref().filter(|s| !s.trim().is_empty())
+            .unwrap_or(&state.public_url);
+        if raw.trim().is_empty() { None } else { Some(webhook_base_url(raw)?) }
+    } else { None };
+
     let (tg_bot_id, username, display_name) = if req.skip_verify {
         (0, String::new(), req.name.trim().to_string())
     } else {
@@ -95,7 +105,7 @@ pub async fn create_bot(
     }
 
     let now = Utc::now().timestamp();
-    let bot = BotRecord {
+    let mut bot = BotRecord {
         id: Uuid::new_v4().to_string(),
         owner_user_id: auth.0.sub.clone(),
         name: display_name,
@@ -136,7 +146,24 @@ pub async fn create_bot(
         })
         .await;
 
-    Ok(Json(json!({ "ok": true, "bot": bot })))
+    // Persist the bot before registering the webhook so immediate Telegram
+    // updates can authenticate. A registration failure is a partial success,
+    // not a failed create: callers must retry registration on this same bot.
+    let webhook_setup = if req.mode != "webhook" {
+        "not_requested"
+    } else if req.skip_verify {
+        "skipped"
+    } else if let Some(base) = webhook_base {
+        let result = set_webhook(State(state.clone()), auth, Path(bot.id.clone()),
+            Json(SetWebhookReq { public_base_url: Some(base) })).await;
+        if let Ok(Json(result)) = result {
+            bot.webhook_url = result["webhook_url"].as_str().unwrap_or_default().to_owned();
+            "registered"
+        } else { "failed" }
+    } else {
+        "missing_url"
+    };
+    Ok(Json(json!({ "ok": true, "bot": bot, "webhook_setup": webhook_setup })))
 }
 
 #[derive(Deserialize)]
@@ -283,11 +310,17 @@ pub async fn reception_status(
     } else {
         configured && !bot.webhook_url.is_empty() && info.url == bot.webhook_url
     };
+    // Telegram's omitted or empty list uses its default, which includes
+    // my_chat_member. A non-empty list explicitly restricts delivery.
+    let membership_updates_enabled = info.allowed_updates.as_ref().map_or(true, |updates| {
+        updates.is_empty() || updates.iter().any(|u| u == "my_chat_member")
+    });
     Ok(Json(json!({
         "ok": true,
         "mode": bot.mode,
         "webhook_configured": configured,
         "webhook_matches": matches,
+        "membership_updates_enabled": membership_updates_enabled,
         "pending_update_count": info.pending_update_count,
         "last_error_date": info.last_error_date,
         "last_error_message": info.last_error_message,

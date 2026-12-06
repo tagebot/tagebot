@@ -898,6 +898,23 @@ pub struct PointsLedger {
     pub created_at: i64,
 }
 
+/// Ledger row enriched with the member's current profile, when available.
+/// Names are not a historical snapshot and may change with Telegram profiles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointsLedgerRecord {
+    pub id: String,
+    pub group_id: String,
+    pub tg_user_id: i64,
+    pub delta: i64,
+    pub balance_after: i64,
+    pub source: String,
+    pub remark: String,
+    pub created_at: i64,
+    pub username: String,
+    pub first_name: String,
+    pub last_name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReferralLog {
     pub id: String,

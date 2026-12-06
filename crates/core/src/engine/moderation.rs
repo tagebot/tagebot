@@ -116,7 +116,7 @@ pub async fn check_message_filters(
     sender: &TgUser,
     member: &mut GroupMember,
 ) -> AppResult<bool> {
-    if member.is_whitelisted || is_group_admin(tg, group.tg_chat_id, sender.id).await {
+    if member.is_whitelisted {
         return Ok(false);
     }
 
@@ -132,12 +132,14 @@ pub async fn check_message_filters(
             || msg.forward_from.is_some()
             || msg.forward_from_chat.is_some())
     {
+        if is_group_admin(tg, group.tg_chat_id, sender.id).await { return Ok(false); }
         let _ = tg.delete_message(group.tg_chat_id, msg.message_id).await;
         return Ok(true);
     }
 
     // 2. Block links
     if group.settings.block_links && contains_link(msg, text) {
+        if is_group_admin(tg, group.tg_chat_id, sender.id).await { return Ok(false); }
         let _ = tg.delete_message(group.tg_chat_id, msg.message_id).await;
         let _ = tg
             .send_message(
@@ -165,6 +167,7 @@ pub async fn check_message_filters(
         };
 
         if matched {
+            if is_group_admin(tg, group.tg_chat_id, sender.id).await { return Ok(false); }
             let _ = tg.delete_message(group.tg_chat_id, msg.message_id).await;
             let now = Utc::now().timestamp();
             match rule.action.as_str() {

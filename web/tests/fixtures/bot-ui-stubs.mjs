@@ -5,6 +5,7 @@ const wrapper = (tag = 'div') => defineComponent({
   setup(_, { slots, attrs }) { return () => h(tag, attrs, slots.default?.()) },
 })
 export const NCard = wrapper()
+export const NTable = wrapper('table')
 export const NSpace = wrapper()
 export const NTag = wrapper()
 export const NEmpty = wrapper()

@@ -12,11 +12,13 @@ const groupStore = useGroupStore()
 const bots = ref<any[]>([])
 const showCreate = ref(false)
 const saving = ref(false)
+const createWarning = ref('')
 const form = ref({
   name: '',
   token: '',
   mode: 'polling',
   skip_verify: false,
+  public_base_url: window.location.protocol === 'https:' ? window.location.origin : '',
 })
 const webhookModal = ref<{ show: boolean; botId: string; url: string }>({
   show: false,
@@ -112,13 +114,20 @@ onMounted(loadBots)
 async function createBot() {
   saving.value = true
   try {
-    await apiFetch('/api/bots', {
+    const result = await apiFetch('/api/bots', {
       method: 'POST',
       body: JSON.stringify(form.value),
     })
-    message.success('机器人添加成功')
+    if (form.value.mode === 'webhook' && result.webhook_setup !== 'registered') {
+      createWarning.value = '机器人已添加，但 Webhook 自动注册未能确认。请检查接收状态，并在该机器人卡片点击“设置 Webhook”重试；确认前可能无法接收入群事件。'
+      message.warning(createWarning.value)
+    } else {
+      createWarning.value = ''
+      message.success('机器人添加成功')
+    }
     showCreate.value = false
-    form.value = { name: '', token: '', mode: 'polling', skip_verify: false }
+    form.value = { name: '', token: '', mode: 'polling', skip_verify: false,
+      public_base_url: window.location.protocol === 'https:' ? window.location.origin : '' }
     await loadBots()
   } catch (e: any) {
     message.error(e.message)
@@ -172,6 +181,7 @@ async function syncGroup() {
     })
     message.success(`群组已同步：${res.group.title}`)
     groupSync.value.show = false
+    try { await groupStore.loadGroups() } catch { message.warning('群组已同步，但列表刷新失败，请手动刷新') }
   } catch (e: any) {
     message.error(e.message)
   }
@@ -194,6 +204,7 @@ async function registerWebhook() {
       body: JSON.stringify({ public_base_url: base }),
     })
     message.success(`Webhook 已注册：${res.webhook_url}`)
+    createWarning.value = ''
     webhookModal.value.show = false
     await loadBots()
   } catch (e: any) {
@@ -230,6 +241,7 @@ async function deleteBot(id: string) {
 
 <template>
   <div class="space-y-4">
+    <NAlert v-if="createWarning" type="warning">{{ createWarning }}</NAlert>
     <div class="flex items-center justify-between">
       <h1 class="text-2xl font-bold text-slate-900">🤖 多机器人管理</h1>
       <NButton type="primary" @click="showCreate = true">+ 添加机器人</NButton>
@@ -308,6 +320,10 @@ async function deleteBot(id: string) {
         <NFormItem label="跳过联网校验（离线测试用）">
           <NSwitch v-model:value="form.skip_verify" />
         </NFormItem>
+        <NFormItem v-if="form.mode === 'webhook' && !form.skip_verify" label="Webhook 公网 HTTPS 基础地址">
+          <NInput v-model:value="form.public_base_url" placeholder="留空使用服务器 PUBLIC_URL" />
+        </NFormItem>
+        <p v-if="form.mode === 'webhook' && !form.skip_verify" class="mb-3 text-sm text-slate-500">保存时会自动注册此地址；请确认 Telegram 可以从公网访问。</p>
         <NButton type="primary" block :loading="saving" @click="createBot">保存机器人</NButton>
       </NForm>
     </NModal>
@@ -349,6 +365,9 @@ async function deleteBot(id: string) {
       <div v-else-if="receptionStatus" class="space-y-3 text-sm">
         <NAlert :type="receptionStatus.webhook_matches ? 'success' : 'warning'">
           {{ receptionStatus.webhook_matches ? 'Telegram 接收方式与后台配置一致' : 'Telegram 接收方式与后台配置不一致，请重新配置' }}
+        </NAlert>
+        <NAlert v-if="receptionStatus.mode === 'webhook' && receptionStatus.membership_updates_enabled === false" type="warning">
+          Telegram 未启用机器人入群状态更新，请重新注册 Webhook；仅刷新群列表无法恢复遗漏的群。
         </NAlert>
         <p>当前模式：{{ receptionStatus.mode === 'polling' ? 'Polling' : 'Webhook' }}</p>
         <p>Telegram 待投递更新：{{ receptionStatus.pending_update_count }}</p>

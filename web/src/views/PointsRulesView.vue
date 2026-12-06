@@ -43,6 +43,7 @@ async function save() {
         <NFormItem label="命中关键词额外奖励积分">
           <NInputNumber v-model:value="groupStore.currentGroup.settings.keyword_points_amount" :min="0" class="w-full" />
         </NFormItem>
+        <p class="mb-3 text-sm text-slate-500">关键词可单独开启，文字和图片或视频附文均可匹配；奖励与发言积分共用冷却时间和每日上限（上限为 0 时不发放）。命中后积分直接到账，不自动发送群回复；签到等指令按各自规则处理。</p>
 
         <NButton type="primary" :loading="groupStore.saving" @click="save">💾 保存积分规则</NButton>
       </NForm>
