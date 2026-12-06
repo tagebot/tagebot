@@ -1,6 +1,35 @@
 use super::*;
 
 #[tokio::test]
+async fn migration_preserves_group_data_is_idempotent_and_refuses_collisions() {
+    let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(r#"
+        INSERT INTO groups(id,bot_id,tg_chat_id,title,chat_type,settings_json,created_at,updated_at) VALUES
+        ('g1','bot-a',-100,'old','group','{"block_links":true}',1,1),
+        ('g2','bot-a',-200,'conflict','group','{}',1,1),
+        ('g3','bot-b',-100,'other bot','group','{}',1,1);
+        INSERT INTO group_members(id,group_id,tg_user_id,points,joined_at,updated_at)
+        VALUES ('member','g1',123,99,1,1);
+        INSERT INTO lotteries(id,bot_id,group_id,tg_chat_id,title,prize,created_at)
+        VALUES ('lot','bot-a','g1',-100,'t','p',1);
+    "#).execute(&db).await.unwrap();
+    let repo = SqliteStorage { pool: db };
+    assert!(matches!(repo.migrate_group_chat("bot-a", -100, -200, 2).await, Err(AppError::Conflict(_))));
+    assert!(repo.migrate_group_chat("bot-a", -100, -1000000012345, 3).await.unwrap());
+    assert!(!repo.migrate_group_chat("bot-a", -100, -1000000012345, 4).await.unwrap());
+    assert!(repo.migrate_group_chat("bot-a", -100, 3, 4).await.is_err());
+    let migrated = repo.get_group_by_chat("bot-a", -1000000012345).await.unwrap().unwrap();
+    assert_eq!((migrated.id.as_str(), migrated.chat_type.as_str()), ("g1", "supergroup"));
+    assert!(migrated.settings.block_links);
+    assert_eq!(repo.get_member("g1", 123).await.unwrap().unwrap().points, 99);
+    assert_eq!(repo.get_group_by_chat("bot-b", -100).await.unwrap().unwrap().id, "g3");
+    let original_chat: i64 = sqlx::query_scalar("SELECT tg_chat_id FROM lotteries WHERE id='lot'")
+        .fetch_one(&repo.pool).await.unwrap();
+    assert_eq!(original_chat, -100);
+}
+
+#[tokio::test]
 async fn stale_mall_edit_cannot_restore_sold_stock_and_can_retry() {
     let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();

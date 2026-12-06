@@ -33,8 +33,14 @@ pub trait StorageRepo: Send + Sync {
 
     // --- Groups ---
     async fn upsert_group(&self, group: &GroupRecord) -> AppResult<GroupRecord>;
+    /// Move one bot's existing group identity to Telegram's new supergroup ID.
+    /// Returns false if the old identity is not known. Never merges a different
+    /// existing group, since it may own unrelated settings or accounting data.
+    async fn migrate_group_chat(&self, bot_id: &str, old_chat_id: i64, new_chat_id: i64, now: i64) -> AppResult<bool>;
     async fn get_group(&self, id: &str) -> AppResult<Option<GroupRecord>>;
     async fn get_group_by_chat(&self, bot_id: &str, tg_chat_id: i64) -> AppResult<Option<GroupRecord>>;
+    /// Set the bot's current Telegram membership without changing group settings.
+    async fn set_group_membership(&self, bot_id: &str, tg_chat_id: i64, active: bool) -> AppResult<()>;
     async fn list_groups(&self, bot_id: Option<&str>, owner_user_id: Option<&str>) -> AppResult<Vec<GroupRecord>>;
     async fn list_bot_groups_page(&self, bot_id: &str, offset: i64, limit: i64) -> AppResult<Vec<GroupRecord>>;
     async fn update_group_settings(&self, group_id: &str, settings: &GroupSettings) -> AppResult<()>;

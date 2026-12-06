@@ -21,6 +21,7 @@ const webhookModal = ref<{ show: boolean; botId: string; url: string }>({
   botId: '',
   url: window.location.origin,
 })
+const groupSync = ref({ show: false, botId: '', chatId: '' })
 
 async function loadBots() {
   try {
@@ -73,6 +74,24 @@ async function syncCommands(botId: string) {
   }
 }
 
+async function syncGroup() {
+  const chatId = groupSync.value.chatId.trim()
+  if (!/^-\d+$/.test(chatId)) {
+    message.error('请输入负数形式的群组数字 ID')
+    return
+  }
+  try {
+    const res = await apiFetch(`/api/bots/${groupSync.value.botId}/sync-group`, {
+      method: 'POST',
+      body: JSON.stringify({ chat_id: chatId }),
+    })
+    message.success(`群组已同步：${res.group.title}`)
+    groupSync.value.show = false
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
 async function registerWebhook() {
   try {
     const res = await apiFetch(`/api/bots/${webhookModal.value.botId}/webhook`, {
@@ -120,14 +139,14 @@ async function deleteBot(id: string) {
           </div>
           <NSpace>
             <NTag :type="bot.is_active ? 'success' : 'default'" size="small">
-              {{ bot.is_active ? '运行中' : '已停用' }}
+              {{ bot.is_active ? '已启用' : '已停用' }}
             </NTag>
             <NTag type="info" size="small">{{ bot.mode.toUpperCase() }}</NTag>
           </NSpace>
         </div>
 
         <div class="text-xs text-slate-500 mb-4 break-all">
-          Webhook：{{ bot.webhook_url || '未设置（Polling 模式无需设置）' }}
+          Webhook：{{ bot.webhook_url || (bot.mode === 'webhook' ? '未设置，机器人无法通过 Webhook 接收更新' : '未设置（Polling 模式无需设置）') }}
         </div>
 
         <NSpace>
@@ -144,6 +163,9 @@ async function deleteBot(id: string) {
           </NButton>
           <NButton size="small" secondary @click="syncCommands(bot.id)">
             同步命令菜单
+          </NButton>
+          <NButton size="small" secondary @click="groupSync = { show: true, botId: bot.id, chatId: '' }">
+            按群 ID 同步
           </NButton>
           <NButton size="small" type="error" quaternary @click="deleteBot(bot.id)">
             删除
@@ -182,6 +204,16 @@ async function deleteBot(id: string) {
           <NInput v-model:value="webhookModal.url" placeholder="https://bot.yourdomain.com" />
         </NFormItem>
         <NButton type="primary" block @click="registerWebhook">立即注册 Webhook</NButton>
+      </NForm>
+    </NModal>
+
+    <NModal v-model:show="groupSync.show" preset="card" title="同步已加入的群组" class="max-w-lg">
+      <NForm @submit.prevent="syncGroup">
+        <p class="mb-3 text-sm text-slate-500">用于恢复遗漏的入群记录。请填写 Telegram 群组数字 ID，并确保机器人已加入该群。</p>
+        <NFormItem label="群组数字 ID">
+          <NInput v-model:value="groupSync.chatId" placeholder="例如：-1001234567890" />
+        </NFormItem>
+        <NButton type="primary" block @click="syncGroup">同步群组</NButton>
       </NForm>
     </NModal>
   </div>

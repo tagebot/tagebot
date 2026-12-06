@@ -27,10 +27,12 @@ impl HttpClient for ReqwestHttpClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| AppError::Telegram(format!("HTTP POST failed: {e}")))?;
+            // Telegram embeds the bot token in the request URL. reqwest errors
+            // can include that URL, so never propagate it to logs or clients.
+            .map_err(|e| AppError::Telegram(format!("HTTP POST failed: {}", e.without_url())))?;
         resp.json::<Value>()
             .await
-            .map_err(|e| AppError::Telegram(format!("JSON decode failed: {e}")))
+            .map_err(|e| AppError::Telegram(format!("JSON decode failed: {}", e.without_url())))
     }
 
     async fn get_json(&self, url: &str) -> AppResult<Value> {
@@ -39,9 +41,9 @@ impl HttpClient for ReqwestHttpClient {
             .get(url)
             .send()
             .await
-            .map_err(|e| AppError::Telegram(format!("HTTP GET failed: {e}")))?;
+            .map_err(|e| AppError::Telegram(format!("HTTP GET failed: {}", e.without_url())))?;
         resp.json::<Value>()
             .await
-            .map_err(|e| AppError::Telegram(format!("JSON decode failed: {e}")))
+            .map_err(|e| AppError::Telegram(format!("JSON decode failed: {}", e.without_url())))
     }
 }

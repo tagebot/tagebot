@@ -243,6 +243,11 @@ impl TelegramClient {
         .await
     }
 
+    /// `getChat` returns ChatFullInfo; serde ignores its additional fields.
+    pub async fn get_chat(&self, chat_id: i64) -> AppResult<Chat> {
+        self.call("getChat", json!({ "chat_id": chat_id })).await
+    }
+
     pub async fn create_chat_invite_link(
         &self,
         chat_id: i64,

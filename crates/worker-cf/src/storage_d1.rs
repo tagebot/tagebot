@@ -684,7 +684,7 @@ impl StorageRepo for D1Storage {
         let settings_json = serde_json::to_string(&g.settings).unwrap_or_else(|_| "{}".into());
         d1_exec!(
             self,
-            "INSERT INTO groups (id, bot_id, tg_chat_id, title, chat_type, is_forum, is_active, settings_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bot_id, tg_chat_id) DO UPDATE SET title=excluded.title, is_forum=excluded.is_forum, updated_at=excluded.updated_at",
+            "INSERT INTO groups (id, bot_id, tg_chat_id, title, chat_type, is_forum, is_active, settings_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bot_id, tg_chat_id) DO UPDATE SET title=excluded.title, chat_type=excluded.chat_type, is_forum=excluded.is_forum, updated_at=excluded.updated_at",
             vec![
                 Self::jv_str(&g.id),
                 Self::jv_str(&g.bot_id),
@@ -701,6 +701,27 @@ impl StorageRepo for D1Storage {
         self.get_group_by_chat(&g.bot_id, g.tg_chat_id)
             .await?
             .ok_or_else(|| AppError::Storage("upsert_group reload failed".into()))
+    }
+
+    async fn set_group_membership(&self, bot_id: &str, tg_chat_id: i64, active: bool) -> AppResult<()> {
+        d1_exec!(self, "UPDATE groups SET is_active=?, updated_at=? WHERE bot_id=? AND tg_chat_id=?",
+            vec![Self::jv_i64(if active { 1 } else { 0 }), Self::jv_i64(chrono::Utc::now().timestamp()), Self::jv_str(bot_id), Self::jv_i64(tg_chat_id)])?;
+        Ok(())
+    }
+
+    async fn migrate_group_chat(&self, bot_id: &str, old_chat_id: i64, new_chat_id: i64, now: i64) -> AppResult<bool> {
+        if old_chat_id >= 0 || new_chat_id >= 0 || old_chat_id == new_chat_id {
+            return Err(AppError::BadRequest("Invalid Telegram group migration IDs".into()));
+        }
+        let result = d1_exec!(self,
+            "UPDATE groups SET tg_chat_id=?, chat_type='supergroup', updated_at=? WHERE bot_id=? AND tg_chat_id=? AND NOT EXISTS (SELECT 1 FROM groups target WHERE target.bot_id=? AND target.tg_chat_id=?)",
+            vec![Self::jv_i64(new_chat_id), Self::jv_i64(now), Self::jv_str(bot_id), Self::jv_i64(old_chat_id), Self::jv_str(bot_id), Self::jv_i64(new_chat_id)])?;
+        if result.meta().map_err(d1_err)?.and_then(|m| m.changes).unwrap_or(0) == 1 { return Ok(true); }
+        if self.get_group_by_chat(bot_id, old_chat_id).await?.is_some()
+            && self.get_group_by_chat(bot_id, new_chat_id).await?.is_some() {
+            return Err(AppError::Conflict("Target chat already belongs to another group; manual reconciliation is required".into()));
+        }
+        Ok(false)
     }
 
     async fn get_group(&self, id: &str) -> AppResult<Option<GroupRecord>> {

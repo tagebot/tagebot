@@ -18,6 +18,18 @@ pub struct Update {
     pub chat_join_request: Option<ChatJoinRequest>,
 }
 
+impl Update {
+    /// These updates only reconcile stored group identity/membership and can be
+    /// retried if storage is temporarily unavailable. Other handlers have not
+    /// all acquired durable idempotency keys yet.
+    pub fn is_group_lifecycle(&self) -> bool {
+        self.my_chat_member.is_some()
+            || self.message.as_ref().is_some_and(|message| {
+                message.migrate_to_chat_id.is_some() || message.migrate_from_chat_id.is_some()
+            })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatInviteLink {
     pub invite_link: String,
@@ -102,6 +114,10 @@ pub struct Message {
     pub reply_to_message: Option<Box<Message>>,
     pub new_chat_members: Option<Vec<User>>,
     pub left_chat_member: Option<User>,
+    /// Telegram may deliver both halves of a group-to-supergroup migration.
+    /// Chat IDs can exceed 32 bits; retain the full signed 64-bit value.
+    pub migrate_to_chat_id: Option<i64>,
+    pub migrate_from_chat_id: Option<i64>,
     pub forward_origin: Option<serde_json::Value>,
     pub forward_from: Option<User>,
     pub forward_from_chat: Option<Chat>,

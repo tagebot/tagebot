@@ -379,7 +379,7 @@ impl StorageRepo for PostgresStorage {
         sqlx::query(
             "INSERT INTO groups (id, bot_id, tg_chat_id, title, chat_type, is_forum, is_active, settings_json, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT(bot_id, tg_chat_id) DO UPDATE SET title=excluded.title, is_forum=excluded.is_forum, updated_at=excluded.updated_at",
+             ON CONFLICT(bot_id, tg_chat_id) DO UPDATE SET title=excluded.title, chat_type=excluded.chat_type, is_forum=excluded.is_forum, updated_at=excluded.updated_at",
         )
         .bind(&g.id)
         .bind(&g.bot_id)
@@ -398,6 +398,30 @@ impl StorageRepo for PostgresStorage {
         self.get_group_by_chat(&g.bot_id, g.tg_chat_id)
             .await?
             .ok_or_else(|| AppError::Storage("upsert_group failed to reload".into()))
+    }
+
+    async fn set_group_membership(&self, bot_id: &str, tg_chat_id: i64, active: bool) -> AppResult<()> {
+        sqlx::query("UPDATE groups SET is_active=$1, updated_at=$2 WHERE bot_id=$3 AND tg_chat_id=$4")
+            .bind(i64::from(active)).bind(chrono::Utc::now().timestamp()).bind(bot_id).bind(tg_chat_id)
+            .execute(&self.pool).await.map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn migrate_group_chat(&self, bot_id: &str, old_chat_id: i64, new_chat_id: i64, now: i64) -> AppResult<bool> {
+        if old_chat_id >= 0 || new_chat_id >= 0 || old_chat_id == new_chat_id {
+            return Err(AppError::BadRequest("Invalid Telegram group migration IDs".into()));
+        }
+        // Preserve the stable group identity and refuse to merge an existing
+        // destination; message IDs from the old chat are not rewritten.
+        let result = sqlx::query("UPDATE groups SET tg_chat_id=$1, chat_type='supergroup', updated_at=$2 WHERE bot_id=$3 AND tg_chat_id=$4 AND NOT EXISTS (SELECT 1 FROM groups target WHERE target.bot_id=$3 AND target.tg_chat_id=$1)")
+            .bind(new_chat_id).bind(now).bind(bot_id).bind(old_chat_id)
+            .execute(&self.pool).await.map_err(map_err)?;
+        if result.rows_affected() == 1 { return Ok(true); }
+        if self.get_group_by_chat(bot_id, old_chat_id).await?.is_some()
+            && self.get_group_by_chat(bot_id, new_chat_id).await?.is_some() {
+            return Err(AppError::Conflict("Target chat already belongs to another group; manual reconciliation is required".into()));
+        }
+        Ok(false)
     }
 
     async fn get_group(&self, id: &str) -> AppResult<Option<GroupRecord>> {

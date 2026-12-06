@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod bots;
+pub mod bot_group_sync;
 pub mod groups;
 pub mod lotteries;
 pub mod mall;
@@ -43,6 +44,7 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         .route("/api/bots/:id/webhook", post(bots::set_webhook))
         .route("/api/bots/:id/sync-commands", post(bots::sync_commands))
+        .route("/api/bots/:id/sync-group", post(bot_group_sync::sync_group))
         // Groups, Filters & Broadcasts
         .route("/api/groups", get(groups::list_groups))
         .route("/api/groups/:id", get(groups::get_group))

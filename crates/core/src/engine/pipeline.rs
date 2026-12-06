@@ -672,6 +672,8 @@ mod tests {
             reply_to_message: None,
             new_chat_members: None,
             left_chat_member: None,
+            migrate_to_chat_id: None,
+            migrate_from_chat_id: None,
             forward_origin: None,
             forward_from: None,
             forward_from_chat: None,

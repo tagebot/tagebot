@@ -17,6 +17,10 @@ mod admin_group_tests;
 mod moderation_security_tests;
 #[cfg(test)]
 mod pg_accounting_tests;
+#[cfg(test)]
+mod bot_reception_tests;
+#[cfg(test)]
+mod group_sync_tests;
 
 use crate::http_reqwest::ReqwestHttpClient;
 use crate::storage_sqlite::SqliteStorage;
@@ -117,10 +121,18 @@ async fn main() {
                         match tg.get_updates(offset, 5).await {
                             Ok(updates) => {
                                 for u in updates {
-                                    offsets.insert(bot.id.clone(), u.update_id + 1);
+                                    let update_id = u.update_id;
+                                    let retry_on_failure = u.is_group_lifecycle();
                                     if let Err(e) = process_update(&poll_state, &bot, u).await {
                                         tracing::warn!(bot_id = %bot.id, error = %e, "Polling update error");
+                                        if retry_on_failure {
+                                            // Stop this batch before acknowledging this update
+                                            // or any later update; Telegram will return it again.
+                                            tokio::time::sleep(Duration::from_secs(2)).await;
+                                            break;
+                                        }
                                     }
+                                    offsets.insert(bot.id.clone(), update_id + 1);
                                 }
                             }
                             Err(e) => {

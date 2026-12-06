@@ -34,8 +34,15 @@ pub async fn telegram_webhook(
         return Err(AppError::Unauthorized("Invalid webhook secret".into()));
     }
 
+    let retry_on_failure = update.is_group_lifecycle();
     if let Err(e) = process_update(&state, &bot, update).await {
         tracing::error!(bot_id = %bot.id, error = %e, "Failed to process webhook update");
+        if retry_on_failure {
+            // A non-2xx response asks Telegram to retry the idempotent group
+            // lifecycle event. Do not change acknowledgement of other handlers
+            // until their external side effects are replay-safe.
+            return Err(e);
+        }
     }
 
     Ok(Json(json!({ "ok": true })))

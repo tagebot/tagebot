@@ -136,10 +136,14 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
         return Ok(());
     }
 
-    // 2. Bot added to a group (my_chat_member)
+    // 2. The bot's own membership changes when added, promoted, removed or banned.
     if let Some(mcm) = update.my_chat_member {
-        if mcm.chat.chat_type != "private" {
-            let _ = ensure_group(state, bot, &mcm.chat).await?;
+        if mcm.chat.chat_type != "private"
+            && (bot.tg_bot_id == 0 || mcm.new_chat_member.user.id == bot.tg_bot_id)
+        {
+            if let Some(active) = bot_membership(&mcm.new_chat_member) {
+                sync_group_membership(state, bot, &mcm.chat, active).await?;
+            }
         }
         return Ok(());
     }
@@ -152,6 +156,31 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
 
     // 3. Message handling
     if let Some(msg) = update.message {
+        // Telegram sends a service message on both sides of a basic-group to
+        // supergroup migration. Preserve the internal group ID and settings.
+        if matches!(msg.chat.chat_type.as_str(), "group" | "supergroup") {
+            if let Some(new_chat_id) = msg.migrate_to_chat_id {
+                if msg.chat.id < 0 && new_chat_id < 0 && msg.chat.id != new_chat_id {
+                    state.storage.migrate_group_chat(&bot.id, msg.chat.id, new_chat_id, Utc::now().timestamp()).await?;
+                    let mut new_chat = msg.chat.clone();
+                    new_chat.id = new_chat_id;
+                    new_chat.chat_type = "supergroup".into();
+                    // The old-side service message lacks the new chat's full
+                    // metadata. Do not overwrite a newer new-side update.
+                    if state.storage.get_group_by_chat(&bot.id, new_chat_id).await?.is_none() {
+                        ensure_group(state, bot, &new_chat).await?;
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(old_chat_id) = msg.migrate_from_chat_id {
+                if old_chat_id < 0 && msg.chat.id < 0 && old_chat_id != msg.chat.id {
+                    state.storage.migrate_group_chat(&bot.id, old_chat_id, msg.chat.id, Utc::now().timestamp()).await?;
+                    ensure_group(state, bot, &msg.chat).await?;
+                }
+                return Ok(());
+            }
+        }
         if msg.chat.chat_type == "private" {
             handle_private_message(state, bot, &tg, &msg).await?;
         } else {
@@ -160,6 +189,15 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
     }
 
     Ok(())
+}
+
+fn bot_membership(member: &crate::telegram::ChatMember) -> Option<bool> {
+    match member.status.as_str() {
+        "creator" | "administrator" | "member" => Some(true),
+        "left" | "kicked" => Some(false),
+        "restricted" => member.is_member,
+        _ => None,
+    }
 }
 
 async fn handle_private_message(
@@ -265,6 +303,11 @@ async fn handle_group_message(
 
     // 1. Handle new_chat_members -> Anti-Raid + M1-02 Nickname Filter + M1-03 Join Verification
     if let Some(new_members) = &msg.new_chat_members {
+        // Bots do not participate in human onboarding, nickname moderation or
+        // raid counters (this service message can contain this bot itself).
+        if !new_members.iter().any(|member| !member.is_bot) {
+            return Ok(());
+        }
         if group.settings.delete_join_service_msg {
             let _ = tg.delete_message(group.tg_chat_id, msg.message_id).await;
         }
@@ -275,6 +318,7 @@ async fn handle_group_message(
             now,
         );
         for u in new_members {
+            if u.is_bot { continue; }
             // M1-02: Nickname filter runs BEFORE verification; aborts if intercepted
             if pipeline::run_nickname_filter(&group, tg, u).await? {
                 continue;
@@ -490,12 +534,31 @@ async fn handle_group_message(
     Ok(())
 }
 
-async fn ensure_group(state: &AppState, bot: &BotRecord, chat: &Chat) -> AppResult<GroupRecord> {
+/// Reconcile membership only after receiving a Telegram membership update or
+/// after the caller has independently verified the bot's current membership.
+pub(crate) async fn sync_group_membership(
+    state: &AppState, bot: &BotRecord, chat: &Chat, active: bool,
+) -> AppResult<Option<GroupRecord>> {
+    if chat.chat_type == "private" { return Ok(None); }
+    if active {
+        ensure_group(state, bot, chat).await?;
+    } else if state.storage.get_group_by_chat(&bot.id, chat.id).await?.is_none() {
+        // A removal event for an unknown chat must not create a phantom group.
+        return Ok(None);
+    }
+    state.storage.set_group_membership(&bot.id, chat.id, active).await?;
+    state.storage.get_group_by_chat(&bot.id, chat.id).await
+}
+
+pub(crate) async fn ensure_group(state: &AppState, bot: &BotRecord, chat: &Chat) -> AppResult<GroupRecord> {
     let now = Utc::now().timestamp();
     if let Some(mut existing) = state.storage.get_group_by_chat(&bot.id, chat.id).await? {
         let new_title = chat.title.clone().unwrap_or_default();
-        if !new_title.is_empty() && existing.title != new_title {
-            existing.title = new_title;
+        let title_changed = !new_title.is_empty() && existing.title != new_title;
+        if title_changed || existing.chat_type != chat.chat_type || existing.is_forum != chat.is_forum {
+            if title_changed { existing.title = new_title; }
+            existing.chat_type = chat.chat_type.clone();
+            existing.is_forum = chat.is_forum;
             existing.updated_at = now;
             return state.storage.upsert_group(&existing).await;
         }

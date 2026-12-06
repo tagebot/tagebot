@@ -12,10 +12,118 @@ use teleops_core::models::{BotRecord, GroupRecord, GroupSettings};
 use teleops_core::state::AppState;
 use teleops_core::telegram::Update;
 use teleops_core::telegram::{Message, TelegramClient, User};
-use teleops_core::traits::HttpClient;
+use teleops_core::traits::{HttpClient, StorageRepo};
 use uuid::Uuid;
 
 struct FakeTelegram;
+
+#[tokio::test]
+async fn webhook_retries_failed_group_lifecycle_before_acknowledging() {
+    use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, Json};
+    use teleops_core::api::webhook::telegram_webhook;
+
+    let path = std::env::temp_dir().join(format!("teleops-webhook-retry-{}.sqlite", Uuid::new_v4()));
+    let url = format!("sqlite://{}", path.display());
+    let storage = Arc::new(SqliteStorage::connect(&url).await.unwrap());
+    let db = SqlitePoolOptions::new().max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+    let secret = "test-only-application-key";
+    let bot = BotRecord { id: "bot".into(), owner_user_id: "owner".into(), name: "test".into(),
+        username: "MyBot".into(), tg_bot_id: 1234,
+        token_encrypted: encrypt_aes_gcm(secret, "fake-token").unwrap(),
+        webhook_secret: "test-secret".into(), webhook_url: String::new(), mode: "webhook".into(),
+        is_active: true, last_error: None, created_at: 1, updated_at: 1 };
+    storage.create_bot(&bot).await.unwrap();
+    let state = AppState { storage: storage.clone(), http: Arc::new(FakeTelegram),
+        app_secret: secret.into(), public_url: String::new() };
+    let mut headers = HeaderMap::new();
+    headers.insert("x-telegram-bot-api-secret-token", "test-secret".parse().unwrap());
+    let event: Update = serde_json::from_value(json!({"update_id":1,"my_chat_member":{
+        "chat":{"id":-100,"type":"group","title":"Fixture"},
+        "from":{"id":9,"is_bot":false,"first_name":"Admin"},"date":1,
+        "old_chat_member":{"status":"left","user":{"id":1234,"is_bot":true,"first_name":"bot"}},
+        "new_chat_member":{"status":"member","user":{"id":1234,"is_bot":true,"first_name":"bot"}}
+    }})).unwrap();
+    assert!(event.is_group_lifecycle());
+
+    sqlx::query("CREATE TRIGGER fail_group_insert BEFORE INSERT ON groups BEGIN SELECT RAISE(FAIL,'injected storage failure'); END")
+        .execute(&db).await.unwrap();
+    let failure = telegram_webhook(State(state.clone()), Path(bot.id.clone()), headers.clone(), Json(event.clone()))
+        .await.err().expect("group storage failure must be retried");
+    assert_eq!(failure.into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(storage.get_group_by_chat(&bot.id, -100).await.unwrap().is_none());
+
+    sqlx::query("DROP TRIGGER fail_group_insert").execute(&db).await.unwrap();
+    let response = telegram_webhook(State(state.clone()), Path(bot.id.clone()), headers, Json(event)).await.unwrap();
+    assert_eq!(response.into_response().status(), StatusCode::OK);
+    assert!(storage.get_group_by_chat(&bot.id, -100).await.unwrap().unwrap().is_active);
+    db.close().await;
+    drop(state); drop(storage); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn bot_membership_updates_create_suspend_and_restore_group_without_losing_settings() {
+    let path = std::env::temp_dir().join(format!("teleops-group-lifecycle-{}.sqlite", Uuid::new_v4()));
+    let storage = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
+    let secret = "test-only-application-key";
+    let state = AppState { storage: storage.clone(), http: Arc::new(FakeTelegram), app_secret: secret.into(), public_url: String::new() };
+    let bot = BotRecord { id: "bot".into(), owner_user_id: "owner".into(), name: "test".into(), username: "MyBot".into(),
+        tg_bot_id: 1234, token_encrypted: encrypt_aes_gcm(secret, "fake-token").unwrap(),
+        webhook_secret: "secret".into(), webhook_url: String::new(), mode: "webhook".into(), is_active: true,
+        last_error: None, created_at: 1, updated_at: 1 };
+    let event = |update_id, chat_id, chat_type: &str, title: &str, status: &str, bot_id, is_member: Option<bool>| -> Update {
+        let mut new_member = json!({"status":status,"user":{"id":bot_id,"is_bot":true,"first_name":"bot"}});
+        if let Some(value) = is_member { new_member["is_member"] = json!(value); }
+        serde_json::from_value(json!({"update_id":update_id,"my_chat_member":{
+            "chat":{"id":chat_id,"type":chat_type,"title":title,"is_forum":true},
+            "from":{"id":2,"first_name":"admin"},"date":1,
+            "old_chat_member":{"status":"left","user":{"id":bot_id,"is_bot":true,"first_name":"bot"}},
+            "new_chat_member":new_member
+        }})).unwrap()
+    };
+    process_update(&state, &bot, event(1, -100, "supergroup", "Original", "member", 1234, None)).await.unwrap();
+    let group = storage.get_group_by_chat(&bot.id, -100).await.unwrap().unwrap();
+    assert_eq!(group.title, "Original");
+    assert!(group.is_active && group.is_forum);
+    assert!(storage.set_group_bool_setting(&bot.id, &group.id, "block_links", true).await.unwrap());
+
+    process_update(&state, &bot, event(2, -100, "supergroup", "Original", "left", 1234, None)).await.unwrap();
+    assert!(!storage.get_group_by_chat(&bot.id, -100).await.unwrap().unwrap().is_active);
+    process_update(&state, &bot, event(3, -100, "supergroup", "Original", "member", 9999, None)).await.unwrap();
+    assert!(!storage.get_group_by_chat(&bot.id, -100).await.unwrap().unwrap().is_active);
+    process_update(&state, &bot, event(4, -100, "supergroup", "Renamed", "restricted", 1234, Some(true))).await.unwrap();
+    let restored = storage.get_group_by_chat(&bot.id, -100).await.unwrap().unwrap();
+    assert_eq!((restored.id, restored.title, restored.is_active, restored.settings.block_links),
+        (group.id, "Renamed".into(), true, true));
+    process_update(&state, &bot, event(5, -100, "supergroup", "Renamed", "restricted", 1234, Some(false))).await.unwrap();
+    assert!(!storage.get_group_by_chat(&bot.id, -100).await.unwrap().unwrap().is_active);
+    process_update(&state, &bot, event(6, -200, "group", "Unknown", "kicked", 1234, None)).await.unwrap();
+    process_update(&state, &bot, event(7, 200, "private", "Private", "member", 1234, None)).await.unwrap();
+    assert!(storage.get_group_by_chat(&bot.id, -200).await.unwrap().is_none());
+    assert!(storage.get_group_by_chat(&bot.id, 200).await.unwrap().is_none());
+
+    // Telegram may deliver the new-side and old-side migration messages in
+    // either order; both must preserve the internal UUID and other bot scopes.
+    let before = storage.get_group_by_chat(&bot.id, -100).await.unwrap().unwrap();
+    let mut other = before.clone(); other.id = "other-group".into(); other.bot_id = "other-bot".into();
+    storage.upsert_group(&other).await.unwrap();
+    let migrated: Update = serde_json::from_value(json!({"update_id":8,"message":{
+        "message_id":8,"date":1,"chat":{"id":-100123,"type":"supergroup","title":"New Title","is_forum":true},"migrate_from_chat_id":-100
+    }})).unwrap();
+    process_update(&state, &bot, migrated.clone()).await.unwrap();
+    process_update(&state, &bot, migrated).await.unwrap();
+    let old_side: Update = serde_json::from_value(json!({"update_id":9,"message":{
+        "message_id":9,"date":1,"chat":{"id":-100,"type":"group","title":"Old Title"},"migrate_to_chat_id":-100123
+    }})).unwrap();
+    process_update(&state, &bot, old_side).await.unwrap();
+    let migrated_group = storage.get_group_by_chat(&bot.id, -100123).await.unwrap().unwrap();
+    assert_eq!(migrated_group.id, before.id);
+    assert_eq!(migrated_group.title, "New Title");
+    assert!(migrated_group.is_forum && migrated_group.settings.block_links);
+    assert!(storage.get_group_by_chat(&bot.id, -100).await.unwrap().is_none());
+    assert_eq!(storage.get_group_by_chat("other-bot", -100).await.unwrap().unwrap().id, "other-group");
+    drop(state); drop(storage); let _ = std::fs::remove_file(path);
+}
 
 #[async_trait]
 impl HttpClient for FakeTelegram {

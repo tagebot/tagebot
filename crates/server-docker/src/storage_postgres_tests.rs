@@ -107,6 +107,18 @@ async fn entities_settings_scope_and_bigint_ids() {
             .len(),
         1
     );
+    let mut conflict = group.clone();
+    conflict.id = format!("{prefix}-conflict");
+    conflict.tg_chat_id = -6_000_000_004;
+    repo.upsert_group(&conflict).await.unwrap();
+    assert!(matches!(repo.migrate_group_chat(&bot.id, group.tg_chat_id, conflict.tg_chat_id, 2).await, Err(AppError::Conflict(_))));
+    let destination = -1_000_000_123_456_i64;
+    assert!(repo.migrate_group_chat(&bot.id, group.tg_chat_id, destination, 3).await.unwrap());
+    assert!(!repo.migrate_group_chat(&bot.id, group.tg_chat_id, destination, 4).await.unwrap());
+    let saved = repo.get_group_by_chat(&bot.id, destination).await.unwrap().unwrap();
+    assert_eq!(saved.id, group.id);
+    assert_eq!(saved.chat_type, "supergroup");
+    assert!(saved.settings.block_links);
     repo.delete_bot(&bot.id).await.unwrap();
     assert!(repo.get_bot(&bot.id).await.unwrap().is_none());
     repo.delete_user(&user.id).await.unwrap();

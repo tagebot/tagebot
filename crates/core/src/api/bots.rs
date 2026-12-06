@@ -32,6 +32,12 @@ fn default_mode() -> String {
     "webhook".to_string()
 }
 
+fn reception_succeeded(value: bool, action: &str) -> AppResult<()> {
+    if value { Ok(()) } else {
+        Err(AppError::Telegram(format!("Telegram did not confirm {action}")))
+    }
+}
+
 pub async fn create_bot(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -54,6 +60,10 @@ pub async fn create_bot(
         }
     }
 
+    if req.mode != "webhook" && req.mode != "polling" {
+        return Err(AppError::BadRequest("Invalid bot reception mode".into()));
+    }
+
     let (tg_bot_id, username, display_name) = if req.skip_verify {
         (0, String::new(), req.name.trim().to_string())
     } else {
@@ -66,6 +76,23 @@ pub async fn create_bot(
         };
         (me.id, me.username.unwrap_or_default(), name)
     };
+
+    // A Telegram identity must not be polled by multiple registered records:
+    // they would consume each other's updates and contend for one webhook.
+    // The database has no unique constraint yet, so this is best-effort under
+    // concurrent creates and deliberately ignores unverified fixture ID 0.
+    if tg_bot_id > 0 && state.storage.list_bots(None).await?.iter().any(|b| b.tg_bot_id == tg_bot_id) {
+        return Err(AppError::Conflict("该 Telegram 机器人已注册，请勿重复添加".into()));
+    }
+
+    // getUpdates and webhooks are mutually exclusive. Opting into polling
+    // explicitly takes over reception without discarding queued updates.
+    // Offline fixture creation intentionally keeps skip_verify behavior.
+    let polling_prepared = req.mode == "polling" && !req.skip_verify;
+    if polling_prepared {
+        let tg = state.tg_client_with_token(token.clone());
+        reception_succeeded(tg.delete_webhook().await?, "disabling the webhook")?;
+    }
 
     let now = Utc::now().timestamp();
     let bot = BotRecord {
@@ -88,7 +115,13 @@ pub async fn create_bot(
         updated_at: now,
     };
 
-    state.storage.create_bot(&bot).await?;
+    if let Err(error) = state.storage.create_bot(&bot).await {
+        if polling_prepared {
+            tracing::error!(error = %error, "Bot save failed after changing Telegram reception");
+            return Err(AppError::Internal("Telegram webhook was disabled, but the bot could not be saved. Check Telegram reception settings before retrying.".into()));
+        }
+        return Err(error);
+    }
     let _ = state
         .storage
         .add_audit_log(&AuditLog {
@@ -129,6 +162,10 @@ pub async fn update_bot(
         return Err(AppError::Forbidden("Not owner of this bot".into()));
     }
 
+    let previous = bot.clone();
+    let requested_mode = req.mode.clone();
+    let requested_active = req.is_active;
+    let mut token_changed = false;
     if let Some(name) = req.name {
         if !name.trim().is_empty() {
             bot.name = name.trim().to_string();
@@ -137,21 +174,51 @@ pub async fn update_bot(
     if let Some(token) = req.token {
         let t = token.trim();
         if !t.is_empty() {
+            let me = state.tg_client_with_token(t.to_string()).get_me().await?;
+            if previous.tg_bot_id != 0 && me.id != previous.tg_bot_id {
+                return Err(AppError::BadRequest("新 Token 属于其他机器人；请单独添加该机器人".into()));
+            }
+            if me.id > 0 && state.storage.list_bots(None).await?.iter().any(|b| b.id != previous.id && b.tg_bot_id == me.id) {
+                return Err(AppError::Conflict("该 Telegram 机器人已注册，请勿重复添加".into()));
+            }
+            bot.tg_bot_id = me.id;
+            bot.username = me.username.unwrap_or_default();
             bot.token_encrypted = encrypt_aes_gcm(&state.app_secret, t)?;
+            token_changed = true;
         }
     }
-    if let Some(mode) = req.mode {
-        bot.mode = if mode == "polling" {
-            "polling".into()
-        } else {
-            "webhook".into()
-        };
+    if let Some(mode) = requested_mode.as_deref() {
+        if mode != "polling" && mode != "webhook" {
+            return Err(AppError::BadRequest("Invalid bot reception mode".into()));
+        }
+        bot.mode = mode.into();
     }
     if let Some(active) = req.is_active {
         bot.is_active = active;
     }
+    let reconfigure = requested_mode.is_some() || token_changed ||
+        (requested_active == Some(true) && !previous.is_active && bot.mode == "polling");
+    if reconfigure {
+        let tg = state.tg_client(&bot)?;
+        if bot.mode == "polling" {
+            reception_succeeded(tg.delete_webhook().await?, "disabling the webhook")?;
+            bot.webhook_url.clear();
+        } else {
+            if bot.webhook_url.trim().is_empty() {
+                return Err(AppError::BadRequest("请通过设置 Webhook 注册公网地址".into()));
+            }
+            reception_succeeded(tg.set_webhook(&bot.webhook_url, &bot.webhook_secret).await?, "setting the webhook")?;
+        }
+        bot.last_error = None;
+    }
     bot.updated_at = Utc::now().timestamp();
-    state.storage.update_bot(&bot).await?;
+    if let Err(error) = state.storage.update_bot(&bot).await {
+        if reconfigure {
+            tracing::error!(error = %error, "Bot save failed after changing Telegram reception");
+            return Err(AppError::Internal("Telegram reception settings changed but the bot could not be saved. Reconcile the webhook and mode before retrying.".into()));
+        }
+        return Err(error);
+    }
     Ok(Json(json!({ "ok": true, "bot": bot })))
 }
 
@@ -204,13 +271,16 @@ pub async fn set_webhook(
 
     let url = format!("{}/api/webhook/{}", base.trim_end_matches('/'), bot.id);
     let tg = state.tg_client(&bot)?;
-    tg.set_webhook(&url, &bot.webhook_secret).await?;
+    reception_succeeded(tg.set_webhook(&url, &bot.webhook_secret).await?, "setting the webhook")?;
 
     bot.webhook_url = url.clone();
     bot.mode = "webhook".to_string();
     bot.last_error = None;
     bot.updated_at = Utc::now().timestamp();
-    state.storage.update_bot(&bot).await?;
+    if let Err(error) = state.storage.update_bot(&bot).await {
+        tracing::error!(error = %error, "Bot save failed after registering Telegram webhook");
+        return Err(AppError::Internal("Telegram webhook was registered but the bot could not be saved. Reconcile the webhook and mode before retrying.".into()));
+    }
 
     Ok(Json(json!({ "ok": true, "webhook_url": url })))
 }
@@ -229,6 +299,6 @@ pub async fn sync_commands(
         return Err(AppError::Forbidden("Not owner of this bot".into()));
     }
     let tg = state.tg_client(&bot)?;
-    tg.set_my_commands(&default_bot_commands()).await?;
+    reception_succeeded(tg.set_my_commands(&default_bot_commands()).await?, "setting bot commands")?;
     Ok(Json(json!({ "ok": true })))
 }
