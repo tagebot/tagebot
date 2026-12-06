@@ -1,0 +1,1137 @@
+use crate::crypto::random_hex_token;
+use crate::engine::moderation::is_group_admin;
+use crate::engine::points::grant_points;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    BotRecord, GroupLotteryConfig, GroupRecord, Lottery, LotteryEntry, ScheduledJob,
+};
+use crate::state::AppState;
+use crate::telegram::{
+    escape_html, InlineKeyboardButton, InlineKeyboardMarkup, Message, TelegramClient,
+    User as TgUser,
+};
+use chrono::{DateTime, FixedOffset, Utc};
+use rand::seq::SliceRandom;
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use uuid::Uuid;
+
+static DRAW_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct DrawLockGuard(String);
+impl Drop for DrawLockGuard {
+    fn drop(&mut self) {
+        if let Some(m) = DRAW_LOCKS.get() {
+            m.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+}
+
+fn acquire_draw_lock(lottery_id: &str) -> AppResult<DrawLockGuard> {
+    let set = DRAW_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.insert(lottery_id.to_string()) {
+        return Err(AppError::Conflict("该抽奖正在开奖中，请勿重复操作".into()));
+    }
+    Ok(DrawLockGuard(lottery_id.to_string()))
+}
+
+fn parse_blacklist(raw: &str) -> HashSet<i64> {
+    raw.split(|c| c == ',' || c == '，' || c == '\n' || c == ' ')
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .collect()
+}
+
+fn effective_sponsor(lottery: &Lottery, cfg: &GroupLotteryConfig) -> String {
+    if !lottery.conditions.sponsor.trim().is_empty() {
+        lottery.conditions.sponsor.trim().to_string()
+    } else {
+        cfg.default_sponsor.trim().to_string()
+    }
+}
+
+fn format_sponsor_line(sponsor: &str) -> String {
+    if sponsor.is_empty() {
+        String::new()
+    } else {
+        format!("🤝 <b>本场开奖赞助商</b>：{}", escape_html(sponsor))
+    }
+}
+
+pub fn format_lottery_card(
+    lottery: &Lottery,
+    cfg: &GroupLotteryConfig,
+    participants: i64,
+) -> (String, InlineKeyboardMarkup) {
+    // Prize list formatted via prize_list_template
+    let prize_list = if !lottery.prizes.is_empty() {
+        lottery
+            .prizes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let row = cfg
+                    .prize_list_template
+                    .replace("{prizeName}", &escape_html(&p.name))
+                    .replace("{prizeCount}", &p.quantity.to_string());
+                format!("{}. {row}", i + 1)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        cfg.prize_list_template
+            .replace("{prizeName}", &escape_html(&lottery.prize))
+            .replace("{prizeCount}", &lottery.winner_count.to_string())
+    };
+
+    // Conditions
+    let mut cond_lines: Vec<String> = Vec::new();
+    if lottery.cost_points > 0 {
+        cond_lines.push(format!("• 消耗积分：<b>{}</b> 分", lottery.cost_points));
+    } else {
+        cond_lines.push("• 参与费用：<b>免费</b>".to_string());
+    }
+    if lottery.min_points > 0 {
+        cond_lines.push(format!("• 最低持有积分：<b>{}</b> 分", lottery.min_points));
+    }
+    if lottery.conditions.min_join_days > 0 {
+        cond_lines.push(format!("• 入群时长：满 <b>{}</b> 天", lottery.conditions.min_join_days));
+    }
+    if lottery.conditions.min_messages > 0 {
+        cond_lines.push(format!("• 群内发言：满 <b>{}</b> 条", lottery.conditions.min_messages));
+    }
+    if lottery.conditions.min_continuous_speech > 0 {
+        cond_lines.push(format!(
+            "• 连续群内发言：满 <b>{}</b> 次",
+            lottery.conditions.min_continuous_speech
+        ));
+    }
+    if lottery.conditions.min_checkins > 0 {
+        cond_lines.push(format!("• 累计签到：满 <b>{}</b> 次", lottery.conditions.min_checkins));
+    }
+    if lottery.conditions.min_invites > 0 {
+        cond_lines.push(format!("• 有效邀请：满 <b>{}</b> 人", lottery.conditions.min_invites));
+    }
+    if lottery.conditions.require_username {
+        cond_lines.push("• 账号要求：<b>必须设置 Telegram 用户名</b>".to_string());
+    }
+    if lottery.conditions.forbid_admins {
+        cond_lines.push("• 公平规则：<b>群管理员不可参与</b>".to_string());
+    }
+    if !lottery.conditions.required_chats.is_empty() {
+        let chat_names: Vec<String> = lottery
+            .conditions
+            .required_chats
+            .iter()
+            .map(|c| {
+                let label = if c.title.is_empty() {
+                    c.chat_id.to_string()
+                } else {
+                    escape_html(&c.title)
+                };
+                if !c.invite_link.is_empty() {
+                    format!("<a href=\"{}\">{}</a>", escape_html(&c.invite_link), label)
+                } else {
+                    format!("<b>{label}</b>")
+                }
+            })
+            .collect();
+        cond_lines.push(format!("• 必须关注/加入：{}", chat_names.join("、")));
+    }
+    let sponsor = effective_sponsor(lottery, cfg);
+    if !sponsor.is_empty() {
+        cond_lines.push(format!("• 开奖赞助商：<b>{}</b>", escape_html(&sponsor)));
+    }
+
+    let draw_rule = match lottery.draw_type.as_str() {
+        "count" => format!(
+            "🎯 开奖条件：满 <b>{}</b> 人自动开奖",
+            lottery.max_participants.unwrap_or(10)
+        ),
+        "time" => {
+            if let Some(ts) = lottery.draw_at {
+                let offset = FixedOffset::east_opt(8 * 3600).unwrap();
+                let dt = DateTime::from_timestamp(ts, 0)
+                    .map(|d| d.with_timezone(&offset).format("%Y-%m-%d %H:%M UTC+8").to_string())
+                    .unwrap_or_else(|| ts.to_string());
+                format!("⏰ 开奖时间：<b>{dt}</b>")
+            } else {
+                "⏰ 开奖方式：定时开奖".to_string()
+            }
+        }
+        _ => "🎲 开奖方式：管理员手动开奖".to_string(),
+    };
+
+    let desc_block = if lottery.description.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n📝 {}\n", escape_html(&lottery.description))
+    };
+
+    let tpl = match lottery.conditions.lottery_mode.as_str() {
+        "task" => &cfg.task_lottery_template,
+        "lotto" => &cfg.lotto_lottery_template,
+        "points" => &cfg.points_lottery_template,
+        "speech" => &cfg.speech_lottery_template,
+        _ => &cfg.basic_lottery_template,
+    };
+
+    let text = tpl
+        .replace("{title}", &escape_html(&lottery.title))
+        .replace("{desc}", &desc_block)
+        .replace("{prizeList}", &prize_list)
+        .replace("{conditions}", &cond_lines.join("\n"))
+        .replace("{drawRule}", &draw_rule)
+        .replace("{participants}", &participants.to_string())
+        .replace("{sponsor}", &escape_html(&sponsor));
+
+    let kb = InlineKeyboardMarkup {
+        inline_keyboard: vec![vec![InlineKeyboardButton {
+            text: format!("🎟️ 立即参与抽奖 ({participants})"),
+            callback_data: Some(format!("lottery:join:{}", lottery.id)),
+            url: None,
+        }]],
+    };
+
+    (text, kb)
+}
+
+pub async fn publish_lottery_to_group(
+    state: &AppState,
+    bot: &BotRecord,
+    lottery: &mut Lottery,
+) -> AppResult<()> {
+    let cfg = state
+        .storage
+        .get_group(&lottery.group_id)
+        .await?
+        .map(|g| g.settings.lottery)
+        .unwrap_or_default();
+
+    let tg = state.tg_client(bot)?;
+    let (text, kb) = format_lottery_card(lottery, &cfg, 0);
+    let sent = tg
+        .send_message(
+            lottery.tg_chat_id,
+            &text,
+            Some("HTML"),
+            Some(kb),
+            None,
+            None,
+        )
+        .await?;
+    lottery.tg_message_id = sent.message_id;
+    state.storage.update_lottery(lottery).await?;
+
+    // Pin lottery message if enabled
+    if cfg.pin_lottery_message {
+        let _ = tg.pin_chat_message(lottery.tg_chat_id, sent.message_id, false).await;
+    }
+
+    if lottery.draw_type == "time" {
+        if let Some(draw_at) = lottery.draw_at {
+            let job = ScheduledJob {
+                id: Uuid::new_v4().to_string(),
+                job_type: "lottery_draw".to_string(),
+                payload_json: json!({ "lottery_id": lottery.id }).to_string(),
+                run_at: draw_at,
+                status: "pending".to_string(),
+                last_error: None,
+                created_at: Utc::now().timestamp(),
+            };
+            state.storage.enqueue_job(&job).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn refresh_lottery_card(state: &AppState, lottery_id: &str) -> AppResult<()> {
+    let Some(lottery) = state.storage.get_lottery(lottery_id).await? else {
+        return Ok(());
+    };
+    if lottery.status != "active" || lottery.tg_message_id <= 0 {
+        return Ok(());
+    }
+    let cfg = state
+        .storage
+        .get_group(&lottery.group_id)
+        .await?
+        .map(|g| g.settings.lottery)
+        .unwrap_or_default();
+    if let Some(bot) = state.storage.get_bot(&lottery.bot_id).await? {
+        if let Ok(tg) = state.tg_client(&bot) {
+            let (text, kb) = format_lottery_card(&lottery, &cfg, lottery.participant_count);
+            let _ = tg
+                .edit_message_text(
+                    lottery.tg_chat_id,
+                    lottery.tg_message_id,
+                    &text,
+                    Some("HTML"),
+                    Some(kb),
+                )
+                .await;
+        }
+    }
+    Ok(())
+}
+
+/// Handle group lottery query command (default: `抽奖`) with auto-delete
+pub async fn handle_group_lottery_query(
+    state: &AppState,
+    bot: &BotRecord,
+    group: &GroupRecord,
+    tg: &TelegramClient,
+    msg: &Message,
+) -> AppResult<()> {
+    let cfg = &group.settings.lottery;
+    let del_secs = cfg.query_delete_secs;
+    if del_secs > 0 {
+        schedule_delete(state, &bot.id, group.tg_chat_id, msg.message_id, del_secs).await;
+    }
+
+    let active: Vec<Lottery> = state
+        .storage
+        .list_lotteries(Some(&group.id), None)
+        .await?
+        .into_iter()
+        .filter(|l| l.status == "active")
+        .collect();
+
+    if active.is_empty() {
+        if let Ok(sent) = tg
+            .send_message(
+                group.tg_chat_id,
+                &cfg.no_lottery_template,
+                Some("HTML"),
+                None,
+                Some(msg.message_id),
+                msg.message_thread_id,
+            )
+            .await
+        {
+            schedule_delete(state, &bot.id, group.tg_chat_id, sent.message_id, del_secs).await;
+        }
+        return Ok(());
+    }
+
+    let mut list_lines = Vec::new();
+    let mut rows = Vec::new();
+    for (idx, l) in active.iter().enumerate() {
+        list_lines.push(format!(
+            "{}. <b>{}</b> — 已参与 {} 人（名额 {} 人）",
+            idx + 1,
+            escape_html(&l.title),
+            l.participant_count,
+            l.winner_count
+        ));
+        rows.push(vec![InlineKeyboardButton {
+            text: format!("🎟️ 参与：{} ({}人)", l.title, l.participant_count),
+            callback_data: Some(format!("lottery:join:{}", l.id)),
+            url: None,
+        }]);
+    }
+
+    let text = cfg
+        .query_summary_template
+        .replace("{count}", &active.len().to_string())
+        .replace("{list}", &list_lines.join("\n"));
+
+    if let Ok(sent) = tg
+        .send_message(
+            group.tg_chat_id,
+            &text,
+            Some("HTML"),
+            Some(InlineKeyboardMarkup {
+                inline_keyboard: rows,
+            }),
+            Some(msg.message_id),
+            msg.message_thread_id,
+        )
+        .await
+    {
+        schedule_delete(state, &bot.id, group.tg_chat_id, sent.message_id, del_secs).await;
+    }
+    Ok(())
+}
+
+async fn schedule_delete(state: &AppState, bot_id: &str, chat_id: i64, msg_id: i64, secs: i64) {
+    if secs <= 0 || msg_id <= 0 {
+        return;
+    }
+    let now = Utc::now().timestamp();
+    let _ = state
+        .storage
+        .enqueue_job(&ScheduledJob {
+            id: Uuid::new_v4().to_string(),
+            job_type: "delete_message".to_string(),
+            payload_json: json!({ "bot_id": bot_id, "chat_id": chat_id, "message_id": msg_id })
+                .to_string(),
+            run_at: now + secs,
+            status: "pending".to_string(),
+            last_error: None,
+            created_at: now,
+        })
+        .await;
+}
+
+pub async fn handle_lottery_join(
+    state: &AppState,
+    tg: &TelegramClient,
+    callback_id: &str,
+    from: &TgUser,
+    lottery_id: &str,
+) -> AppResult<()> {
+    let Some(lottery) = state.storage.get_lottery(lottery_id).await? else {
+        let _ = tg
+            .answer_callback_query(callback_id, Some("抽奖不存在"), true)
+            .await;
+        return Ok(());
+    };
+    let cfg = state
+        .storage
+        .get_group(&lottery.group_id)
+        .await?
+        .map(|g| g.settings.lottery)
+        .unwrap_or_default();
+
+    if lottery.status != "active" {
+        let msg = cfg
+            .join_failed_template
+            .replace("{reason}", "该抽奖已结束");
+        let _ = tg.answer_callback_query(callback_id, Some(&msg), true).await;
+        return Ok(());
+    }
+
+    let now = Utc::now().timestamp();
+    let member = state.storage.get_member(&lottery.group_id, from.id).await?;
+    let current_points = member.as_ref().map(|m| m.points).unwrap_or(0);
+    let msg_count = member.as_ref().map(|m| m.message_count).unwrap_or(0);
+    let checkin_count = member.as_ref().map(|m| m.total_checkins).unwrap_or(0);
+    let join_days = member
+        .as_ref()
+        .map(|m| (now - m.joined_at).max(0) / 86400)
+        .unwrap_or(0);
+
+    let fail = |reason: String| cfg.join_failed_template.replace("{reason}", &reason);
+
+    // M7-03: require_username
+    if lottery.conditions.require_username
+        && from.username.as_deref().unwrap_or("").trim().is_empty()
+    {
+        let _ = tg
+            .answer_callback_query(
+                callback_id,
+                Some(&fail("参与本场抽奖必须先设置 Telegram 用户名 (@username)".into())),
+                true,
+            )
+            .await;
+        return Ok(());
+    }
+
+    // M7-04: forbid_admins
+    if lottery.conditions.forbid_admins && is_group_admin(tg, lottery.tg_chat_id, from.id).await {
+        let _ = tg
+            .answer_callback_query(
+                callback_id,
+                Some(&fail("本场抽奖已开启「禁止群管理员参与」".into())),
+                true,
+            )
+            .await;
+        return Ok(());
+    }
+
+    // M7-03: min_invites
+    if lottery.conditions.min_invites > 0 {
+        let invited = state
+            .storage
+            .get_user_invite_link(&lottery.group_id, from.id)
+            .await?
+            .map(|l| l.uses_count)
+            .unwrap_or(0);
+        if invited < lottery.conditions.min_invites {
+            let _ = tg
+                .answer_callback_query(
+                    callback_id,
+                    Some(&fail(format!(
+                        "邀请人数不足！需至少邀请 {} 人（当前 {} 人）",
+                        lottery.conditions.min_invites, invited
+                    ))),
+                    true,
+                )
+                .await;
+            return Ok(());
+        }
+    }
+
+    if lottery.conditions.min_join_days > 0 && join_days < lottery.conditions.min_join_days {
+        let _ = tg
+            .answer_callback_query(
+                callback_id,
+                Some(&fail(format!(
+                    "入群需满 {} 天（当前 {} 天）",
+                    lottery.conditions.min_join_days, join_days
+                ))),
+                true,
+            )
+            .await;
+        return Ok(());
+    }
+    let req_msgs = lottery
+        .conditions
+        .min_messages
+        .max(lottery.conditions.min_continuous_speech);
+    if req_msgs > 0 && msg_count < req_msgs {
+        let _ = tg
+            .answer_callback_query(
+                callback_id,
+                Some(&fail(format!("群内发言需满 {req_msgs} 条（当前 {msg_count} 条）"))),
+                true,
+            )
+            .await;
+        return Ok(());
+    }
+    if lottery.conditions.min_checkins > 0 && checkin_count < lottery.conditions.min_checkins {
+        let _ = tg
+            .answer_callback_query(
+                callback_id,
+                Some(&fail(format!(
+                    "累计签到需满 {} 次（当前 {} 次）",
+                    lottery.conditions.min_checkins, checkin_count
+                ))),
+                true,
+            )
+            .await;
+        return Ok(());
+    }
+    let min_pts = lottery.min_points.max(cfg.default_min_points);
+    if min_pts > 0 && current_points < min_pts {
+        let _ = tg
+            .answer_callback_query(
+                callback_id,
+                Some(&fail(format!(
+                    "最低持有积分需达 {min_pts} 分（当前 {current_points} 分）"
+                ))),
+                true,
+            )
+            .await;
+        return Ok(());
+    }
+    if lottery.cost_points > 0 && current_points < lottery.cost_points {
+        let _ = tg
+            .answer_callback_query(
+                callback_id,
+                Some(&fail(format!(
+                    "参与需消耗 {} 积分（当前 {} 分）",
+                    lottery.cost_points, current_points
+                ))),
+                true,
+            )
+            .await;
+        return Ok(());
+    }
+
+    for req_chat in &lottery.conditions.required_chats {
+        let joined = match tg.get_chat_member(req_chat.chat_id, from.id).await {
+            Ok(cm) => matches!(
+                cm.status.as_str(),
+                "creator" | "administrator" | "member" | "restricted"
+            ),
+            Err(_) => false,
+        };
+        if !joined {
+            let title = if req_chat.title.is_empty() {
+                req_chat.chat_id.to_string()
+            } else {
+                req_chat.title.clone()
+            };
+            let _ = tg
+                .answer_callback_query(
+                    callback_id,
+                    Some(&fail(format!("请先关注/加入「{title}」"))),
+                    true,
+                )
+                .await;
+            return Ok(());
+        }
+    }
+
+    let entry = LotteryEntry {
+        id: Uuid::new_v4().to_string(),
+        lottery_id: lottery.id.clone(),
+        tg_user_id: from.id,
+        username: from.username.clone().unwrap_or_default(),
+        display_name: from.display_name(),
+        is_winner: false,
+        prize_name: String::new(),
+        redeem_code: String::new(),
+        redeem_status: String::new(),
+        redeemed_by: String::new(),
+        redeemed_at: None,
+        created_at: now,
+    };
+    let inserted = state.storage.add_lottery_entry(&entry).await?;
+    if !inserted {
+        let _ = tg
+            .answer_callback_query(callback_id, Some(&cfg.already_joined_template), false)
+            .await;
+        return Ok(());
+    }
+
+    if lottery.cost_points > 0 {
+        let _ = grant_points(
+            state,
+            &lottery.group_id,
+            from.id,
+            -lottery.cost_points,
+            "lottery_cost",
+            &format!("参与抽奖：{}", lottery.title),
+        )
+        .await;
+    }
+
+    let entries = state.storage.list_lottery_entries(&lottery.id).await?;
+    let count = entries.len() as i64;
+
+    let ok_popup = if lottery.conditions.lottery_mode == "lotto" {
+        cfg.lotto_join_template
+            .replace("{participants}", &count.to_string())
+    } else {
+        cfg.join_success_template
+            .replace("{participants}", &count.to_string())
+    };
+    let _ = tg
+        .answer_callback_query(callback_id, Some(&ok_popup), false)
+        .await;
+
+    let (card_text, kb) = format_lottery_card(&lottery, &cfg, count);
+    if lottery.tg_message_id > 0 {
+        let _ = tg
+            .edit_message_text(
+                lottery.tg_chat_id,
+                lottery.tg_message_id,
+                &card_text,
+                Some("HTML"),
+                Some(kb),
+            )
+            .await;
+    }
+
+    if lottery.draw_type == "count" {
+        if let Some(max_p) = lottery.max_participants {
+            if count >= max_p {
+                let _ = draw_lottery(state, &lottery.id).await;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn draw_lottery(state: &AppState, lottery_id: &str) -> AppResult<Vec<LotteryEntry>> {
+    let _lock = acquire_draw_lock(lottery_id)?;
+
+    let mut lottery = state
+        .storage
+        .get_lottery(lottery_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Lottery not found".into()))?;
+
+    if lottery.status != "active" {
+        return Err(AppError::BadRequest("Lottery is not active".into()));
+    }
+
+    let cfg = state
+        .storage
+        .get_group(&lottery.group_id)
+        .await?
+        .map(|g| g.settings.lottery)
+        .unwrap_or_default();
+
+    let all_entries = state.storage.list_lottery_entries(&lottery.id).await?;
+    let total = all_entries.len();
+
+    let blacklist = if cfg.silent_blacklist_enabled {
+        parse_blacklist(&cfg.silent_blacklist_user_ids)
+    } else {
+        HashSet::new()
+    };
+
+    let mut eligible: Vec<LotteryEntry> = all_entries
+        .into_iter()
+        .filter(|e| !blacklist.contains(&e.tg_user_id))
+        .collect();
+
+    // M7-02: Strategy selection across 7 lottery modes (rank-based vs cryptographic random)
+    match lottery.conditions.lottery_mode.as_str() {
+        "speech_rank" => {
+            let mut scores: HashMap<i64, i64> = HashMap::new();
+            for e in &eligible {
+                let cnt = state
+                    .storage
+                    .get_member(&lottery.group_id, e.tg_user_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|m| m.message_count)
+                    .unwrap_or(0);
+                scores.insert(e.tg_user_id, cnt);
+            }
+            sort_entries_by_score(&mut eligible, &scores);
+        }
+        "invite_rank" => {
+            let mut scores: HashMap<i64, i64> = HashMap::new();
+            for e in &eligible {
+                let cnt = state
+                    .storage
+                    .get_user_invite_link(&lottery.group_id, e.tg_user_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|l| l.uses_count)
+                    .unwrap_or(0);
+                scores.insert(e.tg_user_id, cnt);
+            }
+            sort_entries_by_score(&mut eligible, &scores);
+        }
+        _ => {
+            let mut rng = rand::thread_rng();
+            eligible.shuffle(&mut rng);
+        }
+    }
+
+    let mut prize_slots: Vec<String> = Vec::new();
+    if !lottery.prizes.is_empty() {
+        for p in &lottery.prizes {
+            for _ in 0..p.quantity.max(1) {
+                prize_slots.push(p.name.clone());
+            }
+        }
+    } else {
+        for _ in 0..lottery.winner_count.max(1) {
+            prize_slots.push(lottery.prize.clone());
+        }
+    }
+
+    // M7-04: Optional recheck_on_draw (verify candidate is still in group/required chats; auto-substitute if not)
+    let bot_opt = state.storage.get_bot(&lottery.bot_id).await?;
+    let tg_opt = bot_opt.as_ref().and_then(|b| state.tg_client(b).ok());
+
+    let mut winners: Vec<LotteryEntry> = Vec::new();
+    let mut winner_triples: Vec<(i64, String, String)> = Vec::new();
+    let mut slot_idx = 0usize;
+
+    for entry in eligible {
+        if slot_idx >= prize_slots.len() {
+            break;
+        }
+        if lottery.conditions.recheck_on_draw {
+            if let Some(tg) = &tg_opt {
+                let in_group = match tg.get_chat_member(lottery.tg_chat_id, entry.tg_user_id).await {
+                    Ok(cm) => matches!(cm.status.as_str(), "creator" | "administrator" | "member" | "restricted"),
+                    Err(_) => false,
+                };
+                if !in_group {
+                    continue; // Auto-substitute next candidate!
+                }
+                let mut all_subs_ok = true;
+                for rc in &lottery.conditions.required_chats {
+                    let ok = match tg.get_chat_member(rc.chat_id, entry.tg_user_id).await {
+                        Ok(cm) => matches!(cm.status.as_str(), "creator" | "administrator" | "member" | "restricted"),
+                        Err(_) => false,
+                    };
+                    if !ok {
+                        all_subs_ok = false;
+                        break;
+                    }
+                }
+                if !all_subs_ok {
+                    continue;
+                }
+            }
+        }
+        let prize_name = prize_slots[slot_idx].clone();
+        slot_idx += 1;
+        let code = format!("WIN-{}", random_hex_token(4).to_uppercase());
+        let mut w = entry;
+        w.is_winner = true;
+        w.prize_name = prize_name.clone();
+        w.redeem_code = code.clone();
+        w.redeem_status = "pending".to_string();
+        winner_triples.push((w.tg_user_id, prize_name, code));
+        winners.push(w);
+    }
+
+    if !winner_triples.is_empty() {
+        state
+            .storage
+            .mark_lottery_winners(&lottery.id, &winner_triples)
+            .await?;
+    }
+
+    lottery.status = "drawn".to_string();
+    lottery.drawn_at = Some(Utc::now().timestamp());
+    state.storage.update_lottery(&lottery).await?;
+
+    let sponsor = effective_sponsor(&lottery, &cfg);
+    let sponsor_line = format_sponsor_line(&sponsor);
+
+    if let Some(bot) = state.storage.get_bot(&lottery.bot_id).await? {
+        if let Ok(tg) = state.tg_client(&bot) {
+            let announce = if total == 0 {
+                cfg.draw_no_participants_template
+                    .replace("{title}", &escape_html(&lottery.title))
+            } else if winners.is_empty() {
+                cfg.no_winner_template
+                    .replace("{title}", &escape_html(&lottery.title))
+            } else {
+                let winner_lines = winners
+                    .iter()
+                    .map(|w| {
+                        let link = format!(
+                            "<a href=\"tg://user?id={}\">{}</a>",
+                            w.tg_user_id,
+                            escape_html(&w.display_name)
+                        );
+                        cfg.draw_prize_template
+                            .replace("{nickNameLink}", &link)
+                            .replace("{prizeName}", &escape_html(&w.prize_name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                cfg.draw_result_template
+                    .replace("{title}", &escape_html(&lottery.title))
+                    .replace("{total}", &total.to_string())
+                    .replace("{winnersList}", &winner_lines)
+                    .replace("{sponsorLine}", &sponsor_line)
+                    .replace("{sponsor}", &escape_html(&sponsor))
+            };
+
+            if let Ok(sent_res) = tg
+                .send_message(lottery.tg_chat_id, &announce, Some("HTML"), None, None, None)
+                .await
+            {
+                if cfg.pin_result_message {
+                    let _ = tg
+                        .pin_chat_message(lottery.tg_chat_id, sent_res.message_id, false)
+                        .await;
+                }
+            }
+
+            // DM each winner with their unique redeem code!
+            for w in &winners {
+                let dm = cfg
+                    .congrats_dm_template
+                    .replace("{title}", &escape_html(&lottery.title))
+                    .replace("{prizeName}", &escape_html(&w.prize_name))
+                    .replace("{redeemCode}", &w.redeem_code)
+                    .replace("{sponsorLine}", &sponsor_line)
+                    .replace("{sponsor}", &escape_html(&sponsor));
+                let _ = tg
+                    .send_message(w.tg_user_id, &dm, Some("HTML"), None, None, None)
+                    .await;
+            }
+
+            if lottery.tg_message_id > 0 {
+                let closed_text = format!(
+                    "🏁 <b>[已开奖] {}</b>\n👥 参与人数：{} 人\n🏆 中奖人数：{} 人",
+                    escape_html(&lottery.title),
+                    total,
+                    winners.len()
+                );
+                let _ = tg
+                    .edit_message_text(
+                        lottery.tg_chat_id,
+                        lottery.tg_message_id,
+                        &closed_text,
+                        Some("HTML"),
+                        None,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    Ok(winners)
+}
+
+pub async fn cancel_lottery(state: &AppState, lottery_id: &str) -> AppResult<()> {
+    let mut lottery = state
+        .storage
+        .get_lottery(lottery_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Lottery not found".into()))?;
+    if lottery.status != "active" {
+        return Err(AppError::BadRequest("Lottery is not active".into()));
+    }
+
+    let cfg = state
+        .storage
+        .get_group(&lottery.group_id)
+        .await?
+        .map(|g| g.settings.lottery)
+        .unwrap_or_default();
+
+    if lottery.cost_points > 0 {
+        let entries = state.storage.list_lottery_entries(&lottery.id).await?;
+        for e in entries {
+            let _ = grant_points(
+                state,
+                &lottery.group_id,
+                e.tg_user_id,
+                lottery.cost_points,
+                "lottery_refund",
+                &format!("抽奖取消退还积分：{}", lottery.title),
+            )
+            .await;
+        }
+    }
+
+    lottery.status = "cancelled".to_string();
+    state.storage.update_lottery(&lottery).await?;
+
+    // Send group cancellation notice
+    if let Some(bot) = state.storage.get_bot(&lottery.bot_id).await? {
+        if let Ok(tg) = state.tg_client(&bot) {
+            let refund_note = if lottery.cost_points > 0 {
+                cfg.cancel_refund_text.clone()
+            } else {
+                String::new()
+            };
+            let notice = cfg
+                .cancel_group_notice_template
+                .replace("{title}", &escape_html(&lottery.title))
+                .replace("{refundNote}", &escape_html(&refund_note));
+            let _ = tg
+                .send_message(lottery.tg_chat_id, &notice, Some("HTML"), None, None, None)
+                .await;
+        }
+    }
+    Ok(())
+}
+
+/// Winner private DM: `/mywins` or `中奖码` to view their lottery redeem codes
+pub async fn handle_my_wins_dm(
+    state: &AppState,
+    tg: &TelegramClient,
+    sender: &TgUser,
+) -> AppResult<()> {
+    let wins = state.storage.list_user_winning_entries(sender.id, 20).await?;
+    if wins.is_empty() {
+        let _ = tg
+            .send_message(
+                sender.id,
+                "📭 你暂时还没有中奖记录，快去群里参与抽奖吧！",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        return Ok(());
+    }
+
+    let mut lines = vec!["🏆 <b>我的中奖兑换码清单</b>\n".to_string()];
+    for (idx, w) in wins.iter().enumerate() {
+        let status = if w.redeem_status == "used" {
+            "✅ 已核销"
+        } else {
+            "⏳ 待核销"
+        };
+        let mut sponsor_hint = String::new();
+        if let Ok(Some(l)) = state.storage.get_lottery(&w.lottery_id).await {
+            let s = l.conditions.sponsor.trim();
+            if !s.is_empty() {
+                sponsor_hint = format!(" | 赞助商：{}", escape_html(s));
+            }
+        }
+        lines.push(format!(
+            "{}. <b>{}</b> — <code>{}</code> [{}]{}",
+            idx + 1,
+            escape_html(&w.prize_name),
+            w.redeem_code,
+            status,
+            sponsor_hint
+        ));
+    }
+    lines.push("\n💡 将兑换码发给对应开奖赞助商，赞助商私信机器人发送 <code>/verifywin 兑换码</code> 即可完成核销。".to_string());
+
+    let _ = tg
+        .send_message(sender.id, &lines.join("\n"), Some("HTML"), None, None, None)
+        .await;
+    Ok(())
+}
+
+/// Sponsor private DM: `/verifywin <WIN-XXXXXXXX>` to verify & redeem a winner's prize!
+pub async fn handle_sponsor_verify_win_dm(
+    state: &AppState,
+    tg: &TelegramClient,
+    sender: &TgUser,
+    code_raw: &str,
+) -> AppResult<bool> {
+    let code = code_raw.trim().to_uppercase();
+    if !code.starts_with("WIN-") {
+        return Ok(false);
+    }
+
+    let Some(entry) = state.storage.get_lottery_entry_by_redeem_code(&code).await? else {
+        let _ = tg
+            .send_message(sender.id, "❌ 未找到该中奖兑换码，请检查输入是否正确。", None, None, None, None)
+            .await;
+        return Ok(true);
+    };
+
+    let Some(lottery) = state.storage.get_lottery(&entry.lottery_id).await? else {
+        return Ok(true);
+    };
+    let cfg = state
+        .storage
+        .get_group(&lottery.group_id)
+        .await?
+        .map(|g| g.settings.lottery)
+        .unwrap_or_default();
+    let sponsor = effective_sponsor(&lottery, &cfg);
+
+    // Authorize sponsor (match numeric ID or @username) OR group admin
+    let mut authorized = false;
+    if !sponsor.is_empty() {
+        let clean_sponsor = sponsor.trim_start_matches('@').to_lowercase();
+        if clean_sponsor == sender.id.to_string() {
+            authorized = true;
+        } else if let Some(uname) = &sender.username {
+            if uname.to_lowercase() == clean_sponsor {
+                authorized = true;
+            }
+        }
+    }
+    if !authorized {
+        // Also allow group admin to verify
+        if let Ok(cm) = tg.get_chat_member(lottery.tg_chat_id, sender.id).await {
+            if cm.status == "creator" || cm.status == "administrator" {
+                authorized = true;
+            }
+        }
+    }
+
+    if !authorized {
+        let _ = tg
+            .send_message(
+                sender.id,
+                "🚫 核销失败：您不是本场抽奖配置的开奖赞助商或群管理员。",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        return Ok(true);
+    }
+
+    if entry.redeem_status == "used" {
+        let _ = tg
+            .send_message(
+                sender.id,
+                &format!(
+                    "⚠️ 兑换码 <code>{}</code> 已被核销（核销人：{}）。",
+                    escape_html(&code),
+                    escape_html(&entry.redeemed_by)
+                ),
+                Some("HTML"),
+                None,
+                None,
+                None,
+            )
+            .await;
+        return Ok(true);
+    }
+
+    let now = Utc::now().timestamp();
+    let operator = sender
+        .username
+        .as_ref()
+        .map(|u| format!("@{u}"))
+        .unwrap_or_else(|| sender.display_name());
+    state
+        .storage
+        .mark_lottery_entry_redeemed(&entry.id, &operator, now)
+        .await?;
+
+    let _ = tg
+        .send_message(
+            sender.id,
+            &format!(
+                "✅ <b>赞助商奖品核销成功！</b>\n\n🎉 活动：<b>{}</b>\n🎁 奖品：<b>{}</b>\n🔑 兑换码：<code>{}</code>\n👤 中奖人：{} (<code>{}</code>)\n🤝 核销人：{}",
+                escape_html(&lottery.title),
+                escape_html(&entry.prize_name),
+                escape_html(&code),
+                escape_html(&entry.display_name),
+                entry.tg_user_id,
+                escape_html(&operator)
+            ),
+            Some("HTML"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    Ok(true)
+}
+
+pub fn sort_entries_by_score(entries: &mut [LotteryEntry], scores: &HashMap<i64, i64>) {
+    entries.sort_by(|a, b| {
+        let sa = scores.get(&a.tg_user_id).copied().unwrap_or(0);
+        let sb = scores.get(&b.tg_user_id).copied().unwrap_or(0);
+        sb.cmp(&sa).then_with(|| a.created_at.cmp(&b.created_at))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry(uid: i64, ts: i64) -> LotteryEntry {
+        LotteryEntry {
+            id: uid.to_string(),
+            lottery_id: "l1".into(),
+            tg_user_id: uid,
+            username: format!("u{uid}"),
+            display_name: format!("User {uid}"),
+            is_winner: false,
+            prize_name: String::new(),
+            redeem_code: String::new(),
+            redeem_status: String::new(),
+            redeemed_by: String::new(),
+            redeemed_at: None,
+            created_at: ts,
+        }
+    }
+
+    #[test]
+    fn test_rank_lottery_sorting() {
+        let mut entries = vec![mk_entry(1, 100), mk_entry(2, 101), mk_entry(3, 102)];
+        let mut scores = HashMap::new();
+        scores.insert(1, 10);
+        scores.insert(2, 50);
+        scores.insert(3, 50);
+        sort_entries_by_score(&mut entries, &scores);
+        assert_eq!(entries[0].tg_user_id, 2); // highest score, earliest tie-break
+        assert_eq!(entries[1].tg_user_id, 3);
+        assert_eq!(entries[2].tg_user_id, 1);
+    }
+
+    #[test]
+    fn test_silent_blacklist_parser() {
+        let bl = parse_blacklist("1001, 1002，1003\n1004");
+        assert!(bl.contains(&1001));
+        assert!(bl.contains(&1003));
+        assert!(bl.contains(&1004));
+        assert!(!bl.contains(&9999));
+    }
+
+    #[test]
+    fn test_draw_lock_reentrancy_guard() {
+        let _g1 = acquire_draw_lock("lot_test_lock").expect("first lock should succeed");
+        assert!(acquire_draw_lock("lot_test_lock").is_err(), "concurrent lock must fail");
+    }
+}

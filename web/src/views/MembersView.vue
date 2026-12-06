@@ -1,0 +1,152 @@
+<script setup lang="ts">
+import { ref, onMounted, watch } from 'vue'
+import {
+  NCard, NInput, NButton, NSpace, NTag, NModal, NForm, NFormItem,
+  NInputNumber, NTable, NEmpty, useMessage
+} from 'naive-ui'
+import { apiFetch } from '../api/client'
+import { useGroupStore } from '../stores/group'
+import NoGroupSelected from '../components/NoGroupSelected.vue'
+
+const groupStore = useGroupStore()
+const message = useMessage()
+const search = ref('')
+const members = ref<any[]>([])
+const pointsModal = ref({
+  show: false,
+  tg_user_id: 0,
+  name: '',
+  delta: 10,
+  remark: '',
+})
+
+async function loadMembers() {
+  if (!groupStore.currentGroupId) return
+  try {
+    const q = search.value ? `?search=${encodeURIComponent(search.value)}` : ''
+    const res = await apiFetch(`/api/groups/${groupStore.currentGroupId}/members${q}`)
+    members.value = res.members || []
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+watch(() => groupStore.currentGroupId, loadMembers)
+onMounted(loadMembers)
+
+async function submitPoints() {
+  if (!groupStore.currentGroupId) return
+  try {
+    await apiFetch(`/api/groups/${groupStore.currentGroupId}/members/${pointsModal.value.tg_user_id}/points`, {
+      method: 'POST',
+      body: JSON.stringify({ delta: pointsModal.value.delta, remark: pointsModal.value.remark }),
+    })
+    message.success('积分调整成功')
+    pointsModal.value.show = false
+    await loadMembers()
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function doAction(tgUserId: number, action: string) {
+  if (!groupStore.currentGroupId) return
+  try {
+    await apiFetch(`/api/groups/${groupStore.currentGroupId}/members/${tgUserId}/action`, {
+      method: 'POST',
+      body: JSON.stringify({ action, mute_minutes: 60 }),
+    })
+    message.success(`操作 ${action} 已执行`)
+    await loadMembers()
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+</script>
+
+<template>
+  <div class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h1 class="text-2xl font-bold text-slate-900">📇 群成员档案库</h1>
+      <NSpace>
+        <NInput v-model:value="search" placeholder="搜索昵称 / @username / ID" class="w-60" @keyup.enter="loadMembers" />
+        <NButton type="primary" @click="loadMembers">查询成员</NButton>
+      </NSpace>
+    </div>
+
+    <NoGroupSelected v-if="!groupStore.currentGroup" />
+
+    <NCard v-else class="rounded-xl shadow-sm">
+      <NEmpty v-if="members.length === 0" description="暂无群成员记录" />
+      <NTable v-else :bordered="false" :single-line="false" size="small">
+        <thead>
+          <tr>
+            <th>成员昵称</th>
+            <th>Telegram ID</th>
+            <th>积分余额</th>
+            <th>签到（累计/连签）</th>
+            <th>有效发言</th>
+            <th>状态标签</th>
+            <th>快捷治理操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="m in members" :key="m.id">
+            <td>
+              <div class="font-medium">{{ m.first_name }} {{ m.last_name }}</div>
+              <div class="text-xs text-slate-400">{{ m.username ? '@' + m.username : '-' }}</div>
+            </td>
+            <td class="font-mono text-xs">{{ m.tg_user_id }}</td>
+            <td class="font-bold text-indigo-600">{{ m.points }}</td>
+            <td>{{ m.total_checkins }} / {{ m.checkin_streak }}天</td>
+            <td>{{ m.message_count }}</td>
+            <td>
+              <NSpace size="small">
+                <NTag v-if="m.is_whitelisted" size="small" type="success">白名单</NTag>
+                <NTag v-if="m.is_muted" size="small" type="warning">禁言中</NTag>
+                <NTag v-if="m.is_banned" size="small" type="error">已封禁</NTag>
+                <NTag v-if="m.warns_count > 0" size="small" type="warning">警告 {{ m.warns_count }}</NTag>
+              </NSpace>
+            </td>
+            <td>
+              <NSpace size="small">
+                <NButton
+                  size="tiny"
+                  type="primary"
+                  secondary
+                  @click="pointsModal = { show: true, tg_user_id: m.tg_user_id, name: m.first_name || String(m.tg_user_id), delta: 10, remark: '' }"
+                >
+                  调积分
+                </NButton>
+                <NButton size="tiny" @click="doAction(m.tg_user_id, m.is_whitelisted ? 'unwhitelist' : 'whitelist')">
+                  {{ m.is_whitelisted ? '移白名单' : '加白名单' }}
+                </NButton>
+                <NButton v-if="m.warns_count > 0" size="tiny" @click="doAction(m.tg_user_id, 'reset_warns')">
+                  清零警告
+                </NButton>
+                <NButton size="tiny" type="warning" @click="doAction(m.tg_user_id, m.is_muted ? 'unmute' : 'mute')">
+                  {{ m.is_muted ? '解禁' : '禁言1h' }}
+                </NButton>
+                <NButton size="tiny" type="error" @click="doAction(m.tg_user_id, m.is_banned ? 'unban' : 'ban')">
+                  {{ m.is_banned ? '解封' : '封禁' }}
+                </NButton>
+              </NSpace>
+            </td>
+          </tr>
+        </tbody>
+      </NTable>
+    </NCard>
+
+    <NModal v-model:show="pointsModal.show" preset="card" :title="`调整积分：${pointsModal.name}`" class="max-w-md">
+      <NForm>
+        <NFormItem label="积分变动值（正数增加，负数扣除）">
+          <NInputNumber v-model:value="pointsModal.delta" class="w-full" />
+        </NFormItem>
+        <NFormItem label="备注说明">
+          <NInput v-model:value="pointsModal.remark" placeholder="例如：活动奖励" />
+        </NFormItem>
+        <NButton type="primary" block @click="submitPoints">确认提交</NButton>
+      </NForm>
+    </NModal>
+  </div>
+</template>

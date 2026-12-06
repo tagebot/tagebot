@@ -1,0 +1,363 @@
+//! Run only against a dedicated disposable PostgreSQL database:
+//! TELEOPS_TEST_POSTGRES_URL=postgres://... cargo test postgres_tests -- --ignored
+use super::*;
+use std::sync::Arc;
+use tokio::task::JoinSet;
+
+async fn fixture() -> (Arc<PostgresStorage>, String) {
+    let url = std::env::var("TELEOPS_TEST_POSTGRES_URL")
+        .expect("TELEOPS_TEST_POSTGRES_URL must point to a disposable test database");
+    (
+        Arc::new(PostgresStorage::connect(&url).await.unwrap()),
+        Uuid::new_v4().to_string(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn entities_settings_scope_and_bigint_ids() {
+    let (repo, prefix) = fixture().await;
+    let user = User {
+        id: format!("{prefix}-user"),
+        username: format!("{prefix}-username"),
+        password_hash: "test".into(),
+        role: "tenant_admin".into(),
+        totp_secret: None,
+        totp_enabled: false,
+        telegram_id: Some(6_000_000_001),
+        is_active: true,
+        created_at: 1,
+        updated_at: 1,
+    };
+    repo.create_user(&user).await.unwrap();
+    assert_eq!(
+        repo.get_user_by_username(&user.username)
+            .await
+            .unwrap()
+            .unwrap()
+            .telegram_id,
+        user.telegram_id
+    );
+    let bot = BotRecord {
+        id: format!("{prefix}-bot"),
+        owner_user_id: user.id.clone(),
+        name: "test bot".into(),
+        username: "test_bot".into(),
+        tg_bot_id: 6_000_000_002,
+        token_encrypted: "fixture".into(),
+        webhook_secret: "fixture".into(),
+        webhook_url: String::new(),
+        mode: "polling".into(),
+        is_active: true,
+        last_error: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    repo.create_bot(&bot).await.unwrap();
+    assert_eq!(
+        repo.get_bot(&bot.id).await.unwrap().unwrap().tg_bot_id,
+        bot.tg_bot_id
+    );
+    let group = GroupRecord {
+        id: format!("{prefix}-group"),
+        bot_id: bot.id.clone(),
+        tg_chat_id: -6_000_000_003,
+        title: "group".into(),
+        chat_type: "supergroup".into(),
+        is_forum: false,
+        is_active: true,
+        settings: GroupSettings::default(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    repo.upsert_group(&group).await.unwrap();
+    assert_eq!(
+        repo.get_group_by_chat(&bot.id, group.tg_chat_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        group.id
+    );
+    assert!(repo
+        .list_groups(Some(&bot.id), Some("other-owner"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!repo
+        .set_group_bool_setting("wrong-bot", &group.id, "block_links", true)
+        .await
+        .unwrap());
+    assert!(repo
+        .set_group_bool_setting(&bot.id, &group.id, "block_links", true)
+        .await
+        .unwrap());
+    assert!(
+        repo.get_group(&group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .settings
+            .block_links
+    );
+    assert_eq!(
+        repo.list_bot_groups_page(&bot.id, 0, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    repo.delete_bot(&bot.id).await.unwrap();
+    assert!(repo.get_bot(&bot.id).await.unwrap().is_none());
+    repo.delete_user(&user.id).await.unwrap();
+    assert!(repo.get_user_by_id(&user.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn concurrent_points_checkins_and_message_rewards_are_idempotent() {
+    let (repo, group) = fixture().await;
+    let uid = 7_000_000_001_i64;
+    let entry = PointsLedger {
+        id: format!("{group}-credit"),
+        group_id: group.clone(),
+        tg_user_id: uid,
+        delta: 50,
+        balance_after: 0,
+        source: "test".into(),
+        remark: "fixture".into(),
+        created_at: 1,
+    };
+    let mut tasks = JoinSet::new();
+    for _ in 0..20 {
+        let repo = repo.clone();
+        let entry = entry.clone();
+        tasks.spawn(async move { repo.atomic_adjust_points(&entry).await });
+    }
+    while let Some(result) = tasks.join_next().await {
+        assert_eq!(result.unwrap().unwrap(), 50);
+    }
+    let mut tasks = JoinSet::new();
+    for i in 0..20 {
+        let repo = repo.clone();
+        let group = group.clone();
+        tasks.spawn(async move {
+            let rec = CheckinRecord {
+                id: format!("{group}-checkin-{i}"),
+                group_id: group,
+                tg_user_id: uid,
+                checkin_date: "2026-12-06".into(),
+                is_makeup: false,
+                points_earned: 10,
+                created_at: 100,
+            };
+            repo.atomic_award_checkin(&rec, "2026-12-06", "2026-12-05", 3, 9)
+                .await
+        });
+    }
+    let mut count = 0;
+    while let Some(result) = tasks.join_next().await {
+        if result.unwrap().unwrap().is_some() {
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1);
+    let mut tasks = JoinSet::new();
+    for _ in 0..20 {
+        let repo = repo.clone();
+        let mut e = entry.clone();
+        e.id = format!("{group}-message");
+        e.delta = 3;
+        e.created_at = 200;
+        tasks.spawn(async move {
+            repo.atomic_award_message_points(&e, "2026-12-06", 0, 10)
+                .await
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap().unwrap();
+    }
+    let member = repo.get_member(&group, uid).await.unwrap().unwrap();
+    assert_eq!(
+        (member.points, member.total_checkins, member.message_count),
+        (63, 1, 1)
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM points_ledger WHERE group_id=$1")
+        .bind(&group)
+        .fetch_one(&repo.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+    let mut over = entry.clone();
+    over.id = format!("{group}-overdraft");
+    over.delta = -64;
+    assert!(repo.atomic_adjust_points(&over).await.is_err());
+    assert_eq!(
+        repo.get_member(&group, uid).await.unwrap().unwrap().points,
+        63
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn business_queries_roundtrip_and_tenant_stats() {
+    let (repo, prefix) = fixture().await;
+    let owner = format!("{prefix}-owner");
+    let bot = format!("{prefix}-bot");
+    let group = format!("{prefix}-group");
+    let lottery = format!("{prefix}-lottery");
+    let uid = 8_000_000_001_i64;
+    sqlx::query("INSERT INTO bots(id,owner_user_id,name,token_encrypted,webhook_secret,created_at,updated_at) VALUES($1,$2,'fixture','fixture','fixture',1,1)")
+        .bind(&bot).bind(&owner).execute(&repo.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO groups(id,bot_id,tg_chat_id,created_at,updated_at) VALUES($1,$2,$3,1,1)",
+    )
+    .bind(&group)
+    .bind(&bot)
+    .bind(-uid)
+    .execute(&repo.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO lotteries(id,bot_id,group_id,tg_chat_id,title,prize,created_at) VALUES($1,$2,$3,$4,'lottery','prize',1)")
+        .bind(&lottery).bind(&bot).bind(&group).bind(-uid).execute(&repo.pool).await.unwrap();
+    let draw_entry = LotteryEntry {
+        id: format!("{prefix}-entry"),
+        lottery_id: lottery.clone(),
+        tg_user_id: uid,
+        username: "name".into(),
+        display_name: "display".into(),
+        is_winner: false,
+        prize_name: String::new(),
+        redeem_code: String::new(),
+        redeem_status: String::new(),
+        redeemed_by: String::new(),
+        redeemed_at: None,
+        created_at: 1,
+    };
+    assert!(repo.add_lottery_entry(&draw_entry).await.unwrap());
+    assert!(!repo.add_lottery_entry(&draw_entry).await.unwrap());
+    let draws = repo
+        .list_lotteries(Some(&group), Some(&owner))
+        .await
+        .unwrap();
+    assert_eq!(draws.len(), 1);
+    assert_eq!(draws[0].participant_count, 1);
+    assert!(repo
+        .list_lotteries(Some(&group), Some("wrong-owner"))
+        .await
+        .unwrap()
+        .is_empty());
+    repo.mark_lottery_winners(&lottery, &[(uid, "prize".into(), format!("{prefix}-code"))])
+        .await
+        .unwrap();
+    assert!(repo.list_lottery_entries(&lottery).await.unwrap()[0].is_winner);
+    assert!(repo
+        .list_user_winning_entries(uid, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .any(|entry| entry.lottery_id == lottery));
+    let reply = AutoReplyRule {
+        id: format!("{prefix}-reply"),
+        group_id: group.clone(),
+        keyword: "hello".into(),
+        match_type: "exact".into(),
+        reply_text: "hi".into(),
+        delete_trigger: true,
+        delete_after_secs: 2,
+        cooldown_secs: 3,
+        priority: 1,
+        is_active: true,
+        created_at: 1,
+    };
+    repo.create_auto_reply(&reply).await.unwrap();
+    assert!(repo.list_auto_replies(&group).await.unwrap()[0].delete_trigger);
+    repo.delete_auto_reply(&reply.id).await.unwrap();
+    assert!(repo.list_auto_replies(&group).await.unwrap().is_empty());
+    let broadcast = BroadcastTask {
+        id: format!("{prefix}-broadcast"),
+        bot_id: bot.clone(),
+        created_by: owner.clone(),
+        content: "test".into(),
+        parse_mode: "HTML".into(),
+        target_group_ids: vec![group.clone()],
+        topic_id: Some(uid),
+        status: "pending".into(),
+        sent_count: 0,
+        failed_count: 0,
+        created_at: 1,
+    };
+    repo.create_broadcast(&broadcast).await.unwrap();
+    let broadcasts = repo.list_broadcasts(Some(&owner), 10).await.unwrap();
+    assert_eq!(broadcasts[0].target_group_ids, vec![group.clone()]);
+    assert_eq!(broadcasts[0].topic_id, Some(uid));
+    assert!(repo
+        .list_broadcasts(Some("wrong-owner"), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let item = MallItem {
+        id: format!("{prefix}-item"),
+        group_id: group.clone(),
+        title: "item".into(),
+        description: String::new(),
+        cost_points: 50,
+        stock: 2,
+        is_active: true,
+        created_at: 1,
+        updated_at: 1,
+    };
+    repo.create_mall_item(&item).await.unwrap();
+    assert_eq!(
+        repo.list_mall_items(&group, true).await.unwrap()[0].stock,
+        2
+    );
+    assert_eq!(
+        repo.get_mall_item(&item.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cost_points,
+        50
+    );
+    let packet = RedPacket {
+        id: format!("{prefix}-packet"),
+        bot_id: bot.clone(),
+        group_id: group.clone(),
+        tg_chat_id: -uid,
+        tg_message_id: 0,
+        creator_tg_id: uid,
+        creator_name: "creator".into(),
+        packet_type: "equal".into(),
+        password: String::new(),
+        total_points: 10,
+        remaining_points: 10,
+        total_count: 2,
+        remaining_count: 2,
+        expires_at: 1000,
+        status: "active".into(),
+        created_at: 1,
+    };
+    repo.create_red_packet(&packet).await.unwrap();
+    assert_eq!(
+        repo.get_red_packet(&packet.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .tg_chat_id,
+        -uid
+    );
+    assert_eq!(repo.list_red_packets(&group, 10).await.unwrap().len(), 1);
+    let stats = repo.get_dashboard_stats(Some(&owner)).await.unwrap();
+    assert_eq!(
+        (stats.total_bots, stats.total_groups, stats.active_lotteries),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        repo.get_dashboard_stats(Some("wrong-owner"))
+            .await
+            .unwrap()
+            .total_bots,
+        0
+    );
+}

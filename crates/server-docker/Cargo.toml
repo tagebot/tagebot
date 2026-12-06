@@ -1,0 +1,19 @@
+[package]
+name = "teleops-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+teleops-core = { path = "../core" }
+async-trait.workspace = true
+axum = { version = "0.7", features = ["json", "query", "matched-path", "original-uri", "tokio", "http1"] }
+chrono.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "postgres", "migrate", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid.workspace = true

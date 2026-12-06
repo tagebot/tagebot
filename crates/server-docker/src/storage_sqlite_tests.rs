@@ -1,0 +1,119 @@
+use super::*;
+
+#[tokio::test]
+async fn stale_mall_edit_cannot_restore_sold_stock_and_can_retry() {
+    let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(ENHANCEMENTS_SQL).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO mall_items(id,group_id,title,cost_points,stock,created_at,updated_at) VALUES('i','g','old',10,1,1,1)")
+        .execute(&db).await.unwrap();
+    let repo = SqliteStorage { pool: db };
+    let snapshot = repo.get_mall_item("i").await.unwrap().unwrap();
+    let mut edited = snapshot.clone(); edited.title = "new".into();
+    // Model a checkout committing after the editor loaded the item. Keep the
+    // same updated_at second to prove the comparison does not rely on a clock.
+    sqlx::query("UPDATE mall_items SET stock=0 WHERE id='i'").execute(&repo.pool).await.unwrap();
+    assert!(matches!(repo.update_mall_item(&edited, &snapshot).await, Err(AppError::Conflict(_))));
+    let current = repo.get_mall_item("i").await.unwrap().unwrap();
+    assert_eq!(current.stock, 0);
+    assert_eq!(current.title, "old");
+    let mut retry = current.clone(); retry.title = "new".into();
+    repo.update_mall_item(&retry, &current).await.unwrap();
+    let saved = repo.get_mall_item("i").await.unwrap().unwrap();
+    assert_eq!((saved.stock, saved.title.as_str()), (0, "new"));
+}
+
+#[tokio::test]
+async fn explicit_resource_filter_cannot_override_owner_scope() {
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(ENHANCEMENTS_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO bots(id,owner_user_id,name,token_encrypted,webhook_secret,created_at,updated_at) VALUES
+          ('a1','a','A','x','x',1,1), ('b1','b','B','x','x',1,1);
+        INSERT INTO groups(id,bot_id,tg_chat_id,created_at,updated_at) VALUES
+          ('ga','a1',100,1,1), ('gb','b1',200,1,1);
+        INSERT INTO lotteries(id,bot_id,group_id,tg_chat_id,title,prize,created_at) VALUES
+          ('la','a1','ga',100,'a','p',1), ('lb','b1','gb',200,'b','p',1);
+        "#,
+    ).execute(&db).await.unwrap();
+    let repo = SqliteStorage { pool: db };
+
+    assert_eq!(
+        repo.list_groups(Some("a1"), Some("a")).await.unwrap().len(),
+        1
+    );
+    assert!(repo
+        .list_groups(Some("a1"), Some("b"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(repo.list_groups(Some("a1"), None).await.unwrap().len(), 1);
+    assert_eq!(repo.list_groups(None, Some("a")).await.unwrap().len(), 1);
+    assert_eq!(repo.list_groups(None, None).await.unwrap().len(), 2);
+    assert_eq!(
+        repo.list_lotteries(Some("ga"), Some("a"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(repo
+        .list_lotteries(Some("ga"), Some("b"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        repo.list_lotteries(Some("ga"), None).await.unwrap().len(),
+        1
+    );
+    assert_eq!(repo.list_lotteries(None, Some("a")).await.unwrap().len(), 1);
+    assert_eq!(repo.list_lotteries(None, None).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn retry_does_not_reopen_a_completed_refund_job() {
+    let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    let repo = SqliteStorage { pool: db };
+    repo.enqueue_job(&ScheduledJob {
+        id: "refund".into(), job_type: "red_packet_expire".into(), payload_json: "{}".into(),
+        run_at: 10, status: "pending".into(), last_error: None, created_at: 1,
+    }).await.unwrap();
+    repo.retry_job("refund", 100, "transient").await.unwrap();
+    assert!(repo.list_due_jobs(99, 10).await.unwrap().is_empty());
+    assert_eq!(repo.list_due_jobs(100, 10).await.unwrap().len(), 1);
+    repo.mark_job_done("refund").await.unwrap();
+    repo.retry_job("refund", 200, "late failure").await.unwrap();
+    assert!(repo.list_due_jobs(300, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bot_group_settings_are_scoped_and_preserve_other_fields() {
+    let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(r#"
+        INSERT INTO groups(id,bot_id,tg_chat_id,settings_json,is_active,created_at,updated_at) VALUES
+        ('g1','bot-a',-1001,'{"block_links":false,"checkin_enabled":true,"welcome_text":"keep"}',1,1,1),
+        ('g2','bot-a',-1002,'{}',0,1,1), ('g3','bot-b',-1003,'{}',1,1,1);
+    "#).execute(&db).await.unwrap();
+    let repo = SqliteStorage { pool: db };
+    assert!(!repo.set_group_bool_setting("bot-b", "g1", "block_links", true).await.unwrap());
+    assert!(repo.set_group_bool_setting("bot-a", "g1", "block_links", true).await.unwrap());
+    assert!(repo.set_group_bool_setting("bot-a", "g1", "checkin_enabled", false).await.unwrap());
+    assert!(repo.set_group_bool_setting("bot-a", "g1", "unknown", true).await.is_err());
+    let json: String = sqlx::query_scalar("SELECT settings_json FROM groups WHERE id='g1'")
+        .fetch_one(&repo.pool).await.unwrap();
+    let settings: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(settings["block_links"], true);
+    assert_eq!(settings["checkin_enabled"], false);
+    assert_eq!(settings["welcome_text"], "keep");
+    let groups = repo.list_bot_groups_page("bot-a", 0, 9).await.unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].id, "g1");
+}

@@ -1,0 +1,143 @@
+pub mod auth;
+pub mod bots;
+pub mod groups;
+pub mod lotteries;
+pub mod mall;
+pub mod members;
+pub mod middleware;
+pub mod users;
+pub mod webhook;
+
+use crate::state::AppState;
+use axum::{
+    routing::{delete, get, post, put},
+    Json, Router,
+};
+use serde_json::json;
+
+pub fn build_api_router(state: AppState) -> Router {
+    Router::new()
+        // Health check
+        .route(
+            "/api/health",
+            get(|| async { Json(json!({ "ok": true, "service": "teleops", "version": "0.1.0" })) }),
+        )
+        // Telegram Webhook
+        .route("/api/webhook/:bot_id", post(webhook::telegram_webhook))
+        // Auth
+        .route("/api/auth/setup-status", get(auth::setup_status))
+        .route("/api/auth/setup", post(auth::setup_admin))
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/me", get(auth::me))
+        .route("/api/auth/2fa/setup", post(auth::setup_2fa))
+        .route("/api/auth/2fa/enable", post(auth::enable_2fa))
+        .route("/api/auth/2fa/disable", post(auth::disable_2fa))
+        .route("/api/auth/change-password", post(auth::change_password))
+        // Dashboard
+        .route("/api/dashboard/stats", get(users::dashboard_stats))
+        // Multi-Bot Management
+        .route("/api/bots", get(bots::list_bots).post(bots::create_bot))
+        .route(
+            "/api/bots/:id",
+            put(bots::update_bot).delete(bots::delete_bot),
+        )
+        .route("/api/bots/:id/webhook", post(bots::set_webhook))
+        .route("/api/bots/:id/sync-commands", post(bots::sync_commands))
+        // Groups, Filters & Broadcasts
+        .route("/api/groups", get(groups::list_groups))
+        .route("/api/groups/:id", get(groups::get_group))
+        .route(
+            "/api/groups/:id/settings",
+            put(groups::update_group_settings),
+        )
+        .route(
+            "/api/groups/:id/filters",
+            get(groups::list_filters).post(groups::create_filter),
+        )
+        .route(
+            "/api/groups/:id/filters/:rule_id",
+            delete(groups::delete_filter),
+        )
+        .route(
+            "/api/groups/:id/auto-replies",
+            get(groups::list_auto_replies).post(groups::create_auto_reply),
+        )
+        .route(
+            "/api/groups/:id/auto-replies/:rule_id",
+            delete(groups::delete_auto_reply),
+        )
+        .route("/api/groups/:id/invites", get(groups::list_invites))
+        .route("/api/groups/:id/red-packets", get(groups::list_red_packets))
+        .route(
+            "/api/broadcasts",
+            get(groups::list_broadcasts).post(groups::create_broadcast),
+        )
+        // Members & Points
+        .route("/api/groups/:id/members", get(members::list_members))
+        .route(
+            "/api/groups/:id/members/inherit",
+            post(members::inherit_points_api),
+        )
+        .route(
+            "/api/groups/:id/members/:tg_user_id/points",
+            post(members::adjust_member_points),
+        )
+        .route(
+            "/api/groups/:id/members/:tg_user_id/action",
+            post(members::member_action),
+        )
+        .route("/api/groups/:id/ledger", get(members::list_ledger))
+        // Lotteries & Multi-Prizes
+        .route(
+            "/api/lotteries",
+            get(lotteries::list_lotteries).post(lotteries::create_lottery),
+        )
+        .route(
+            "/api/lotteries/:id/prizes",
+            post(lotteries::add_prize),
+        )
+        .route(
+            "/api/lotteries/:id/prizes/:prize_id",
+            delete(lotteries::delete_prize),
+        )
+        .route(
+            "/api/lotteries/:id/entries",
+            get(lotteries::list_lottery_entries),
+        )
+        .route("/api/lotteries/:id/draw", post(lotteries::trigger_draw))
+        .route("/api/lotteries/:id/cancel", post(lotteries::trigger_cancel))
+        // Points Mall & Redemption Codes (EchoWaveBot)
+        .route(
+            "/api/groups/:id/mall/items",
+            get(mall::list_mall_items).post(mall::create_mall_item),
+        )
+        .route(
+            "/api/groups/:id/mall/items/:item_id",
+            put(mall::update_mall_item).delete(mall::delete_mall_item),
+        )
+        .route(
+            "/api/groups/:id/mall/items/:item_id/cdkeys",
+            post(mall::import_cdkeys),
+        )
+        .route(
+            "/api/groups/:id/mall/redemptions",
+            get(mall::list_redemptions),
+        )
+        .route("/api/mall/redeem-code", post(mall::use_redemption_code))
+        // Global System Settings (Super Admin)
+        .route(
+            "/api/system/settings",
+            get(users::get_system_settings).put(users::update_system_settings),
+        )
+        // Multi-User & Audit
+        .route(
+            "/api/users",
+            get(users::list_users).post(users::create_user),
+        )
+        .route(
+            "/api/users/:id",
+            put(users::update_user).delete(users::delete_user),
+        )
+        .route("/api/audit-logs", get(users::list_audit_logs))
+        .with_state(state)
+}

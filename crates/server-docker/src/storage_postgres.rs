@@ -1,0 +1,2524 @@
+//! PostgreSQL implementation of the storage repository.
+use async_trait::async_trait;
+use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use teleops_core::error::{AppError, AppResult};
+use teleops_core::models::*;
+use teleops_core::traits::StorageRepo;
+use uuid::Uuid;
+
+pub struct PostgresStorage {
+    pool: PgPool,
+}
+
+impl PostgresStorage {
+    pub async fn connect(db_url: &str) -> AppResult<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect(db_url)
+            .await
+            .map_err(|e| AppError::Storage(format!("PostgreSQL connection failed: {e}")))?;
+        crate::postgres_migrations::migrate(&pool).await?;
+        Ok(Self { pool })
+    }
+}
+
+fn map_err(e: sqlx::Error) -> AppError {
+    AppError::Storage(e.to_string())
+}
+
+fn row_to_user(r: &sqlx::postgres::PgRow) -> User {
+    User {
+        id: r.get("id"),
+        username: r.get("username"),
+        password_hash: r.get("password_hash"),
+        role: r.get("role"),
+        totp_secret: r.get("totp_secret"),
+        totp_enabled: r.get::<i64, _>("totp_enabled") != 0,
+        telegram_id: r.get("telegram_id"),
+        is_active: r.get::<i64, _>("is_active") != 0,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+fn row_to_bot(r: &sqlx::postgres::PgRow) -> BotRecord {
+    BotRecord {
+        id: r.get("id"),
+        owner_user_id: r.get("owner_user_id"),
+        name: r.get("name"),
+        username: r.get("username"),
+        tg_bot_id: r.get("tg_bot_id"),
+        token_encrypted: r.get("token_encrypted"),
+        webhook_secret: r.get("webhook_secret"),
+        webhook_url: r.get("webhook_url"),
+        mode: r.get("mode"),
+        is_active: r.get::<i64, _>("is_active") != 0,
+        last_error: r.get("last_error"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+fn row_to_group(r: &sqlx::postgres::PgRow) -> GroupRecord {
+    let settings_str: String = r.get("settings_json");
+    let settings: GroupSettings = serde_json::from_str(&settings_str).unwrap_or_default();
+    GroupRecord {
+        id: r.get("id"),
+        bot_id: r.get("bot_id"),
+        tg_chat_id: r.get("tg_chat_id"),
+        title: r.get("title"),
+        chat_type: r.get("chat_type"),
+        is_forum: r.get::<i64, _>("is_forum") != 0,
+        is_active: r.get::<i64, _>("is_active") != 0,
+        settings,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+fn row_to_member(r: &sqlx::postgres::PgRow) -> GroupMember {
+    GroupMember {
+        id: r.get("id"),
+        group_id: r.get("group_id"),
+        tg_user_id: r.get("tg_user_id"),
+        username: r.get("username"),
+        first_name: r.get("first_name"),
+        last_name: r.get("last_name"),
+        points: r.get("points"),
+        total_checkins: r.get("total_checkins"),
+        checkin_streak: r.get("checkin_streak"),
+        last_checkin_date: r.get("last_checkin_date"),
+        warns_count: r.get("warns_count"),
+        is_whitelisted: r.get::<i64, _>("is_whitelisted") != 0,
+        is_banned: r.get::<i64, _>("is_banned") != 0,
+        is_muted: r.get::<i64, _>("is_muted") != 0,
+        message_count: r.get("message_count"),
+        last_points_msg_at: r.get("last_points_msg_at"),
+        daily_msg_points: r.get("daily_msg_points"),
+        daily_msg_points_date: r.get("daily_msg_points_date"),
+        invited_by_tg_id: r.get("invited_by_tg_id"),
+        joined_at: r.get("joined_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+fn row_to_verification(r: &sqlx::postgres::PgRow) -> PendingVerification {
+    PendingVerification {
+        id: r.get("id"),
+        bot_id: r.get("bot_id"),
+        group_id: r.get("group_id"),
+        tg_chat_id: r.get("tg_chat_id"),
+        tg_user_id: r.get("tg_user_id"),
+        verify_msg_id: r.get("verify_msg_id"),
+        challenge_type: r.get("challenge_type"),
+        expected_answer: r.get("expected_answer"),
+        attempts: r.get("attempts"),
+        max_attempts: r.get("max_attempts"),
+        expires_at: r.get("expires_at"),
+        status: r.get("status"),
+        created_at: r.get("created_at"),
+    }
+}
+
+fn row_to_lottery(r: &sqlx::postgres::PgRow) -> Lottery {
+    let cond_str: String = r.try_get("conditions_json").unwrap_or_else(|_| "{}".into());
+    let conditions: LotteryConditions = serde_json::from_str(&cond_str).unwrap_or_default();
+    Lottery {
+        id: r.get("id"),
+        bot_id: r.get("bot_id"),
+        group_id: r.get("group_id"),
+        tg_chat_id: r.get("tg_chat_id"),
+        tg_message_id: r.get("tg_message_id"),
+        title: r.get("title"),
+        description: r.get("description"),
+        prize: r.get("prize"),
+        winner_count: r.get("winner_count"),
+        cost_points: r.get("cost_points"),
+        min_points: r.get("min_points"),
+        draw_type: r.get("draw_type"),
+        draw_at: r.get("draw_at"),
+        max_participants: r.get("max_participants"),
+        conditions,
+        prizes: Vec::new(),
+        status: r.get("status"),
+        created_by: r.get("created_by"),
+        created_at: r.get("created_at"),
+        drawn_at: r.get("drawn_at"),
+        participant_count: r.try_get("participant_count").unwrap_or(0),
+    }
+}
+
+fn row_to_mall_item(r: &sqlx::postgres::PgRow) -> MallItem {
+    MallItem {
+        id: r.get("id"),
+        group_id: r.get("group_id"),
+        title: r.get("title"),
+        description: r.get("description"),
+        cost_points: r.get("cost_points"),
+        stock: r.get("stock"),
+        is_active: r.get::<i64, _>("is_active") != 0,
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+fn row_to_redemption(r: &sqlx::postgres::PgRow) -> MallRedemption {
+    MallRedemption {
+        id: r.get("id"),
+        item_id: r.get("item_id"),
+        item_title: r.get("item_title"),
+        group_id: r.get("group_id"),
+        tg_user_id: r.get("tg_user_id"),
+        display_name: r.get("display_name"),
+        cost_points: r.get("cost_points"),
+        redeem_code: r.get("redeem_code"),
+        status: r.get("status"),
+        used_by: r.get("used_by"),
+        used_at: r.get("used_at"),
+        created_at: r.get("created_at"),
+    }
+}
+
+#[async_trait]
+impl StorageRepo for PostgresStorage {
+    async fn get_system_settings(&self) -> AppResult<SystemSettings> {
+        let row = sqlx::query("SELECT value_json FROM system_settings WHERE key = 'global'")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        if let Some(r) = row {
+            let s: String = r.get("value_json");
+            Ok(serde_json::from_str(&s).unwrap_or_default())
+        } else {
+            Ok(SystemSettings::default())
+        }
+    }
+
+    async fn save_system_settings(&self, settings: &SystemSettings) -> AppResult<()> {
+        let val = serde_json::to_string(settings).unwrap_or_else(|_| "{}".into());
+        sqlx::query(
+            "INSERT INTO system_settings (key, value_json, updated_at) VALUES ('global', $1, $2)
+             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+        )
+        .bind(val)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn count_users(&self) -> AppResult<i64> {
+        let row = sqlx::query("SELECT COUNT(*) as cnt FROM users")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.get("cnt"))
+    }
+
+    async fn create_user(&self, u: &User) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, totp_secret, totp_enabled, telegram_id, is_active, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(&u.id)
+        .bind(&u.username)
+        .bind(&u.password_hash)
+        .bind(&u.role)
+        .bind(&u.totp_secret)
+        .bind(if u.totp_enabled { 1_i64 } else { 0_i64 })
+        .bind(u.telegram_id)
+        .bind(if u.is_active { 1_i64 } else { 0_i64 })
+        .bind(u.created_at)
+        .bind(u.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_user_by_id(&self, id: &str) -> AppResult<Option<User>> {
+        let row = sqlx::query("SELECT * FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_user))
+    }
+
+    async fn get_user_by_username(&self, username: &str) -> AppResult<Option<User>> {
+        let row = sqlx::query("SELECT * FROM users WHERE username = $1")
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_user))
+    }
+
+    async fn list_users(&self) -> AppResult<Vec<User>> {
+        let rows = sqlx::query("SELECT * FROM users ORDER BY created_at DESC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(rows.iter().map(row_to_user).collect())
+    }
+
+    async fn update_user(&self, u: &User, expected_updated_at: i64) -> AppResult<()> {
+        let result = sqlx::query(
+            "UPDATE users SET password_hash=$1, role=$2, totp_secret=$3, totp_enabled=$4, telegram_id=$5, is_active=$6, updated_at=$7 WHERE id=$8 AND updated_at=$9",
+        )
+        .bind(&u.password_hash)
+        .bind(&u.role)
+        .bind(&u.totp_secret)
+        .bind(if u.totp_enabled { 1_i64 } else { 0_i64 })
+        .bind(u.telegram_id)
+        .bind(if u.is_active { 1_i64 } else { 0_i64 })
+        .bind(u.updated_at)
+        .bind(&u.id)
+        .bind(expected_updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        if result.rows_affected() != 1 {
+            return Err(AppError::Conflict(
+                "Account changed; reload and retry".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn delete_user(&self, id: &str) -> AppResult<()> {
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn create_bot(&self, b: &BotRecord) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO bots (id, owner_user_id, name, username, tg_bot_id, token_encrypted, webhook_secret, webhook_url, mode, is_active, last_error, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        )
+        .bind(&b.id)
+        .bind(&b.owner_user_id)
+        .bind(&b.name)
+        .bind(&b.username)
+        .bind(b.tg_bot_id)
+        .bind(&b.token_encrypted)
+        .bind(&b.webhook_secret)
+        .bind(&b.webhook_url)
+        .bind(&b.mode)
+        .bind(if b.is_active { 1_i64 } else { 0_i64 })
+        .bind(&b.last_error)
+        .bind(b.created_at)
+        .bind(b.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_bot(&self, id: &str) -> AppResult<Option<BotRecord>> {
+        let row = sqlx::query("SELECT * FROM bots WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_bot))
+    }
+
+    async fn list_bots(&self, owner_user_id: Option<&str>) -> AppResult<Vec<BotRecord>> {
+        let rows = if let Some(owner) = owner_user_id {
+            sqlx::query("SELECT * FROM bots WHERE owner_user_id = $1 ORDER BY created_at DESC")
+                .bind(owner)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?
+        } else {
+            sqlx::query("SELECT * FROM bots ORDER BY created_at DESC")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?
+        };
+        Ok(rows.iter().map(row_to_bot).collect())
+    }
+
+    async fn update_bot(&self, b: &BotRecord) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE bots SET name=$1, username=$2, tg_bot_id=$3, token_encrypted=$4, webhook_url=$5, mode=$6, is_active=$7, last_error=$8, updated_at=$9 WHERE id=$10",
+        )
+        .bind(&b.name)
+        .bind(&b.username)
+        .bind(b.tg_bot_id)
+        .bind(&b.token_encrypted)
+        .bind(&b.webhook_url)
+        .bind(&b.mode)
+        .bind(if b.is_active { 1_i64 } else { 0_i64 })
+        .bind(&b.last_error)
+        .bind(b.updated_at)
+        .bind(&b.id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn delete_bot(&self, id: &str) -> AppResult<()> {
+        sqlx::query("DELETE FROM bots WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn upsert_group(&self, g: &GroupRecord) -> AppResult<GroupRecord> {
+        let settings_json = serde_json::to_string(&g.settings).unwrap_or_else(|_| "{}".into());
+        sqlx::query(
+            "INSERT INTO groups (id, bot_id, tg_chat_id, title, chat_type, is_forum, is_active, settings_json, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT(bot_id, tg_chat_id) DO UPDATE SET title=excluded.title, is_forum=excluded.is_forum, updated_at=excluded.updated_at",
+        )
+        .bind(&g.id)
+        .bind(&g.bot_id)
+        .bind(g.tg_chat_id)
+        .bind(&g.title)
+        .bind(&g.chat_type)
+        .bind(if g.is_forum { 1_i64 } else { 0_i64 })
+        .bind(if g.is_active { 1_i64 } else { 0_i64 })
+        .bind(&settings_json)
+        .bind(g.created_at)
+        .bind(g.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+
+        self.get_group_by_chat(&g.bot_id, g.tg_chat_id)
+            .await?
+            .ok_or_else(|| AppError::Storage("upsert_group failed to reload".into()))
+    }
+
+    async fn get_group(&self, id: &str) -> AppResult<Option<GroupRecord>> {
+        let row = sqlx::query("SELECT * FROM groups WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_group))
+    }
+
+    async fn get_group_by_chat(
+        &self,
+        bot_id: &str,
+        tg_chat_id: i64,
+    ) -> AppResult<Option<GroupRecord>> {
+        let row = sqlx::query("SELECT * FROM groups WHERE bot_id = $1 AND tg_chat_id = $2")
+            .bind(bot_id)
+            .bind(tg_chat_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_group))
+    }
+
+    async fn list_groups(
+        &self,
+        bot_id: Option<&str>,
+        owner_user_id: Option<&str>,
+    ) -> AppResult<Vec<GroupRecord>> {
+        let rows = match (bot_id, owner_user_id) {
+            (Some(bid), Some(owner)) => {
+                sqlx::query("SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE g.bot_id = $1 AND b.owner_user_id = $2 ORDER BY g.updated_at DESC")
+                    .bind(bid)
+                    .bind(owner)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_err)?
+            }
+            (Some(bid), None) => {
+                sqlx::query("SELECT * FROM groups WHERE bot_id = $1 ORDER BY updated_at DESC")
+                    .bind(bid)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(map_err)?
+            }
+            (None, Some(owner)) => {
+                sqlx::query(
+                    "SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = $1 ORDER BY g.updated_at DESC",
+                )
+                .bind(owner)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?
+            }
+            (None, None) => sqlx::query("SELECT * FROM groups ORDER BY updated_at DESC")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?,
+        };
+        Ok(rows.iter().map(row_to_group).collect())
+    }
+
+    async fn list_bot_groups_page(
+        &self,
+        bot_id: &str,
+        offset: i64,
+        limit: i64,
+    ) -> AppResult<Vec<GroupRecord>> {
+        let rows = sqlx::query("SELECT * FROM groups WHERE bot_id=$1 AND is_active=1 ORDER BY id ASC LIMIT $2 OFFSET $3")
+            .bind(bot_id).bind(limit.clamp(1, 21)).bind(offset.max(0))
+            .fetch_all(&self.pool).await.map_err(map_err)?;
+        Ok(rows.iter().map(row_to_group).collect())
+    }
+
+    async fn update_group_settings(
+        &self,
+        group_id: &str,
+        settings: &GroupSettings,
+    ) -> AppResult<()> {
+        let settings_json = serde_json::to_string(settings).unwrap_or_else(|_| "{}".into());
+        sqlx::query("UPDATE groups SET settings_json = $1, updated_at = $2 WHERE id = $3")
+            .bind(settings_json)
+            .bind(chrono::Utc::now().timestamp())
+            .bind(group_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn set_group_bool_setting(
+        &self,
+        bot_id: &str,
+        group_id: &str,
+        key: &str,
+        enabled: bool,
+    ) -> AppResult<bool> {
+        let path = match key {
+            "verify_enabled" => "verify_enabled",
+            "block_links" => "block_links",
+            "block_forwards" => "block_forwards",
+            "checkin_enabled" => "checkin_enabled",
+            _ => return Err(AppError::BadRequest("不支持的群组设置".into())),
+        };
+        let result = sqlx::query("UPDATE groups SET settings_json=jsonb_set(settings_json::jsonb, ARRAY[$1::text], $2::text::jsonb)::text, updated_at=$3 WHERE id=$4 AND bot_id=$5 AND is_active=1")
+            .bind(path).bind(if enabled { "true" } else { "false" })
+            .bind(chrono::Utc::now().timestamp()).bind(group_id).bind(bot_id)
+            .execute(&self.pool).await.map_err(map_err)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn upsert_member(&self, m: &GroupMember) -> AppResult<GroupMember> {
+        sqlx::query(
+            "INSERT INTO group_members (id, group_id, tg_user_id, username, first_name, last_name, points, total_checkins, checkin_streak, last_checkin_date, warns_count, is_whitelisted, is_banned, is_muted, message_count, last_points_msg_at, daily_msg_points, daily_msg_points_date, invited_by_tg_id, joined_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+             ON CONFLICT(group_id, tg_user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name, updated_at=excluded.updated_at",
+        )
+        .bind(&m.id)
+        .bind(&m.group_id)
+        .bind(m.tg_user_id)
+        .bind(&m.username)
+        .bind(&m.first_name)
+        .bind(&m.last_name)
+        // A new profile must never create unjournaled points.
+        .bind(0_i64)
+        .bind(m.total_checkins)
+        .bind(m.checkin_streak)
+        .bind(&m.last_checkin_date)
+        .bind(m.warns_count)
+        .bind(if m.is_whitelisted { 1_i64 } else { 0_i64 })
+        .bind(if m.is_banned { 1_i64 } else { 0_i64 })
+        .bind(if m.is_muted { 1_i64 } else { 0_i64 })
+        .bind(m.message_count)
+        .bind(m.last_points_msg_at)
+        .bind(m.daily_msg_points)
+        .bind(&m.daily_msg_points_date)
+        .bind(m.invited_by_tg_id)
+        .bind(m.joined_at)
+        .bind(m.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+
+        self.get_member(&m.group_id, m.tg_user_id)
+            .await?
+            .ok_or_else(|| AppError::Storage("upsert_member reload failed".into()))
+    }
+
+    async fn get_member(&self, group_id: &str, tg_user_id: i64) -> AppResult<Option<GroupMember>> {
+        let row =
+            sqlx::query("SELECT * FROM group_members WHERE group_id = $1 AND tg_user_id = $2")
+                .bind(group_id)
+                .bind(tg_user_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_member))
+    }
+
+    async fn list_members(
+        &self,
+        group_id: &str,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<Vec<GroupMember>> {
+        let rows = if let Some(s) = search.filter(|v| !v.trim().is_empty()) {
+            let pat = format!("%{}%", s.trim());
+            sqlx::query(
+                "SELECT * FROM group_members WHERE group_id = $1 AND (username LIKE $2 OR first_name LIKE $3 OR CAST(tg_user_id AS TEXT) LIKE $4) ORDER BY points DESC LIMIT $5 OFFSET $6",
+            )
+            .bind(group_id)
+            .bind(&pat)
+            .bind(&pat)
+            .bind(&pat)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?
+        } else {
+            sqlx::query("SELECT * FROM group_members WHERE group_id = $1 ORDER BY points DESC LIMIT $2 OFFSET $3")
+                .bind(group_id)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?
+        };
+        Ok(rows.iter().map(row_to_member).collect())
+    }
+
+    async fn top_members(&self, group_id: &str, limit: i64) -> AppResult<Vec<GroupMember>> {
+        let rows = sqlx::query(
+            "SELECT * FROM group_members WHERE group_id = $1 ORDER BY points DESC LIMIT $2",
+        )
+        .bind(group_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows.iter().map(row_to_member).collect())
+    }
+
+    async fn top_checkin_streak_members(
+        &self,
+        group_id: &str,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<(Vec<GroupMember>, i64)> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_members WHERE group_id = $1 AND checkin_streak > 0",
+        )
+        .bind(group_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_err)?;
+
+        let rows = sqlx::query(
+            "SELECT * FROM group_members WHERE group_id = $1 AND checkin_streak > 0 ORDER BY checkin_streak DESC, total_checkins DESC, points DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(group_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok((rows.iter().map(row_to_member).collect(), total))
+    }
+
+    async fn add_checkin_record(&self, rec: &CheckinRecord) -> AppResult<bool> {
+        let res = sqlx::query(
+            "INSERT INTO checkin_records (id, group_id, tg_user_id, checkin_date, is_makeup, points_earned, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+        )
+        .bind(&rec.id)
+        .bind(&rec.group_id)
+        .bind(rec.tg_user_id)
+        .bind(&rec.checkin_date)
+        .bind(if rec.is_makeup { 1_i64 } else { 0_i64 })
+        .bind(rec.points_earned)
+        .bind(rec.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn list_checkin_records_by_prefix(
+        &self,
+        group_id: &str,
+        tg_user_id: i64,
+        ym_prefix: &str,
+    ) -> AppResult<Vec<CheckinRecord>> {
+        let pat = format!("{ym_prefix}%");
+        let rows = sqlx::query(
+            "SELECT * FROM checkin_records WHERE group_id = $1 AND tg_user_id = $2 AND checkin_date LIKE $3 ORDER BY checkin_date ASC",
+        )
+        .bind(group_id)
+        .bind(tg_user_id)
+        .bind(pat)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| CheckinRecord {
+                id: r.get("id"),
+                group_id: r.get("group_id"),
+                tg_user_id: r.get("tg_user_id"),
+                checkin_date: r.get("checkin_date"),
+                is_makeup: r.get::<i64, _>("is_makeup") != 0,
+                points_earned: r.get("points_earned"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn list_recent_checkin_dates(
+        &self,
+        group_id: &str,
+        tg_user_id: i64,
+        limit: i64,
+    ) -> AppResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT checkin_date FROM checkin_records WHERE group_id = $1 AND tg_user_id = $2 ORDER BY checkin_date DESC LIMIT $3",
+        )
+        .bind(group_id)
+        .bind(tg_user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows.iter().map(|r| r.get("checkin_date")).collect())
+    }
+
+    async fn update_member(&self, m: &GroupMember) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE group_members SET username=$1, first_name=$2, last_name=$3, warns_count=$4, is_whitelisted=$5, is_banned=$6, is_muted=$7, updated_at=$8 WHERE group_id=$9 AND tg_user_id=$10",
+        )
+        .bind(&m.username)
+        .bind(&m.first_name)
+        .bind(&m.last_name)
+        .bind(m.warns_count)
+        .bind(if m.is_whitelisted { 1_i64 } else { 0_i64 })
+        .bind(if m.is_banned { 1_i64 } else { 0_i64 })
+        .bind(if m.is_muted { 1_i64 } else { 0_i64 })
+        .bind(m.updated_at)
+        .bind(&m.group_id)
+        .bind(m.tg_user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn create_verification(&self, v: &PendingVerification) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO pending_verifications (id, bot_id, group_id, tg_chat_id, tg_user_id, verify_msg_id, challenge_type, expected_answer, attempts, max_attempts, expires_at, status, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        )
+        .bind(&v.id)
+        .bind(&v.bot_id)
+        .bind(&v.group_id)
+        .bind(v.tg_chat_id)
+        .bind(v.tg_user_id)
+        .bind(v.verify_msg_id)
+        .bind(&v.challenge_type)
+        .bind(&v.expected_answer)
+        .bind(v.attempts)
+        .bind(v.max_attempts)
+        .bind(v.expires_at)
+        .bind(&v.status)
+        .bind(v.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_pending_verification(
+        &self,
+        group_id: &str,
+        tg_user_id: i64,
+    ) -> AppResult<Option<PendingVerification>> {
+        let row = sqlx::query(
+            "SELECT * FROM pending_verifications WHERE group_id = $1 AND tg_user_id = $2 AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(group_id)
+        .bind(tg_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_verification))
+    }
+
+    async fn get_verification_by_id(&self, id: &str) -> AppResult<Option<PendingVerification>> {
+        let row = sqlx::query("SELECT * FROM pending_verifications WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_verification))
+    }
+
+    async fn update_verification(&self, v: &PendingVerification) -> AppResult<()> {
+        sqlx::query("UPDATE pending_verifications SET attempts=$1, status=$2 WHERE id=$3")
+            .bind(v.attempts)
+            .bind(&v.status)
+            .bind(&v.id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn create_filter_rule(&self, r: &FilterRule) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO filter_rules (id, group_id, name, pattern, is_regex, action, mute_seconds, reply_text, is_active, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(&r.id)
+        .bind(&r.group_id)
+        .bind(&r.name)
+        .bind(&r.pattern)
+        .bind(if r.is_regex { 1_i64 } else { 0_i64 })
+        .bind(&r.action)
+        .bind(r.mute_seconds)
+        .bind(&r.reply_text)
+        .bind(if r.is_active { 1_i64 } else { 0_i64 })
+        .bind(r.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn list_filter_rules(&self, group_id: &str) -> AppResult<Vec<FilterRule>> {
+        let rows =
+            sqlx::query("SELECT * FROM filter_rules WHERE group_id = $1 ORDER BY created_at DESC")
+                .bind(group_id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| FilterRule {
+                id: r.get("id"),
+                group_id: r.get("group_id"),
+                name: r.get("name"),
+                pattern: r.get("pattern"),
+                is_regex: r.get::<i64, _>("is_regex") != 0,
+                action: r.get("action"),
+                mute_seconds: r.get("mute_seconds"),
+                reply_text: r.get("reply_text"),
+                is_active: r.get::<i64, _>("is_active") != 0,
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn delete_filter_rule(&self, id: &str) -> AppResult<()> {
+        sqlx::query("DELETE FROM filter_rules WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn add_warn_record(
+        &self,
+        group_id: &str,
+        tg_user_id: i64,
+        reason: &str,
+        operator: &str,
+        now: i64,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO member_warns (id, group_id, tg_user_id, reason, operator_name, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(group_id)
+        .bind(tg_user_id)
+        .bind(reason)
+        .bind(operator)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn create_auto_reply(&self, r: &AutoReplyRule) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO auto_reply_rules (id, group_id, keyword, match_type, reply_text, delete_trigger, delete_after_secs, cooldown_secs, priority, is_active, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(&r.id)
+        .bind(&r.group_id)
+        .bind(&r.keyword)
+        .bind(&r.match_type)
+        .bind(&r.reply_text)
+        .bind(if r.delete_trigger { 1_i64 } else { 0_i64 })
+        .bind(r.delete_after_secs)
+        .bind(r.cooldown_secs)
+        .bind(r.priority)
+        .bind(if r.is_active { 1_i64 } else { 0_i64 })
+        .bind(r.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn list_auto_replies(&self, group_id: &str) -> AppResult<Vec<AutoReplyRule>> {
+        let rows = sqlx::query(
+            "SELECT * FROM auto_reply_rules WHERE group_id = $1 ORDER BY priority DESC, created_at DESC",
+        )
+        .bind(group_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| AutoReplyRule {
+                id: r.get("id"),
+                group_id: r.get("group_id"),
+                keyword: r.get("keyword"),
+                match_type: r.get("match_type"),
+                reply_text: r.get("reply_text"),
+                delete_trigger: r.get::<i64, _>("delete_trigger") != 0,
+                delete_after_secs: r.get("delete_after_secs"),
+                cooldown_secs: r.get("cooldown_secs"),
+                priority: r.get("priority"),
+                is_active: r.get::<i64, _>("is_active") != 0,
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn delete_auto_reply(&self, id: &str) -> AppResult<()> {
+        sqlx::query("DELETE FROM auto_reply_rules WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn add_report_log(&self, log: &ReportLog) -> AppResult<i64> {
+        sqlx::query(
+            "INSERT INTO report_logs (id, group_id, tg_chat_id, target_msg_id, target_user_id, reporter_user_id, reason, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+        )
+        .bind(&log.id)
+        .bind(&log.group_id)
+        .bind(log.tg_chat_id)
+        .bind(log.target_msg_id)
+        .bind(log.target_user_id)
+        .bind(log.reporter_user_id)
+        .bind(&log.reason)
+        .bind(&log.status)
+        .bind(log.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+
+        let cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM report_logs WHERE group_id = $1 AND target_msg_id = $2",
+        )
+        .bind(&log.group_id)
+        .bind(log.target_msg_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(cnt)
+    }
+
+    async fn transfer_points_atomic(
+        &self,
+        group_id: &str,
+        old_id: i64,
+        new_id: i64,
+        fee_percent: i64,
+        operator_id: &str,
+        operator: &str,
+        request_id: &str,
+        now: i64,
+    ) -> AppResult<(i64, i64)> {
+        crate::pg_points_transfer::transfer_points(
+            &self.pool,
+            group_id,
+            old_id,
+            new_id,
+            fee_percent,
+            operator_id,
+            operator,
+            request_id,
+            now,
+        )
+        .await
+    }
+
+    async fn atomic_adjust_points(&self, e: &PointsLedger) -> AppResult<i64> {
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+
+        // Lock the member row before checking the idempotency key or balance.
+        // The same lock coordinates with redemption and red-packet transactions.
+        sqlx::query("INSERT INTO group_members (id, group_id, tg_user_id, joined_at, updated_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(group_id, tg_user_id) DO NOTHING")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&e.group_id)
+            .bind(e.tg_user_id)
+            .bind(e.created_at)
+            .bind(e.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+
+        sqlx::query(
+            "SELECT id FROM group_members WHERE group_id = $1 AND tg_user_id = $2 FOR UPDATE",
+        )
+        .bind(&e.group_id)
+        .bind(e.tg_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_err)?;
+
+        if let Some(row) = sqlx::query("SELECT group_id, tg_user_id, delta, balance_after, source, remark FROM points_ledger WHERE id = $1")
+            .bind(&e.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_err)?
+        {
+            let same = row.get::<String, _>("group_id") == e.group_id
+                && row.get::<i64, _>("tg_user_id") == e.tg_user_id
+                && row.get::<i64, _>("delta") == e.delta
+                && row.get::<String, _>("source") == e.source
+                && row.get::<String, _>("remark") == e.remark;
+            if !same {
+                return Err(AppError::Conflict("Points operation ID already belongs to a different operation".into()));
+            }
+            let balance = row.get::<i64, _>("balance_after");
+            tx.commit().await.map_err(map_err)?;
+            return Ok(balance);
+        }
+
+        // Numeric bounds avoid overflow before casting the result to BIGINT.
+        let balance: Option<i64> = sqlx::query_scalar(
+            "UPDATE group_members SET points = (points::numeric + $1::bigint::numeric)::bigint, updated_at = $2 WHERE group_id = $3 AND tg_user_id = $4 AND points >= 0 AND (points::numeric + $1::bigint::numeric) BETWEEN 0 AND 9223372036854775807 RETURNING points",
+        )
+        .bind(e.delta)
+        .bind(e.created_at)
+        .bind(&e.group_id)
+        .bind(e.tg_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_err)?;
+        let balance =
+            balance.ok_or_else(|| AppError::BadRequest("积分不足或积分数值超出范围".into()))?;
+
+        sqlx::query("INSERT INTO points_ledger (id, group_id, tg_user_id, delta, balance_after, source, remark, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+            .bind(&e.id)
+            .bind(&e.group_id)
+            .bind(e.tg_user_id)
+            .bind(e.delta)
+            .bind(balance)
+            .bind(&e.source)
+            .bind(&e.remark)
+            .bind(e.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(balance)
+    }
+
+    async fn atomic_award_checkin(
+        &self,
+        rec: &CheckinRecord,
+        today: &str,
+        yesterday: &str,
+        streak_bonus: i64,
+        max_streak_bonus: i64,
+    ) -> AppResult<Option<(GroupMember, i64)>> {
+        if rec.points_earned < 0 || (!rec.is_makeup && rec.checkin_date != today) {
+            return Err(AppError::BadRequest("无效签到奖励或日期".into()));
+        }
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        sqlx::query("INSERT INTO group_members (id, group_id, tg_user_id, joined_at, updated_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(group_id, tg_user_id) DO NOTHING")
+            .bind(Uuid::new_v4().to_string()).bind(&rec.group_id).bind(rec.tg_user_id)
+            .bind(rec.created_at).bind(rec.created_at).execute(&mut *tx).await.map_err(map_err)?;
+        let row = sqlx::query(
+            "SELECT * FROM group_members WHERE group_id = $1 AND tg_user_id = $2 FOR UPDATE",
+        )
+        .bind(&rec.group_id)
+        .bind(rec.tg_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_err)?;
+        let mut member = row_to_member(&row);
+        if member.points < 0 {
+            return Err(AppError::Conflict("积分余额异常，需要人工对账".into()));
+        }
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkin_records WHERE group_id = $1 AND tg_user_id = $2 AND checkin_date = $3")
+            .bind(&rec.group_id).bind(rec.tg_user_id).bind(&rec.checkin_date)
+            .fetch_one(&mut *tx).await.map_err(map_err)?;
+        if exists > 0 || (!rec.is_makeup && member.last_checkin_date == today) {
+            tx.commit().await.map_err(map_err)?;
+            return Ok(None);
+        }
+        let normal_streak = if member.last_checkin_date == yesterday {
+            member
+                .checkin_streak
+                .checked_add(1)
+                .ok_or_else(|| AppError::BadRequest("签到次数超出范围".into()))?
+        } else {
+            1
+        };
+        let bonus = if rec.is_makeup {
+            0
+        } else {
+            normal_streak
+                .saturating_sub(1)
+                .saturating_mul(streak_bonus.max(0))
+                .min(max_streak_bonus.max(0))
+        };
+        let earned = rec
+            .points_earned
+            .checked_add(bonus)
+            .ok_or_else(|| AppError::BadRequest("签到奖励超出范围".into()))?;
+        member.points = member
+            .points
+            .checked_add(earned)
+            .ok_or_else(|| AppError::BadRequest("积分超出范围".into()))?;
+        member.total_checkins = member
+            .total_checkins
+            .checked_add(1)
+            .ok_or_else(|| AppError::BadRequest("签到次数超出范围".into()))?;
+        sqlx::query("INSERT INTO checkin_records (id, group_id, tg_user_id, checkin_date, is_makeup, points_earned, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+            .bind(&rec.id).bind(&rec.group_id).bind(rec.tg_user_id).bind(&rec.checkin_date)
+            .bind(if rec.is_makeup { 1_i64 } else { 0_i64 }).bind(earned).bind(rec.created_at)
+            .execute(&mut *tx).await.map_err(map_err)?;
+        if rec.is_makeup {
+            let dates: Vec<String> = sqlx::query_scalar("SELECT checkin_date FROM checkin_records WHERE group_id = $1 AND tg_user_id = $2 ORDER BY checkin_date DESC LIMIT 365")
+                .bind(&rec.group_id).bind(rec.tg_user_id).fetch_all(&mut *tx).await.map_err(map_err)?;
+            member.checkin_streak =
+                member
+                    .checkin_streak
+                    .max(teleops_core::engine::points::recompute_streak(
+                        &dates, today,
+                    ));
+        } else {
+            member.checkin_streak = normal_streak;
+            member.last_checkin_date = today.to_string();
+        }
+        member.updated_at = rec.created_at;
+        sqlx::query("UPDATE group_members SET points = $1, total_checkins = $2, checkin_streak = $3, last_checkin_date = $4, updated_at = $5 WHERE group_id = $6 AND tg_user_id = $7")
+            .bind(member.points).bind(member.total_checkins).bind(member.checkin_streak).bind(&member.last_checkin_date)
+            .bind(rec.created_at).bind(&rec.group_id).bind(rec.tg_user_id).execute(&mut *tx).await.map_err(map_err)?;
+        let (source, remark) = if rec.is_makeup {
+            ("checkin_makeup", format!("补签 {}", rec.checkin_date))
+        } else {
+            (
+                "checkin",
+                format!("每日签到（连续 {} 天）", member.checkin_streak),
+            )
+        };
+        sqlx::query("INSERT INTO points_ledger (id, group_id, tg_user_id, delta, balance_after, source, remark, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+            .bind(&rec.id).bind(&rec.group_id).bind(rec.tg_user_id).bind(earned).bind(member.points)
+            .bind(source).bind(remark).bind(rec.created_at).execute(&mut *tx).await.map_err(map_err)?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(Some((member, earned)))
+    }
+
+    async fn atomic_award_message_points(
+        &self,
+        entry: &PointsLedger,
+        local_day: &str,
+        cooldown_secs: i64,
+        daily_cap: i64,
+    ) -> AppResult<GroupMember> {
+        if entry.delta < 0 {
+            return Err(AppError::BadRequest("无效的发言奖励".into()));
+        }
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        sqlx::query("INSERT INTO group_members (id, group_id, tg_user_id, joined_at, updated_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(group_id, tg_user_id) DO NOTHING")
+            .bind(Uuid::new_v4().to_string()).bind(&entry.group_id).bind(entry.tg_user_id)
+            .bind(entry.created_at).bind(entry.created_at).execute(&mut *tx).await.map_err(map_err)?;
+        let inserted = sqlx::query("INSERT INTO points_message_events (id, group_id, tg_user_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT(id) DO NOTHING")
+            .bind(&entry.id).bind(&entry.group_id).bind(entry.tg_user_id).bind(entry.created_at)
+            .execute(&mut *tx).await.map_err(map_err)?.rows_affected();
+        let row = sqlx::query(
+            "SELECT * FROM group_members WHERE group_id = $1 AND tg_user_id = $2 FOR UPDATE",
+        )
+        .bind(&entry.group_id)
+        .bind(entry.tg_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_err)?;
+        let mut member = row_to_member(&row);
+        if member.points < 0 || member.daily_msg_points < 0 {
+            return Err(AppError::Conflict(
+                "积分或每日奖励记录异常，需要人工对账".into(),
+            ));
+        }
+        if inserted == 0 {
+            let row =
+                sqlx::query("SELECT group_id, tg_user_id FROM points_message_events WHERE id = $1")
+                    .bind(&entry.id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map_err)?;
+            if row.get::<String, _>("group_id") != entry.group_id
+                || row.get::<i64, _>("tg_user_id") != entry.tg_user_id
+            {
+                return Err(AppError::Conflict("消息操作 ID 冲突".into()));
+            }
+            tx.commit().await.map_err(map_err)?;
+            return Ok(member);
+        }
+        member.message_count = member
+            .message_count
+            .checked_add(1)
+            .ok_or_else(|| AppError::BadRequest("发言次数超出范围".into()))?;
+        let mut award = 0_i64;
+        if entry.delta > 0 {
+            if member.daily_msg_points_date != local_day {
+                member.daily_msg_points = 0;
+                member.daily_msg_points_date = local_day.to_string();
+            }
+            if entry.created_at.saturating_sub(member.last_points_msg_at) >= cooldown_secs.max(0)
+                && member.daily_msg_points < daily_cap.max(0)
+            {
+                award = entry.delta.min(daily_cap.max(0) - member.daily_msg_points);
+                member.points = member
+                    .points
+                    .checked_add(award)
+                    .ok_or_else(|| AppError::BadRequest("积分超出范围".into()))?;
+                member.daily_msg_points = member
+                    .daily_msg_points
+                    .checked_add(award)
+                    .ok_or_else(|| AppError::BadRequest("每日积分超出范围".into()))?;
+                member.last_points_msg_at = entry.created_at;
+            }
+        }
+        member.updated_at = entry.created_at;
+        sqlx::query("UPDATE group_members SET points = $1, message_count = $2, last_points_msg_at = $3, daily_msg_points = $4, daily_msg_points_date = $5, updated_at = $6 WHERE group_id = $7 AND tg_user_id = $8")
+            .bind(member.points).bind(member.message_count).bind(member.last_points_msg_at).bind(member.daily_msg_points)
+            .bind(&member.daily_msg_points_date).bind(entry.created_at).bind(&entry.group_id).bind(entry.tg_user_id)
+            .execute(&mut *tx).await.map_err(map_err)?;
+        if award > 0 {
+            sqlx::query("INSERT INTO points_ledger (id, group_id, tg_user_id, delta, balance_after, source, remark, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+                .bind(&entry.id).bind(&entry.group_id).bind(entry.tg_user_id).bind(award).bind(member.points)
+                .bind(&entry.source).bind(&entry.remark).bind(entry.created_at).execute(&mut *tx).await.map_err(map_err)?;
+        }
+        tx.commit().await.map_err(map_err)?;
+        Ok(member)
+    }
+
+    async fn add_points_ledger(&self, e: &PointsLedger) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO points_ledger (id, group_id, tg_user_id, delta, balance_after, source, remark, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(&e.id)
+        .bind(&e.group_id)
+        .bind(e.tg_user_id)
+        .bind(e.delta)
+        .bind(e.balance_after)
+        .bind(&e.source)
+        .bind(&e.remark)
+        .bind(e.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn list_points_ledger(
+        &self,
+        group_id: &str,
+        tg_user_id: Option<i64>,
+        limit: i64,
+    ) -> AppResult<Vec<PointsLedger>> {
+        let rows = if let Some(uid) = tg_user_id {
+            sqlx::query("SELECT * FROM points_ledger WHERE group_id = $1 AND tg_user_id = $2 ORDER BY created_at DESC LIMIT $3")
+                .bind(group_id)
+                .bind(uid)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?
+        } else {
+            sqlx::query(
+                "SELECT * FROM points_ledger WHERE group_id = $1 ORDER BY created_at DESC LIMIT $2",
+            )
+            .bind(group_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?
+        };
+        Ok(rows
+            .iter()
+            .map(|r| PointsLedger {
+                id: r.get("id"),
+                group_id: r.get("group_id"),
+                tg_user_id: r.get("tg_user_id"),
+                delta: r.get("delta"),
+                balance_after: r.get("balance_after"),
+                source: r.get("source"),
+                remark: r.get("remark"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn upsert_referral(&self, r: &ReferralLog) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO referral_logs (id, group_id, referrer_tg_id, invitee_tg_id, reward_points, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+        )
+        .bind(&r.id)
+        .bind(&r.group_id)
+        .bind(r.referrer_tg_id)
+        .bind(r.invitee_tg_id)
+        .bind(r.reward_points)
+        .bind(&r.status)
+        .bind(r.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_pending_referral(
+        &self,
+        group_id: &str,
+        invitee_tg_id: i64,
+    ) -> AppResult<Option<ReferralLog>> {
+        let row = sqlx::query(
+            "SELECT * FROM referral_logs WHERE group_id = $1 AND invitee_tg_id = $2 AND status = 'pending' LIMIT 1",
+        )
+        .bind(group_id)
+        .bind(invitee_tg_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(row.map(|r| ReferralLog {
+            id: r.get("id"),
+            group_id: r.get("group_id"),
+            referrer_tg_id: r.get("referrer_tg_id"),
+            invitee_tg_id: r.get("invitee_tg_id"),
+            reward_points: r.get("reward_points"),
+            status: r.get("status"),
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    async fn mark_referral_rewarded(&self, id: &str, reward_points: i64) -> AppResult<()> {
+        sqlx::query("UPDATE referral_logs SET status='rewarded', reward_points=$1 WHERE id=$2")
+            .bind(reward_points)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn redeem_mall_atomic(
+        &self,
+        bot_id: &str,
+        request_key: &str,
+        item_id: &str,
+        user_id: i64,
+        display_name: &str,
+        now: i64,
+    ) -> AppResult<MallRedeemOutcome> {
+        crate::pg_mall_accounting::redeem_mall_atomic(
+            &self.pool,
+            bot_id,
+            request_key,
+            item_id,
+            user_id,
+            display_name,
+            now,
+        )
+        .await
+    }
+
+    async fn mark_mall_redemption_used_atomic(
+        &self,
+        id: &str,
+        operator: &str,
+        now: i64,
+    ) -> AppResult<bool> {
+        crate::pg_mall_accounting::mark_mall_redemption_used(&self.pool, id, operator, now).await
+    }
+
+    async fn list_user_redemptions(
+        &self,
+        bot_id: &str,
+        user_id: i64,
+        limit: i64,
+    ) -> AppResult<Vec<MallRedemption>> {
+        crate::pg_mall_accounting::list_user_redemptions(&self.pool, bot_id, user_id, limit).await
+    }
+
+    async fn mark_mall_delivery(
+        &self,
+        request_key: &str,
+        delivered: bool,
+        now: i64,
+    ) -> AppResult<()> {
+        crate::pg_mall_accounting::mark_mall_delivery(&self.pool, request_key, delivered, now).await
+    }
+
+    async fn mark_user_redemptions_delivered(
+        &self,
+        bot_id: &str,
+        user_id: i64,
+        redemption_ids: &[String],
+        now: i64,
+    ) -> AppResult<()> {
+        crate::pg_mall_accounting::mark_user_redemptions_delivered(
+            &self.pool,
+            bot_id,
+            user_id,
+            redemption_ids,
+            now,
+        )
+        .await
+    }
+
+    async fn create_mall_item(&self, item: &MallItem) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO mall_items (id, group_id, title, description, cost_points, stock, is_active, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&item.id)
+        .bind(&item.group_id)
+        .bind(&item.title)
+        .bind(&item.description)
+        .bind(item.cost_points)
+        .bind(item.stock)
+        .bind(if item.is_active { 1_i64 } else { 0_i64 })
+        .bind(item.created_at)
+        .bind(item.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_mall_item(&self, id: &str) -> AppResult<Option<MallItem>> {
+        let row = sqlx::query("SELECT * FROM mall_items WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_mall_item))
+    }
+
+    async fn list_mall_items(&self, group_id: &str, active_only: bool) -> AppResult<Vec<MallItem>> {
+        let rows = if active_only {
+            sqlx::query("SELECT * FROM mall_items WHERE group_id = $1 AND is_active = 1 ORDER BY created_at DESC")
+                .bind(group_id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?
+        } else {
+            sqlx::query("SELECT * FROM mall_items WHERE group_id = $1 ORDER BY created_at DESC")
+                .bind(group_id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?
+        };
+        Ok(rows.iter().map(row_to_mall_item).collect())
+    }
+
+    async fn update_mall_item(&self, item: &MallItem, expected: &MallItem) -> AppResult<()> {
+        let result = sqlx::query("UPDATE mall_items SET title=$1, description=$2, cost_points=$3, stock=$4, is_active=$5, updated_at=$6 WHERE id=$7 AND group_id=$8 AND title=$9 AND description=$10 AND cost_points=$11 AND stock=$12 AND is_active=$13 AND updated_at=$14")
+            .bind(&item.title)
+            .bind(&item.description)
+            .bind(item.cost_points)
+            .bind(item.stock)
+            .bind(if item.is_active { 1_i64 } else { 0_i64 })
+            .bind(item.updated_at)
+            .bind(&item.id)
+            .bind(&expected.group_id)
+            .bind(&expected.title)
+            .bind(&expected.description)
+            .bind(expected.cost_points)
+            .bind(expected.stock)
+            .bind(if expected.is_active { 1_i64 } else { 0_i64 })
+            .bind(expected.updated_at)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        if result.rows_affected() != 1 {
+            return Err(AppError::Conflict("商品已变更，请刷新后重试".into()));
+        }
+        Ok(())
+    }
+
+    async fn delete_mall_item(&self, id: &str) -> AppResult<()> {
+        sqlx::query("DELETE FROM mall_items WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn create_redemption(&self, r: &MallRedemption) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO mall_redemptions (id, item_id, item_title, group_id, tg_user_id, display_name, cost_points, redeem_code, status, used_by, used_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(&r.id)
+        .bind(&r.item_id)
+        .bind(&r.item_title)
+        .bind(&r.group_id)
+        .bind(r.tg_user_id)
+        .bind(&r.display_name)
+        .bind(r.cost_points)
+        .bind(&r.redeem_code)
+        .bind(&r.status)
+        .bind(&r.used_by)
+        .bind(r.used_at)
+        .bind(r.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_redemption_by_code(&self, code: &str) -> AppResult<Option<MallRedemption>> {
+        let row = sqlx::query("SELECT * FROM mall_redemptions WHERE redeem_code = $1")
+            .bind(code)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.as_ref().map(row_to_redemption))
+    }
+
+    async fn list_redemptions(&self, group_id: &str, limit: i64) -> AppResult<Vec<MallRedemption>> {
+        let rows = sqlx::query(
+            "SELECT * FROM mall_redemptions WHERE group_id = $1 ORDER BY created_at DESC LIMIT $2",
+        )
+        .bind(group_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows.iter().map(row_to_redemption).collect())
+    }
+
+    async fn mark_redemption_used(&self, id: &str, used_by: &str, used_at: i64) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE mall_redemptions SET status='used', used_by=$1, used_at=$2 WHERE id=$3",
+        )
+        .bind(used_by)
+        .bind(used_at)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn add_mall_cdkeys(&self, keys: &[MallCdKey]) -> AppResult<usize> {
+        let mut inserted = 0usize;
+        for k in keys {
+            let res = sqlx::query(
+                "INSERT INTO mall_cdkeys (id, item_id, group_id, code, status, claimed_by_tg_id, claimed_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(&k.id)
+            .bind(&k.item_id)
+            .bind(&k.group_id)
+            .bind(&k.code)
+            .bind(&k.status)
+            .bind(k.claimed_by_tg_id)
+            .bind(k.claimed_at)
+            .bind(k.created_at)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+            inserted += res.rows_affected() as usize;
+        }
+        Ok(inserted)
+    }
+
+    async fn claim_available_cdkey(
+        &self,
+        item_id: &str,
+        tg_user_id: i64,
+        now: i64,
+    ) -> AppResult<Option<MallCdKey>> {
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        let row = sqlx::query(
+            "SELECT * FROM mall_cdkeys WHERE item_id = $1 AND status = 'available' ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_err)?;
+
+        let Some(r) = row else {
+            tx.rollback().await.ok();
+            return Ok(None);
+        };
+        let key_id: String = r.get("id");
+        let upd = sqlx::query(
+            "UPDATE mall_cdkeys SET status = 'claimed', claimed_by_tg_id = $1, claimed_at = $2 WHERE id = $3 AND status = 'available'",
+        )
+        .bind(tg_user_id)
+        .bind(now)
+        .bind(&key_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_err)?;
+
+        if upd.rows_affected() == 0 {
+            tx.rollback().await.ok();
+            return Ok(None);
+        }
+        tx.commit().await.map_err(map_err)?;
+
+        Ok(Some(MallCdKey {
+            id: key_id,
+            item_id: r.get("item_id"),
+            group_id: r.get("group_id"),
+            code: r.get("code"),
+            status: "claimed".into(),
+            claimed_by_tg_id: Some(tg_user_id),
+            claimed_at: Some(now),
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    async fn count_available_cdkeys(&self, item_id: &str) -> AppResult<i64> {
+        let cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mall_cdkeys WHERE item_id = $1 AND status = 'available'",
+        )
+        .bind(item_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(cnt)
+    }
+
+    async fn create_packet_accounted(&self, packet: &RedPacket) -> AppResult<bool> {
+        crate::pg_redpacket_accounting::create_packet(&self.pool, packet).await
+    }
+
+    async fn claim_packet_accounted(
+        &self,
+        packet_id: &str,
+        claim: &RedPacketClaim,
+    ) -> AppResult<Option<(RedPacket, i64, i64)>> {
+        crate::pg_redpacket_accounting::claim_packet(&self.pool, packet_id, claim).await
+    }
+
+    async fn expire_packet_accounted(
+        &self,
+        packet_id: &str,
+        now: i64,
+    ) -> AppResult<Option<(RedPacket, i64)>> {
+        crate::pg_redpacket_accounting::expire_packet(&self.pool, packet_id, now).await
+    }
+
+    async fn cancel_unpublished_packet(
+        &self,
+        packet_id: &str,
+        now: i64,
+    ) -> AppResult<Option<(RedPacket, i64)>> {
+        crate::pg_redpacket_accounting::cancel_unpublished_packet(&self.pool, packet_id, now).await
+    }
+
+    async fn set_packet_message_id(&self, packet_id: &str, message_id: i64) -> AppResult<()> {
+        let result =
+            sqlx::query("UPDATE red_packets SET tg_message_id=$1 WHERE id=$2 AND tg_message_id=0")
+                .bind(message_id)
+                .bind(packet_id)
+                .execute(&self.pool)
+                .await
+                .map_err(map_err)?;
+        if result.rows_affected() != 1 {
+            return Err(AppError::Conflict("红包消息已设置或红包不存在".into()));
+        }
+        Ok(())
+    }
+
+    async fn create_red_packet(&self, p: &RedPacket) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO red_packets (id, bot_id, group_id, tg_chat_id, tg_message_id, creator_tg_id, creator_name, packet_type, password, total_points, remaining_points, total_count, remaining_count, expires_at, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+        )
+        .bind(&p.id)
+        .bind(&p.bot_id)
+        .bind(&p.group_id)
+        .bind(p.tg_chat_id)
+        .bind(p.tg_message_id)
+        .bind(p.creator_tg_id)
+        .bind(&p.creator_name)
+        .bind(&p.packet_type)
+        .bind(&p.password)
+        .bind(p.total_points)
+        .bind(p.remaining_points)
+        .bind(p.total_count)
+        .bind(p.remaining_count)
+        .bind(p.expires_at)
+        .bind(&p.status)
+        .bind(p.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_red_packet(&self, id: &str) -> AppResult<Option<RedPacket>> {
+        let row = sqlx::query("SELECT * FROM red_packets WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.map(|r| RedPacket {
+            id: r.get("id"),
+            bot_id: r.get("bot_id"),
+            group_id: r.get("group_id"),
+            tg_chat_id: r.get("tg_chat_id"),
+            tg_message_id: r.get("tg_message_id"),
+            creator_tg_id: r.get("creator_tg_id"),
+            creator_name: r.get("creator_name"),
+            packet_type: r.get("packet_type"),
+            password: r.get("password"),
+            total_points: r.get("total_points"),
+            remaining_points: r.get("remaining_points"),
+            total_count: r.get("total_count"),
+            remaining_count: r.get("remaining_count"),
+            expires_at: r.get("expires_at"),
+            status: r.get("status"),
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    async fn list_red_packets(&self, group_id: &str, limit: i64) -> AppResult<Vec<RedPacket>> {
+        let rows = sqlx::query(
+            "SELECT * FROM red_packets WHERE group_id = $1 ORDER BY created_at DESC LIMIT $2",
+        )
+        .bind(group_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| RedPacket {
+                id: r.get("id"),
+                bot_id: r.get("bot_id"),
+                group_id: r.get("group_id"),
+                tg_chat_id: r.get("tg_chat_id"),
+                tg_message_id: r.get("tg_message_id"),
+                creator_tg_id: r.get("creator_tg_id"),
+                creator_name: r.get("creator_name"),
+                packet_type: r.get("packet_type"),
+                password: r.get("password"),
+                total_points: r.get("total_points"),
+                remaining_points: r.get("remaining_points"),
+                total_count: r.get("total_count"),
+                remaining_count: r.get("remaining_count"),
+                expires_at: r.get("expires_at"),
+                status: r.get("status"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn update_red_packet(&self, p: &RedPacket) -> AppResult<()> {
+        sqlx::query("UPDATE red_packets SET tg_message_id=$1, remaining_points=$2, remaining_count=$3, status=$4 WHERE id=$5")
+            .bind(p.tg_message_id)
+            .bind(p.remaining_points)
+            .bind(p.remaining_count)
+            .bind(&p.status)
+            .bind(&p.id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn claim_red_packet_atomic(
+        &self,
+        packet_id: &str,
+        claim: &RedPacketClaim,
+    ) -> AppResult<Option<RedPacket>> {
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        let ins = sqlx::query(
+            "INSERT INTO red_packet_claims (id, packet_id, tg_user_id, display_name, amount, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+        )
+        .bind(&claim.id)
+        .bind(packet_id)
+        .bind(claim.tg_user_id)
+        .bind(&claim.display_name)
+        .bind(claim.amount)
+        .bind(claim.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_err)?;
+
+        if ins.rows_affected() == 0 {
+            tx.rollback().await.ok();
+            return Ok(None);
+        }
+
+        let upd = sqlx::query(
+            "UPDATE red_packets SET remaining_points = remaining_points - $1, remaining_count = remaining_count - 1, status = CASE WHEN remaining_count - 1 <= 0 THEN 'finished' ELSE 'active' END WHERE id = $2 AND status = 'active' AND remaining_count > 0 AND remaining_points >= $3",
+        )
+        .bind(claim.amount)
+        .bind(packet_id)
+        .bind(claim.amount)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_err)?;
+
+        if upd.rows_affected() == 0 {
+            tx.rollback().await.ok();
+            return Ok(None);
+        }
+        tx.commit().await.map_err(map_err)?;
+        self.get_red_packet(packet_id).await
+    }
+
+    async fn list_red_packet_claims(&self, packet_id: &str) -> AppResult<Vec<RedPacketClaim>> {
+        let rows = sqlx::query(
+            "SELECT * FROM red_packet_claims WHERE packet_id = $1 ORDER BY created_at ASC",
+        )
+        .bind(packet_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| RedPacketClaim {
+                id: r.get("id"),
+                packet_id: r.get("packet_id"),
+                tg_user_id: r.get("tg_user_id"),
+                display_name: r.get("display_name"),
+                amount: r.get("amount"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn get_user_streak(
+        &self,
+        group_id: &str,
+        tg_user_id: i64,
+    ) -> AppResult<Option<UserStreak>> {
+        let row = sqlx::query("SELECT * FROM user_streaks WHERE group_id = $1 AND tg_user_id = $2")
+            .bind(group_id)
+            .bind(tg_user_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(row.map(|r| UserStreak {
+            group_id: r.get("group_id"),
+            tg_user_id: r.get("tg_user_id"),
+            current_streak: r.get("current_streak"),
+            max_streak: r.get("max_streak"),
+            last_active_date: r.get("last_active_date"),
+            updated_at: r.get("updated_at"),
+        }))
+    }
+
+    async fn upsert_user_streak(&self, s: &UserStreak) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO user_streaks (group_id, tg_user_id, current_streak, max_streak, last_active_date, updated_at) VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT(group_id, tg_user_id) DO UPDATE SET current_streak=excluded.current_streak, max_streak=excluded.max_streak, last_active_date=excluded.last_active_date, updated_at=excluded.updated_at",
+        )
+        .bind(&s.group_id)
+        .bind(s.tg_user_id)
+        .bind(s.current_streak)
+        .bind(s.max_streak)
+        .bind(&s.last_active_date)
+        .bind(s.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn create_invite_link(&self, rec: &InviteLinkRecord) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO invite_links (id, group_id, creator_tg_id, creator_name, invite_url, name, creates_join_request, uses_count, is_revoked, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
+        )
+        .bind(&rec.id)
+        .bind(&rec.group_id)
+        .bind(rec.creator_tg_id)
+        .bind(&rec.creator_name)
+        .bind(&rec.invite_url)
+        .bind(&rec.name)
+        .bind(if rec.creates_join_request { 1_i64 } else { 0_i64 })
+        .bind(rec.uses_count)
+        .bind(if rec.is_revoked { 1_i64 } else { 0_i64 })
+        .bind(rec.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_user_invite_link(
+        &self,
+        group_id: &str,
+        creator_tg_id: i64,
+    ) -> AppResult<Option<InviteLinkRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM invite_links WHERE group_id = $1 AND creator_tg_id = $2 AND is_revoked = 0 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(group_id)
+        .bind(creator_tg_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(row.map(|r| InviteLinkRecord {
+            id: r.get("id"),
+            group_id: r.get("group_id"),
+            creator_tg_id: r.get("creator_tg_id"),
+            creator_name: r.get("creator_name"),
+            invite_url: r.get("invite_url"),
+            name: r.get("name"),
+            creates_join_request: r.get::<i64, _>("creates_join_request") != 0,
+            uses_count: r.get("uses_count"),
+            is_revoked: r.get::<i64, _>("is_revoked") != 0,
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    async fn get_invite_link_by_url(
+        &self,
+        group_id: &str,
+        invite_url: &str,
+    ) -> AppResult<Option<InviteLinkRecord>> {
+        let row = sqlx::query(
+            "SELECT * FROM invite_links WHERE group_id = $1 AND invite_url = $2 LIMIT 1",
+        )
+        .bind(group_id)
+        .bind(invite_url)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(row.map(|r| InviteLinkRecord {
+            id: r.get("id"),
+            group_id: r.get("group_id"),
+            creator_tg_id: r.get("creator_tg_id"),
+            creator_name: r.get("creator_name"),
+            invite_url: r.get("invite_url"),
+            name: r.get("name"),
+            creates_join_request: r.get::<i64, _>("creates_join_request") != 0,
+            uses_count: r.get("uses_count"),
+            is_revoked: r.get::<i64, _>("is_revoked") != 0,
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    async fn increment_invite_link_uses(&self, id: &str) -> AppResult<()> {
+        sqlx::query("UPDATE invite_links SET uses_count = uses_count + 1 WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn list_invite_links(
+        &self,
+        group_id: &str,
+        limit: i64,
+    ) -> AppResult<Vec<InviteLinkRecord>> {
+        let rows = sqlx::query("SELECT * FROM invite_links WHERE group_id = $1 ORDER BY uses_count DESC, created_at DESC LIMIT $2")
+            .bind(group_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| InviteLinkRecord {
+                id: r.get("id"),
+                group_id: r.get("group_id"),
+                creator_tg_id: r.get("creator_tg_id"),
+                creator_name: r.get("creator_name"),
+                invite_url: r.get("invite_url"),
+                name: r.get("name"),
+                creates_join_request: r.get::<i64, _>("creates_join_request") != 0,
+                uses_count: r.get("uses_count"),
+                is_revoked: r.get::<i64, _>("is_revoked") != 0,
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn create_lottery(&self, l: &Lottery) -> AppResult<()> {
+        let cond_json = serde_json::to_string(&l.conditions).unwrap_or_else(|_| "{}".into());
+        sqlx::query(
+            "INSERT INTO lotteries (id, bot_id, group_id, tg_chat_id, tg_message_id, title, description, prize, winner_count, cost_points, min_points, draw_type, draw_at, max_participants, conditions_json, status, created_by, created_at, drawn_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+        )
+        .bind(&l.id)
+        .bind(&l.bot_id)
+        .bind(&l.group_id)
+        .bind(l.tg_chat_id)
+        .bind(l.tg_message_id)
+        .bind(&l.title)
+        .bind(&l.description)
+        .bind(&l.prize)
+        .bind(l.winner_count)
+        .bind(l.cost_points)
+        .bind(l.min_points)
+        .bind(&l.draw_type)
+        .bind(l.draw_at)
+        .bind(l.max_participants)
+        .bind(cond_json)
+        .bind(&l.status)
+        .bind(&l.created_by)
+        .bind(l.created_at)
+        .bind(l.drawn_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_lottery(&self, id: &str) -> AppResult<Option<Lottery>> {
+        let row = sqlx::query(
+            "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l WHERE l.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_err)?;
+        if let Some(r) = row {
+            let mut l = row_to_lottery(&r);
+            l.prizes = self.list_lottery_prizes(&l.id).await?;
+            Ok(Some(l))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn list_lotteries(
+        &self,
+        group_id: Option<&str>,
+        owner_user_id: Option<&str>,
+    ) -> AppResult<Vec<Lottery>> {
+        let rows = match (group_id, owner_user_id) {
+            (Some(gid), Some(owner)) => sqlx::query(
+                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l INNER JOIN groups g ON l.group_id = g.id AND l.bot_id = g.bot_id INNER JOIN bots b ON g.bot_id = b.id WHERE l.group_id = $1 AND b.owner_user_id = $2 ORDER BY l.created_at DESC",
+            )
+            .bind(gid)
+            .bind(owner)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?,
+            (Some(gid), None) => sqlx::query(
+                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l WHERE l.group_id = $1 ORDER BY l.created_at DESC",
+            )
+            .bind(gid)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?,
+            (None, Some(owner)) => sqlx::query(
+                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l INNER JOIN bots b ON l.bot_id = b.id WHERE b.owner_user_id = $1 ORDER BY l.created_at DESC",
+            )
+            .bind(owner)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?,
+            (None, None) => sqlx::query(
+                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l ORDER BY l.created_at DESC",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?,
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut l = row_to_lottery(r);
+            l.prizes = self.list_lottery_prizes(&l.id).await?;
+            out.push(l);
+        }
+        Ok(out)
+    }
+
+    async fn update_lottery(&self, l: &Lottery) -> AppResult<()> {
+        let cond_json = serde_json::to_string(&l.conditions).unwrap_or_else(|_| "{}".into());
+        sqlx::query("UPDATE lotteries SET tg_message_id=$1, winner_count=$2, conditions_json=$3, status=$4, drawn_at=$5 WHERE id=$6")
+            .bind(l.tg_message_id)
+            .bind(l.winner_count)
+            .bind(cond_json)
+            .bind(&l.status)
+            .bind(l.drawn_at)
+            .bind(&l.id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn add_lottery_prize(&self, p: &LotteryPrize) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO lottery_prizes (id, lottery_id, name, quantity, sort_order, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(&p.id)
+        .bind(&p.lottery_id)
+        .bind(&p.name)
+        .bind(p.quantity)
+        .bind(p.sort_order)
+        .bind(p.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn list_lottery_prizes(&self, lottery_id: &str) -> AppResult<Vec<LotteryPrize>> {
+        let rows = sqlx::query("SELECT * FROM lottery_prizes WHERE lottery_id = $1 ORDER BY sort_order ASC, created_at ASC")
+            .bind(lottery_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| LotteryPrize {
+                id: r.get("id"),
+                lottery_id: r.get("lottery_id"),
+                name: r.get("name"),
+                quantity: r.get("quantity"),
+                sort_order: r.get("sort_order"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn delete_lottery_prize(&self, prize_id: &str) -> AppResult<()> {
+        sqlx::query("DELETE FROM lottery_prizes WHERE id = $1")
+            .bind(prize_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn add_lottery_entry(&self, e: &LotteryEntry) -> AppResult<bool> {
+        let res = sqlx::query(
+            "INSERT INTO lottery_entries (id, lottery_id, tg_user_id, username, display_name, is_winner, prize_name, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+        )
+        .bind(&e.id)
+        .bind(&e.lottery_id)
+        .bind(e.tg_user_id)
+        .bind(&e.username)
+        .bind(&e.display_name)
+        .bind(if e.is_winner { 1_i64 } else { 0_i64 })
+        .bind(&e.prize_name)
+        .bind(e.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn list_lottery_entries(&self, lottery_id: &str) -> AppResult<Vec<LotteryEntry>> {
+        let rows = sqlx::query(
+            "SELECT * FROM lottery_entries WHERE lottery_id = $1 ORDER BY created_at ASC",
+        )
+        .bind(lottery_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| LotteryEntry {
+                id: r.get("id"),
+                lottery_id: r.get("lottery_id"),
+                tg_user_id: r.get("tg_user_id"),
+                username: r.get("username"),
+                display_name: r.get("display_name"),
+                is_winner: r.get::<i64, _>("is_winner") != 0,
+                prize_name: r.try_get("prize_name").unwrap_or_default(),
+                redeem_code: r.try_get("redeem_code").unwrap_or_default(),
+                redeem_status: r.try_get("redeem_status").unwrap_or_default(),
+                redeemed_by: r.try_get("redeemed_by").unwrap_or_default(),
+                redeemed_at: r.try_get("redeemed_at").ok().flatten(),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn mark_lottery_winners(
+        &self,
+        lottery_id: &str,
+        winners: &[(i64, String, String)],
+    ) -> AppResult<()> {
+        for (uid, prize_name, redeem_code) in winners {
+            sqlx::query("UPDATE lottery_entries SET is_winner = 1, prize_name = $1, redeem_code = $2, redeem_status = 'pending' WHERE lottery_id = $3 AND tg_user_id = $4")
+                .bind(prize_name)
+                .bind(redeem_code)
+                .bind(lottery_id)
+                .bind(uid)
+                .execute(&self.pool)
+                .await
+                .map_err(map_err)?;
+        }
+        Ok(())
+    }
+
+    async fn list_user_winning_entries(
+        &self,
+        tg_user_id: i64,
+        limit: i64,
+    ) -> AppResult<Vec<LotteryEntry>> {
+        let rows = sqlx::query("SELECT * FROM lottery_entries WHERE tg_user_id = $1 AND is_winner = 1 ORDER BY created_at DESC LIMIT $2")
+            .bind(tg_user_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| LotteryEntry {
+                id: r.get("id"),
+                lottery_id: r.get("lottery_id"),
+                tg_user_id: r.get("tg_user_id"),
+                username: r.get("username"),
+                display_name: r.get("display_name"),
+                is_winner: true,
+                prize_name: r.try_get("prize_name").unwrap_or_default(),
+                redeem_code: r.try_get("redeem_code").unwrap_or_default(),
+                redeem_status: r.try_get("redeem_status").unwrap_or_default(),
+                redeemed_by: r.try_get("redeemed_by").unwrap_or_default(),
+                redeemed_at: r.try_get("redeemed_at").ok().flatten(),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn get_lottery_entry_by_redeem_code(
+        &self,
+        code: &str,
+    ) -> AppResult<Option<LotteryEntry>> {
+        let row = sqlx::query(
+            "SELECT * FROM lottery_entries WHERE redeem_code = $1 AND is_winner = 1 LIMIT 1",
+        )
+        .bind(code)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(row.map(|r| LotteryEntry {
+            id: r.get("id"),
+            lottery_id: r.get("lottery_id"),
+            tg_user_id: r.get("tg_user_id"),
+            username: r.get("username"),
+            display_name: r.get("display_name"),
+            is_winner: true,
+            prize_name: r.try_get("prize_name").unwrap_or_default(),
+            redeem_code: r.try_get("redeem_code").unwrap_or_default(),
+            redeem_status: r.try_get("redeem_status").unwrap_or_default(),
+            redeemed_by: r.try_get("redeemed_by").unwrap_or_default(),
+            redeemed_at: r.try_get("redeemed_at").ok().flatten(),
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    async fn mark_lottery_entry_redeemed(
+        &self,
+        entry_id: &str,
+        redeemed_by: &str,
+        redeemed_at: i64,
+    ) -> AppResult<()> {
+        sqlx::query("UPDATE lottery_entries SET redeem_status = 'used', redeemed_by = $1, redeemed_at = $2 WHERE id = $3")
+            .bind(redeemed_by)
+            .bind(redeemed_at)
+            .bind(entry_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn enqueue_job(&self, j: &ScheduledJob) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO scheduled_jobs (id, job_type, payload_json, run_at, status, last_error, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(&j.id)
+        .bind(&j.job_type)
+        .bind(&j.payload_json)
+        .bind(j.run_at)
+        .bind(&j.status)
+        .bind(&j.last_error)
+        .bind(j.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn list_due_jobs(&self, now: i64, limit: i64) -> AppResult<Vec<ScheduledJob>> {
+        let rows = sqlx::query(
+            "SELECT * FROM scheduled_jobs WHERE status = 'pending' AND run_at <= $1 ORDER BY run_at ASC LIMIT $2",
+        )
+        .bind(now)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| ScheduledJob {
+                id: r.get("id"),
+                job_type: r.get("job_type"),
+                payload_json: r.get("payload_json"),
+                run_at: r.get("run_at"),
+                status: r.get("status"),
+                last_error: r.get("last_error"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn mark_job_done(&self, id: &str) -> AppResult<()> {
+        sqlx::query("UPDATE scheduled_jobs SET status = 'done' WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn retry_job(&self, id: &str, run_at: i64, err: &str) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE scheduled_jobs SET run_at=$1, last_error=$2 WHERE id=$3 AND status='pending'",
+        )
+        .bind(run_at)
+        .bind(err)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn mark_job_failed(&self, id: &str, err: &str) -> AppResult<()> {
+        sqlx::query("UPDATE scheduled_jobs SET status = 'failed', last_error = $1 WHERE id = $2")
+            .bind(err)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn create_broadcast(&self, b: &BroadcastTask) -> AppResult<()> {
+        let gids = serde_json::to_string(&b.target_group_ids).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "INSERT INTO broadcast_tasks (id, bot_id, created_by, content, parse_mode, target_group_ids_json, topic_id, status, sent_count, failed_count, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(&b.id)
+        .bind(&b.bot_id)
+        .bind(&b.created_by)
+        .bind(&b.content)
+        .bind(&b.parse_mode)
+        .bind(gids)
+        .bind(b.topic_id)
+        .bind(&b.status)
+        .bind(b.sent_count)
+        .bind(b.failed_count)
+        .bind(b.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn list_broadcasts(
+        &self,
+        owner_user_id: Option<&str>,
+        limit: i64,
+    ) -> AppResult<Vec<BroadcastTask>> {
+        let rows = if let Some(owner) = owner_user_id {
+            sqlx::query(
+                "SELECT t.* FROM broadcast_tasks t INNER JOIN bots b ON t.bot_id = b.id WHERE b.owner_user_id = $1 ORDER BY t.created_at DESC LIMIT $2",
+            )
+            .bind(owner)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?
+        } else {
+            sqlx::query("SELECT * FROM broadcast_tasks ORDER BY created_at DESC LIMIT $1")
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_err)?
+        };
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let gids_str: String = r.get("target_group_ids_json");
+                BroadcastTask {
+                    id: r.get("id"),
+                    bot_id: r.get("bot_id"),
+                    created_by: r.get("created_by"),
+                    content: r.get("content"),
+                    parse_mode: r.get("parse_mode"),
+                    target_group_ids: serde_json::from_str(&gids_str).unwrap_or_default(),
+                    topic_id: r.get("topic_id"),
+                    status: r.get("status"),
+                    sent_count: r.get("sent_count"),
+                    failed_count: r.get("failed_count"),
+                    created_at: r.get("created_at"),
+                }
+            })
+            .collect())
+    }
+
+    async fn update_broadcast(&self, b: &BroadcastTask) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE broadcast_tasks SET status=$1, sent_count=$2, failed_count=$3 WHERE id=$4",
+        )
+        .bind(&b.status)
+        .bind(b.sent_count)
+        .bind(b.failed_count)
+        .bind(&b.id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn add_audit_log(&self, l: &AuditLog) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO audit_logs (id, user_id, username, action, target_type, target_id, detail, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(&l.id)
+        .bind(&l.user_id)
+        .bind(&l.username)
+        .bind(&l.action)
+        .bind(&l.target_type)
+        .bind(&l.target_id)
+        .bind(&l.detail)
+        .bind(l.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn list_audit_logs(&self, limit: i64) -> AppResult<Vec<AuditLog>> {
+        let rows = sqlx::query("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT $1")
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| AuditLog {
+                id: r.get("id"),
+                user_id: r.get("user_id"),
+                username: r.get("username"),
+                action: r.get("action"),
+                target_type: r.get("target_type"),
+                target_id: r.get("target_id"),
+                detail: r.get("detail"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn get_dashboard_stats(&self, owner_user_id: Option<&str>) -> AppResult<DashboardStats> {
+        if let Some(owner) = owner_user_id {
+            let total_bots: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM bots WHERE owner_user_id = $1")
+                    .bind(owner)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(map_err)?;
+            let active_bots: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM bots WHERE owner_user_id = $1 AND is_active = 1",
+            )
+            .bind(owner)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+            let total_groups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = $1")
+                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
+            let total_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_members m INNER JOIN groups g ON m.group_id = g.id INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = $1")
+                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
+            let total_points_issued: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(m.points), 0)::BIGINT FROM group_members m INNER JOIN groups g ON m.group_id = g.id INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = $1")
+                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
+            let active_lotteries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lotteries l INNER JOIN bots b ON l.bot_id = b.id WHERE b.owner_user_id = $1 AND l.status = 'active'")
+                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
+            let pending_verifications: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_verifications v INNER JOIN bots b ON v.bot_id = b.id WHERE b.owner_user_id = $1 AND v.status = 'pending'")
+                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
+            return Ok(DashboardStats {
+                total_bots,
+                active_bots,
+                total_groups,
+                total_members,
+                total_points_issued,
+                active_lotteries,
+                pending_verifications,
+                total_users: 1,
+            });
+        }
+
+        let total_bots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bots")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+        let active_bots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bots WHERE is_active = 1")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+        let total_groups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+        let total_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_members")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+        let total_points_issued: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(points), 0)::BIGINT FROM group_members")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_err)?;
+        let active_lotteries: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM lotteries WHERE status = 'active'")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_err)?;
+        let pending_verifications: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pending_verifications WHERE status = 'pending'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_err)?;
+        let total_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_err)?;
+
+        Ok(DashboardStats {
+            total_bots,
+            active_bots,
+            total_groups,
+            total_members,
+            total_points_issued,
+            active_lotteries,
+            pending_verifications,
+            total_users,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "storage_postgres_tests.rs"]
+mod postgres_tests;

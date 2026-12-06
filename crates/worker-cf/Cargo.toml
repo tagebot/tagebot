@@ -1,0 +1,22 @@
+[package]
+name = "teleops-worker-cf"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+teleops-core = { path = "../core" }
+async-trait = "0.1"
+axum = { version = "0.7", default-features = false, features = ["json", "query", "matched-path", "original-uri"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std", "wasmbind"] }
+send_wrapper = { version = "0.6", features = ["futures"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tower-service = "0.3"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde", "js"] }
+wasm-bindgen = "0.2"
+worker = { version = "0.5", features = ["http", "d1"] }
+getrandom = { version = "0.2", features = ["js"] }

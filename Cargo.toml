@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/server-docker",
+]
+# worker-cf is built separately for wasm32-unknown-unknown via worker-build / wrangler
+exclude = [
+    "crates/worker-cf",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = { version = "0.7", default-features = false, features = ["json", "query", "matched-path", "original-uri"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+hex = "0.4"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+rand = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+aes-gcm = "0.10"
+data-encoding = "2"

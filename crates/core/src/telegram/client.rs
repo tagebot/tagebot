@@ -1,0 +1,277 @@
+use crate::error::{AppError, AppResult};
+use crate::telegram::types::*;
+use crate::traits::HttpClient;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+pub struct TelegramClient {
+    http: Arc<dyn HttpClient>,
+    token: String,
+    api_base: String,
+}
+
+impl TelegramClient {
+    pub fn new(http: Arc<dyn HttpClient>, token: String) -> Self {
+        Self {
+            http,
+            token,
+            api_base: "https://api.telegram.org".to_string(),
+        }
+    }
+
+    async fn call<T: DeserializeOwned>(&self, method: &str, payload: Value) -> AppResult<T> {
+        let url = format!("{}/bot{}/{}", self.api_base, self.token, method);
+        let raw = self.http.post_json(&url, &payload).await?;
+        let resp: TgResponse<T> = serde_json::from_value(raw)
+            .map_err(|e| AppError::Telegram(format!("decode {method}: {e}")))?;
+        if resp.ok {
+            resp.result
+                .ok_or_else(|| AppError::Telegram(format!("{method}: missing result")))
+        } else {
+            Err(AppError::Telegram(
+                resp.description
+                    .unwrap_or_else(|| format!("{method}: unknown telegram error")),
+            ))
+        }
+    }
+
+    pub async fn get_me(&self) -> AppResult<User> {
+        self.call("getMe", json!({})).await
+    }
+
+    pub async fn set_webhook(&self, url: &str, secret_token: &str) -> AppResult<bool> {
+        self.call(
+            "setWebhook",
+            json!({
+                "url": url,
+                "secret_token": secret_token,
+                "allowed_updates": ["message", "edited_message", "callback_query", "chat_member", "my_chat_member", "chat_join_request"],
+            }),
+        )
+        .await
+    }
+
+    pub async fn delete_webhook(&self) -> AppResult<bool> {
+        self.call("deleteWebhook", json!({ "drop_pending_updates": false }))
+            .await
+    }
+
+    pub async fn get_updates(&self, offset: i64, timeout: i64) -> AppResult<Vec<Update>> {
+        self.call(
+            "getUpdates",
+            json!({
+                "offset": offset,
+                "timeout": timeout,
+                "allowed_updates": ["message", "edited_message", "callback_query", "chat_member", "my_chat_member", "chat_join_request"],
+            }),
+        )
+        .await
+    }
+
+    pub async fn set_my_commands(&self, commands: &[BotCommand]) -> AppResult<bool> {
+        self.call("setMyCommands", json!({ "commands": commands }))
+            .await
+    }
+
+    pub async fn send_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+        reply_markup: Option<InlineKeyboardMarkup>,
+        reply_to_message_id: Option<i64>,
+        message_thread_id: Option<i64>,
+    ) -> AppResult<Message> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": true,
+        });
+        if let Some(pm) = parse_mode {
+            body["parse_mode"] = json!(pm);
+        }
+        if let Some(rm) = reply_markup {
+            body["reply_markup"] = serde_json::to_value(rm).unwrap_or(Value::Null);
+        }
+        if let Some(rid) = reply_to_message_id {
+            body["reply_to_message_id"] = json!(rid);
+        }
+        if let Some(tid) = message_thread_id {
+            body["message_thread_id"] = json!(tid);
+        }
+        self.call("sendMessage", body).await
+    }
+
+    pub async fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+        reply_markup: Option<InlineKeyboardMarkup>,
+    ) -> AppResult<Value> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "disable_web_page_preview": true,
+        });
+        if let Some(pm) = parse_mode {
+            body["parse_mode"] = json!(pm);
+        }
+        if let Some(rm) = reply_markup {
+            body["reply_markup"] = serde_json::to_value(rm).unwrap_or(Value::Null);
+        }
+        self.call("editMessageText", body).await
+    }
+
+    pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> AppResult<bool> {
+        self.call(
+            "deleteMessage",
+            json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+            }),
+        )
+        .await
+    }
+
+    pub async fn pin_chat_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        disable_notification: bool,
+    ) -> AppResult<bool> {
+        self.call(
+            "pinChatMessage",
+            json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "disable_notification": disable_notification,
+            }),
+        )
+        .await
+    }
+
+    pub async fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: Option<&str>,
+        show_alert: bool,
+    ) -> AppResult<bool> {
+        let mut body = json!({
+            "callback_query_id": callback_query_id,
+            "show_alert": show_alert,
+        });
+        if let Some(t) = text {
+            body["text"] = json!(t);
+        }
+        self.call("answerCallbackQuery", body).await
+    }
+
+    pub async fn restrict_chat_member(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        can_send: bool,
+        until_date: Option<i64>,
+    ) -> AppResult<bool> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "permissions": {
+                "can_send_messages": can_send,
+                "can_send_audios": can_send,
+                "can_send_documents": can_send,
+                "can_send_photos": can_send,
+                "can_send_videos": can_send,
+                "can_send_video_notes": can_send,
+                "can_send_voice_notes": can_send,
+                "can_send_polls": can_send,
+                "can_send_other_messages": can_send,
+                "can_add_web_page_previews": can_send,
+            }
+        });
+        if let Some(u) = until_date {
+            body["until_date"] = json!(u);
+        }
+        self.call("restrictChatMember", body).await
+    }
+
+    pub async fn ban_chat_member(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        until_date: Option<i64>,
+    ) -> AppResult<bool> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "user_id": user_id,
+        });
+        if let Some(u) = until_date {
+            body["until_date"] = json!(u);
+        }
+        self.call("banChatMember", body).await
+    }
+
+    pub async fn unban_chat_member(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        only_if_banned: bool,
+    ) -> AppResult<bool> {
+        self.call(
+            "unbanChatMember",
+            json!({
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "only_if_banned": only_if_banned,
+            }),
+        )
+        .await
+    }
+
+    pub async fn get_chat_member(&self, chat_id: i64, user_id: i64) -> AppResult<ChatMember> {
+        self.call(
+            "getChatMember",
+            json!({
+                "chat_id": chat_id,
+                "user_id": user_id,
+            }),
+        )
+        .await
+    }
+
+    pub async fn create_chat_invite_link(
+        &self,
+        chat_id: i64,
+        name: Option<&str>,
+        creates_join_request: bool,
+    ) -> AppResult<ChatInviteLink> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "creates_join_request": creates_join_request,
+        });
+        if let Some(n) = name {
+            body["name"] = json!(n);
+        }
+        self.call("createChatInviteLink", body).await
+    }
+
+    pub async fn approve_chat_join_request(&self, chat_id: i64, user_id: i64) -> AppResult<bool> {
+        self.call(
+            "approveChatJoinRequest",
+            json!({ "chat_id": chat_id, "user_id": user_id }),
+        )
+        .await
+    }
+
+    pub async fn decline_chat_join_request(&self, chat_id: i64, user_id: i64) -> AppResult<bool> {
+        self.call(
+            "declineChatJoinRequest",
+            json!({ "chat_id": chat_id, "user_id": user_id }),
+        )
+        .await
+    }
+}

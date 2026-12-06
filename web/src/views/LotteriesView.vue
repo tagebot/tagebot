@@ -1,0 +1,455 @@
+<script setup lang="ts">
+import { ref, onMounted } from 'vue'
+import {
+  NCard, NButton, NModal, NForm, NFormItem, NInput, NInputNumber, NSelect,
+  NTag, NSpace, NEmpty, NTable, NDivider, NSwitch, useMessage
+} from 'naive-ui'
+import { apiFetch } from '../api/client'
+
+const message = useMessage()
+const groups = ref<any[]>([])
+const lotteries = ref<any[]>([])
+const showCreate = ref(false)
+const showEntries = ref(false)
+const entries = ref<any[]>([])
+
+// Post-creation prize management modal
+const prizeModal = ref<{ show: boolean; lottery: any; name: string; quantity: number }>({
+  show: false,
+  lottery: null,
+  name: '',
+  quantity: 1,
+})
+
+const form = ref({
+  group_id: '',
+  title: '',
+  description: '',
+  prizes: [{ name: '', quantity: 1 }],
+  cost_points: 0,
+  min_points: 0,
+  draw_type: 'count',
+  max_participants: 20,
+  draw_minutes: 60,
+  conditions: {
+    lottery_mode: 'basic',
+    min_join_days: 0,
+    min_messages: 0,
+    min_continuous_speech: 0,
+    min_checkins: 0,
+    min_invites: 0,
+    require_username: false,
+    forbid_admins: false,
+    recheck_on_draw: true,
+    min_participants_to_draw: 0,
+    sponsor: '',
+    required_chats: [] as Array<{ chat_id: number | null; title: string; invite_link: string }>,
+  },
+})
+
+async function loadAll() {
+  try {
+    const [gRes, lRes] = await Promise.all([apiFetch('/api/groups'), apiFetch('/api/lotteries')])
+    groups.value = gRes.groups || []
+    lotteries.value = lRes.lotteries || []
+    if (groups.value.length > 0 && !form.value.group_id) {
+      form.value.group_id = groups.value[0].id
+    }
+    if (prizeModal.value.show && prizeModal.value.lottery) {
+      const updated = lotteries.value.find((l) => l.id === prizeModal.value.lottery.id)
+      if (updated) prizeModal.value.lottery = updated
+    }
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+onMounted(loadAll)
+
+function addInitialPrize() {
+  form.value.prizes.push({ name: '', quantity: 1 })
+}
+
+function removeInitialPrize(idx: number) {
+  if (form.value.prizes.length > 1) form.value.prizes.splice(idx, 1)
+}
+
+function addRequiredChat() {
+  form.value.conditions.required_chats.push({ chat_id: null, title: '', invite_link: '' })
+}
+
+function removeRequiredChat(idx: number) {
+  form.value.conditions.required_chats.splice(idx, 1)
+}
+
+async function createLottery() {
+  try {
+    const validPrizes = form.value.prizes.filter((p) => p.name.trim())
+    const validChats = form.value.conditions.required_chats
+      .filter((c) => c.chat_id !== null && c.chat_id !== 0)
+      .map((c) => ({
+        chat_id: Number(c.chat_id),
+        title: c.title.trim(),
+        invite_link: c.invite_link.trim(),
+      }))
+
+    const payload: any = {
+      group_id: form.value.group_id,
+      title: form.value.title,
+      description: form.value.description,
+      prizes: validPrizes,
+      prize: validPrizes[0]?.name || '神秘大奖',
+      winner_count: validPrizes.reduce((acc, p) => acc + p.quantity, 0) || 1,
+      cost_points: form.value.cost_points,
+      min_points: form.value.min_points,
+      draw_type: form.value.draw_type,
+      conditions: {
+        lottery_mode: form.value.conditions.lottery_mode,
+        min_join_days: form.value.conditions.min_join_days,
+        min_messages: form.value.conditions.min_messages,
+        min_continuous_speech: form.value.conditions.min_continuous_speech,
+        min_checkins: form.value.conditions.min_checkins,
+        min_invites: form.value.conditions.min_invites,
+        require_username: form.value.conditions.require_username,
+        forbid_admins: form.value.conditions.forbid_admins,
+        recheck_on_draw: form.value.conditions.recheck_on_draw,
+        min_participants_to_draw: form.value.conditions.min_participants_to_draw,
+        sponsor: form.value.conditions.sponsor.trim(),
+        required_chats: validChats,
+      },
+    }
+    if (form.value.draw_type === 'count') {
+      payload.max_participants = form.value.max_participants
+    } else if (form.value.draw_type === 'time') {
+      payload.draw_at = Math.floor(Date.now() / 1000) + form.value.draw_minutes * 60
+    }
+
+    await apiFetch('/api/lotteries', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+    message.success('抽奖活动已创建并发送到群组！可在活动中继续追加奖品。')
+    showCreate.value = false
+    await loadAll()
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+function openPrizeManager(lottery: any) {
+  prizeModal.value = { show: true, lottery, name: '', quantity: 1 }
+}
+
+async function addPrizeToLottery() {
+  if (!prizeModal.value.lottery || !prizeModal.value.name.trim()) return
+  try {
+    await apiFetch(`/api/lotteries/${prizeModal.value.lottery.id}/prizes`, {
+      method: 'POST',
+      body: JSON.stringify({ name: prizeModal.value.name, quantity: prizeModal.value.quantity }),
+    })
+    message.success('奖品已追加并同步更新群内抽奖卡片！')
+    prizeModal.value.name = ''
+    prizeModal.value.quantity = 1
+    await loadAll()
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function deletePrizeFromLottery(prizeId: string) {
+  if (!prizeModal.value.lottery) return
+  try {
+    await apiFetch(`/api/lotteries/${prizeModal.value.lottery.id}/prizes/${prizeId}`, {
+      method: 'DELETE',
+    })
+    message.success('奖品已移除')
+    await loadAll()
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function drawNow(id: string) {
+  try {
+    const res = await apiFetch(`/api/lotteries/${id}/draw`, { method: 'POST' })
+    message.success(`开奖完成！共产生 ${(res.winners || []).length} 位中奖者`)
+    await loadAll()
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function cancelLottery(id: string) {
+  try {
+    await apiFetch(`/api/lotteries/${id}/cancel`, { method: 'POST' })
+    message.success('抽奖已取消，消耗积分已自动退还')
+    await loadAll()
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function viewEntries(id: string) {
+  try {
+    const res = await apiFetch(`/api/lotteries/${id}/entries`)
+    entries.value = res.entries || []
+    showEntries.value = true
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+</script>
+
+<template>
+  <div class="space-y-4">
+    <div class="flex items-center justify-between">
+      <h1 class="text-2xl font-bold text-slate-900">🎁 抽奖活动中心（多奖品 &amp; 条件风控）</h1>
+      <NButton type="primary" @click="showCreate = true">+ 新建抽奖活动</NButton>
+    </div>
+
+    <div v-if="lotteries.length === 0" class="bg-white rounded-xl p-12 shadow-sm">
+      <NEmpty description="尚未发起任何群抽奖活动" />
+    </div>
+
+    <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <NCard v-for="l in lotteries" :key="l.id" class="rounded-xl shadow-sm">
+        <div class="flex items-start justify-between mb-2">
+          <div>
+            <div class="text-lg font-bold text-slate-900">{{ l.title }}</div>
+            <div class="text-xs text-slate-500 mt-0.5">
+              总名额：{{ l.winner_count }} 人 · 已参与：{{ l.participant_count }} 人
+              <span v-if="l.draw_type === 'count'"> / 满 {{ l.max_participants }} 人开奖</span>
+            </div>
+          </div>
+          <NTag
+            :type="l.status === 'active' ? 'success' : l.status === 'drawn' ? 'info' : 'default'"
+            size="small"
+          >
+            {{ l.status === 'active' ? '进行中' : l.status === 'drawn' ? '已开奖' : '已取消' }}
+          </NTag>
+        </div>
+
+        <!-- Prizes List -->
+        <div class="bg-slate-50 rounded-lg p-2.5 mb-3 space-y-1 text-xs">
+          <div class="font-semibold text-slate-700">🏆 奖品清单：</div>
+          <template v-if="l.prizes && l.prizes.length > 0">
+            <div v-for="(p, idx) in l.prizes" :key="p.id" class="text-indigo-700">
+              {{ idx + 1 }}. {{ p.name }} × {{ p.quantity }} 名
+            </div>
+          </template>
+          <div v-else class="text-indigo-700">1. {{ l.prize }} × {{ l.winner_count }} 名</div>
+        </div>
+
+        <!-- Participation Conditions -->
+        <div class="flex flex-wrap gap-1.5 mb-4">
+          <NTag size="tiny" type="info">消耗 {{ l.cost_points }} 分</NTag>
+          <NTag v-if="l.min_points > 0" size="tiny" type="warning">最低积分 ≥ {{ l.min_points }}</NTag>
+          <NTag v-if="l.conditions?.min_join_days > 0" size="tiny" type="warning">
+            入群 ≥ {{ l.conditions.min_join_days }} 天
+          </NTag>
+          <NTag v-if="l.conditions?.min_messages > 0" size="tiny" type="warning">
+            发言 ≥ {{ l.conditions.min_messages }} 条
+          </NTag>
+          <NTag v-if="l.conditions?.min_checkins > 0" size="tiny" type="warning">
+            签到 ≥ {{ l.conditions.min_checkins }} 次
+          </NTag>
+          <NTag v-if="l.conditions?.required_chats?.length > 0" size="tiny" type="error">
+            需关注 {{ l.conditions.required_chats.length }} 个频道/群组
+          </NTag>
+        </div>
+
+        <NSpace>
+          <NButton v-if="l.status === 'active'" size="small" type="info" secondary @click="openPrizeManager(l)">
+            🏆 追加/管理奖品
+          </NButton>
+          <NButton size="small" secondary @click="viewEntries(l.id)">参与名单</NButton>
+          <NButton v-if="l.status === 'active'" size="small" type="primary" @click="drawNow(l.id)">
+            立即开奖
+          </NButton>
+          <NButton v-if="l.status === 'active'" size="small" type="error" quaternary @click="cancelLottery(l.id)">
+            取消并退分
+          </NButton>
+        </NSpace>
+      </NCard>
+    </div>
+
+    <!-- Create Lottery Modal -->
+    <NModal v-model:show="showCreate" preset="card" title="新建群抽奖活动" class="max-w-2xl">
+      <NForm>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <NFormItem label="目标群组">
+            <NSelect
+              v-model:value="form.group_id"
+              :options="groups.map(g => ({ label: g.title, value: g.id }))"
+            />
+          </NFormItem>
+          <NFormItem label="活动标题">
+            <NInput v-model:value="form.title" placeholder="例如：周年庆多轮大抽奖" />
+          </NFormItem>
+        </div>
+
+        <NFormItem label="活动说明（可选）">
+          <NInput v-model:value="form.description" type="textarea" :rows="2" />
+        </NFormItem>
+
+        <NDivider title-placement="left">🏆 初始奖品配置（创建后仍可继续追加）</NDivider>
+        <div class="space-y-2 mb-4">
+          <div v-for="(p, idx) in form.prizes" :key="idx" class="flex gap-2 items-center">
+            <NInput v-model:value="p.name" placeholder="奖品名称（如：一等奖 Telegram Premium）" />
+            <NInputNumber v-model:value="p.quantity" :min="1" class="w-32" />
+            <NButton size="small" type="error" quaternary @click="removeInitialPrize(idx)">删</NButton>
+          </div>
+          <NButton size="small" dashed block @click="addInitialPrize">+ 添加一项奖品</NButton>
+        </div>
+
+        <NDivider title-placement="left">🎯 活动类型、开奖条件与赞助商</NDivider>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <NFormItem label="抽奖类型模板">
+            <NSelect
+              v-model:value="form.conditions.lottery_mode"
+              :options="[
+                { label: '1. 基础抽奖', value: 'basic' },
+                { label: '2. 积分抽奖', value: 'points' },
+                { label: '3. 乐透抽奖', value: 'lotto' },
+                { label: '4. 发言次数抽奖', value: 'speech' },
+                { label: '5. 任务抽奖', value: 'task' },
+                { label: '6. 发言排行榜抽奖', value: 'speech_rank' },
+                { label: '7. 邀请排行榜抽奖', value: 'invite_rank' },
+              ]"
+            />
+          </NFormItem>
+          <NFormItem label="开奖赞助商（用户名或 TG ID，可私信机器人核销）">
+            <NInput v-model:value="form.conditions.sponsor" placeholder="例如：@SponsorName 或 123456789" />
+          </NFormItem>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <NFormItem label="开奖模式">
+            <NSelect
+              v-model:value="form.draw_type"
+              :options="[
+                { label: '达到指定人数自动开奖', value: 'count' },
+                { label: '定时自动开奖', value: 'time' },
+                { label: '管理员手动开奖', value: 'manual' },
+              ]"
+            />
+          </NFormItem>
+          <NFormItem v-if="form.draw_type === 'count'" label="满多少人自动开奖">
+            <NInputNumber v-model:value="form.max_participants" :min="1" class="w-full" />
+          </NFormItem>
+          <NFormItem v-if="form.draw_type === 'time'" label="多少分钟后开奖">
+            <NInputNumber v-model:value="form.draw_minutes" :min="1" class="w-full" />
+          </NFormItem>
+          <NFormItem label="最低开奖人数要求（0=不限）">
+            <NInputNumber v-model:value="form.conditions.min_participants_to_draw" :min="0" class="w-full" />
+          </NFormItem>
+        </div>
+
+        <NDivider title-placement="left">🔒 群友参与基本条件（8 重门槛与防作弊）</NDivider>
+        <div class="grid grid-cols-2 md:grid-cols-3 gap-2">
+          <NFormItem label="消耗积分">
+            <NInputNumber v-model:value="form.cost_points" :min="0" />
+          </NFormItem>
+          <NFormItem label="最低持有积分">
+            <NInputNumber v-model:value="form.min_points" :min="0" />
+          </NFormItem>
+          <NFormItem label="最低入群天数">
+            <NInputNumber v-model:value="form.conditions.min_join_days" :min="0" />
+          </NFormItem>
+          <NFormItem label="最低发言数">
+            <NInputNumber v-model:value="form.conditions.min_messages" :min="0" />
+          </NFormItem>
+          <NFormItem label="最低签到次数">
+            <NInputNumber v-model:value="form.conditions.min_checkins" :min="0" />
+          </NFormItem>
+          <NFormItem label="最低邀请人数">
+            <NInputNumber v-model:value="form.conditions.min_invites" :min="0" />
+          </NFormItem>
+        </div>
+        <div class="flex flex-wrap gap-4 mb-4 text-xs">
+          <NSpace align="center">
+            <NSwitch v-model:value="form.conditions.require_username" />
+            <span>必须设置用户名</span>
+          </NSpace>
+          <NSpace align="center">
+            <NSwitch v-model:value="form.conditions.forbid_admins" />
+            <span>禁止群管理员参与</span>
+          </NSpace>
+          <NSpace align="center">
+            <NSwitch v-model:value="form.conditions.recheck_on_draw" />
+            <span>开奖二次复检（退群/取关自动递补）</span>
+          </NSpace>
+        </div>
+
+        <div class="space-y-2 mb-4">
+          <div class="text-xs font-semibold text-slate-600">必须关注的频道或指定群组（机器人需在目标频道/群中以校验成员）：</div>
+          <div v-for="(c, idx) in form.conditions.required_chats" :key="idx" class="grid grid-cols-12 gap-2">
+            <NInputNumber v-model:value="c.chat_id" placeholder="Chat ID (如 -100...)" class="col-span-4" :show-button="false" />
+            <NInput v-model:value="c.title" placeholder="频道/群名称" class="col-span-3" />
+            <NInput v-model:value="c.invite_link" placeholder="链接 https://t.me/..." class="col-span-4" />
+            <NButton size="small" type="error" quaternary class="col-span-1" @click="removeRequiredChat(idx)">删</NButton>
+          </div>
+          <NButton size="small" dashed block @click="addRequiredChat">+ 添加必须关注的频道/群组</NButton>
+        </div>
+
+        <NButton type="primary" block size="large" @click="createLottery">创建并发送到群组</NButton>
+      </NForm>
+    </NModal>
+
+    <!-- Post-Creation Prize Manager Modal -->
+    <NModal v-model:show="prizeModal.show" preset="card" :title="`🏆 管理奖品：${prizeModal.lottery?.title || ''}`" class="max-w-lg">
+      <div class="space-y-3">
+        <div class="space-y-2">
+          <div
+            v-for="p in prizeModal.lottery?.prizes || []"
+            :key="p.id"
+            class="flex items-center justify-between p-2.5 bg-slate-50 rounded-lg border border-slate-100"
+          >
+            <div class="font-medium">{{ p.name }} <NTag size="small" type="info" class="ml-1">× {{ p.quantity }} 名</NTag></div>
+            <NButton size="tiny" type="error" quaternary @click="deletePrizeFromLottery(p.id)">移除</NButton>
+          </div>
+        </div>
+        <NDivider>追加新奖品</NDivider>
+        <div class="flex gap-2">
+          <NInput v-model:value="prizeModal.name" placeholder="新增奖品名称" />
+          <NInputNumber v-model:value="prizeModal.quantity" :min="1" class="w-28" />
+          <NButton type="primary" @click="addPrizeToLottery">追加</NButton>
+        </div>
+      </div>
+    </NModal>
+
+    <!-- Entries Modal -->
+    <NModal v-model:show="showEntries" preset="card" title="抽奖参与与中奖名单" class="max-w-2xl">
+      <NTable size="small" :bordered="false">
+        <thead>
+          <tr>
+            <th>用户</th>
+            <th>Telegram ID</th>
+            <th>状态 / 获得奖品</th>
+            <th>中奖兑换码 / 核销状态</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="e in entries" :key="e.id">
+            <td>{{ e.display_name }} {{ e.username ? `(@${e.username})` : '' }}</td>
+            <td class="font-mono text-xs">{{ e.tg_user_id }}</td>
+            <td>
+              <NTag v-if="e.is_winner" type="success" size="small">
+                🏆 中奖：{{ e.prize_name || '奖品' }}
+              </NTag>
+              <NTag v-else size="small">已参与</NTag>
+            </td>
+            <td class="font-mono text-xs">
+              <template v-if="e.redeem_code">
+                <span>{{ e.redeem_code }}</span>
+                <NTag :type="e.redeem_status === 'used' ? 'success' : 'warning'" size="tiny" class="ml-1">
+                  {{ e.redeem_status === 'used' ? `已核销(${e.redeemed_by})` : '待核销' }}
+                </NTag>
+              </template>
+              <span v-else>-</span>
+            </td>
+          </tr>
+        </tbody>
+      </NTable>
+    </NModal>
+  </div>
+</template>
