@@ -13,16 +13,30 @@ struct FakeTelegram {
     calls: Mutex<Vec<Value>>,
     failure: AtomicU8,
     other_calls: AtomicUsize,
+    callback_calls: Mutex<Vec<(String, Value)>>,
 }
 
 #[async_trait]
 impl HttpClient for FakeTelegram {
     async fn post_json(&self, url: &str, body: &Value) -> AppResult<Value> {
+        if let Some(method) = url.rsplit('/').next() {
+            if method == "editMessageText" || method == "answerCallbackQuery" {
+                self.callback_calls.lock().unwrap().push((method.to_string(), body.clone()));
+                return Ok(json!({"ok":true,"result":true}));
+            }
+        }
         if !url.ends_with("/sendMessage") {
             self.other_calls.fetch_add(1, Ordering::SeqCst);
             return Err(AppError::Telegram("unexpected method".into()));
         }
         self.calls.lock().unwrap().push(body.clone());
+        if let Some(rows) = body.pointer("/reply_markup/inline_keyboard").and_then(Value::as_array) {
+            if rows.iter().flat_map(|row| row.as_array().into_iter().flatten()).any(|button| {
+                button.get("callback_data").and_then(Value::as_str).is_some_and(|data| data.is_empty() || data.len() > 64)
+            }) {
+                return Ok(json!({"ok":false,"description":"Bad Request: BUTTON_DATA_INVALID"}));
+            }
+        }
         match self.failure.swap(0, Ordering::SeqCst) {
             1 => return Ok(json!({"ok":false,"description":"Bad Request: can't parse entities"})),
             2 => return Err(AppError::Telegram("HTTP POST failed: timeout".into())),
@@ -37,6 +51,71 @@ fn update(id: i64, user: i64, text: &str) -> Update {
     serde_json::from_value(json!({"update_id":id,"message":{"message_id":id,"date":1,
         "from":{"id":user,"is_bot":false,"first_name":"Test"},
         "chat":{"id":-1001234567890i64,"type":"supergroup","title":"Group"},"text":text}})).unwrap()
+}
+
+fn callback(id: i64, user: i64, chat: i64, data: &str) -> Update {
+    serde_json::from_value(json!({"update_id":id,"callback_query":{
+        "id":id.to_string(),"from":{"id":user,"is_bot":false,"first_name":"Test"},
+        "data":data,"message":{"message_id":123,"date":1,"chat":{"id":chat,"type":"supergroup"}}
+    }})).unwrap()
+}
+
+#[tokio::test]
+async fn calendar_callbacks_fit_telegram_limits_and_enforce_owner_and_group() {
+    let path = std::env::temp_dir().join(format!("teleops-calendar-{}.db", Uuid::new_v4()));
+    let repo = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
+    let http = Arc::new(FakeTelegram::default());
+    let secret = "test-secret";
+    let state = AppState { storage:repo.clone(), http:http.clone(), app_secret:secret.into(), public_url:String::new() };
+    let bot = BotRecord { id:"bot".into(), owner_user_id:"owner".into(), name:"Bot".into(), username:"MyBot".into(),
+        tg_bot_id:123, token_encrypted:encrypt_aes_gcm(secret,"test-token").unwrap(), webhook_secret:"test".into(),
+        webhook_url:String::new(), mode:"polling".into(), is_active:true, last_error:None, created_at:1, updated_at:1 };
+    let group_id = "12345678-1234-1234-1234-123456789abc";
+    let group = GroupRecord { id:group_id.into(), bot_id:bot.id.clone(), tg_chat_id:-1001234567890,
+        title:"Group".into(), chat_type:"supergroup".into(), is_forum:false, is_active:true,
+        settings:GroupSettings::default(), created_at:1, updated_at:1 };
+    repo.upsert_group(&group).await.unwrap();
+    let uid = 9_000_000_001i64;
+    process_update(&state, &bot, update(301, uid, "签到")).await.unwrap();
+    process_update(&state, &bot, update(302, uid, "签到日历")).await.unwrap();
+    let calls = http.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "calendar must not be rejected for oversized callback data");
+    assert!(calls[1]["text"].as_str().unwrap().contains("签到日历"));
+    let compact = group_id.replace('-', "");
+    let list = format!("cl:{compact}:{uid}");
+    assert!(list.len() <= 64);
+    if let Some(button) = calls[1].pointer("/reply_markup/inline_keyboard/0/0/callback_data").and_then(Value::as_str) {
+        assert_eq!(button, list);
+    }
+
+    process_update(&state, &bot, callback(303, uid + 1, group.tg_chat_id, &list)).await.unwrap();
+    process_update(&state, &bot, callback(304, uid, group.tg_chat_id - 1, &list)).await.unwrap();
+    let mut other_bot = bot.clone(); other_bot.id = "another-bot".into();
+    process_update(&state, &other_bot, callback(305, uid, group.tg_chat_id, &list)).await.unwrap();
+    let observed = http.callback_calls.lock().unwrap().clone();
+    assert_eq!(observed.len(), 3);
+    assert!(observed.iter().all(|(method, body)| method == "answerCallbackQuery" && body["show_alert"] == true));
+
+    // A legacy callback with the original hyphenated group ID is still routed.
+    process_update(&state, &bot, callback(306, uid, group.tg_chat_id,
+        &format!("checkin:makeup_list:{group_id}:{uid}"))).await.unwrap();
+    assert!(http.callback_calls.lock().unwrap().len() > 3);
+    let date_button = http.callback_calls.lock().unwrap().iter()
+        .find(|(method, _)| method == "editMessageText")
+        .and_then(|(_, body)| body.pointer("/reply_markup/inline_keyboard/0/0/callback_data"))
+        .and_then(Value::as_str).map(str::to_owned);
+    if let Some(date_button) = date_button {
+        assert!(date_button.len() <= 64);
+        assert!(date_button.starts_with(&format!("cd:{compact}:{uid}:")));
+        let before = repo.get_member(group_id, uid).await.unwrap().unwrap().points;
+        process_update(&state, &bot, callback(307, uid + 1, group.tg_chat_id, &date_button)).await.unwrap();
+        process_update(&state, &bot, callback(308, uid, group.tg_chat_id - 1, &date_button)).await.unwrap();
+        assert_eq!(repo.get_member(group_id, uid).await.unwrap().unwrap().points, before);
+        process_update(&state, &bot, callback(309, uid, group.tg_chat_id, &date_button)).await.unwrap();
+        process_update(&state, &bot, callback(310, uid, group.tg_chat_id, &date_button)).await.unwrap();
+        assert_eq!(repo.get_member(group_id, uid).await.unwrap().unwrap().points, before + 1);
+    }
+    drop(state); drop(repo); let _ = std::fs::remove_file(path);
 }
 
 #[tokio::test]

@@ -92,6 +92,12 @@ pub trait StorageRepo: Send + Sync {
     /// Reject insufficient balances and integer overflow; never partially write.
     /// `entry.balance_after` is ignored and computed by the storage backend.
     async fn atomic_adjust_points(&self, entry: &PointsLedger) -> AppResult<i64>;
+    /// Debit one group message exactly once. A recorded insufficient balance
+    /// returns None on every replay, even if the member is later credited.
+    /// Successful replays return the member's current balance without a debit.
+    async fn atomic_charge_message(&self, _entry: &PointsLedger) -> AppResult<Option<i64>> {
+        Err(AppError::Internal("发言扣分事务暂不支持当前存储后端".into()))
+    }
     /// Persist the unique daily check-in, counters, points and ledger in one
     /// transaction. `rec.points_earned` is the base award; `None` means the
     /// date was already recorded and has not been awarded again.

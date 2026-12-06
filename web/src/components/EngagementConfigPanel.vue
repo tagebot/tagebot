@@ -75,6 +75,7 @@ if (s) {
           <NFormItem label="带链接发言扣分">
             <NInputNumber v-model:value="settings.chat_cost.cost_with_link" :min="0" class="w-full" />
           </NFormItem>
+          <p class="text-sm text-slate-500">普通群消息按此规则扣分；管理员和白名单成员免扣，签到及其他指令按各自规则处理。余额不足时尝试删除消息，机器人需有删消息权限。发言奖励可能同时到账，请在积分流水查看扣分与奖励。</p>
         </NForm>
       </NCard>
     </div>

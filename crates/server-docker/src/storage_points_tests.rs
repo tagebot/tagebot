@@ -29,6 +29,57 @@ async fn fixture() -> (Arc<SqliteStorage>, std::path::PathBuf) {
     (Arc::new(repo), path)
 }
 
+#[tokio::test]
+async fn chat_charge_is_idempotent_transactional_and_isolated_from_awards() {
+    let (repo, path) = fixture().await;
+    repo.atomic_adjust_points(&entry("seed-charge", 10)).await.unwrap();
+    let charge = PointsLedger { id:"chat-cost:test-group:55".into(), delta:-6,
+        source:"chat_cost".into(), remark:"发言积分消耗".into(), ..entry("ignored", 0) };
+    let mut tasks = JoinSet::new();
+    for _ in 0..12 {
+        let repo = repo.clone(); let charge = charge.clone();
+        tasks.spawn(async move { repo.atomic_charge_message(&charge).await });
+    }
+    while let Some(result) = tasks.join_next().await { assert_eq!(result.unwrap().unwrap(), Some(4)); }
+    assert_eq!(repo.get_member("test-group",42).await.unwrap().unwrap().points,4);
+    assert_eq!(repo.list_points_ledger("test-group", Some(42), 100).await.unwrap().len(),2);
+
+    // The reward for the same Telegram message uses a different key.
+    let reward = PointsLedger { id:"message:test-group:55".into(), delta:1, ..entry("ignored",0) };
+    repo.atomic_award_message_points(&reward,"2026-12-06",0,10).await.unwrap();
+    assert_eq!(repo.get_member("test-group",42).await.unwrap().unwrap().points,5);
+    assert_eq!(repo.atomic_charge_message(&charge).await.unwrap(),Some(5));
+
+    // A rejected message remains rejected after a later top-up; it cannot
+    // suddenly charge on a delayed duplicate delivery.
+    let denied = PointsLedger { id:"chat-cost:test-group:56".into(), delta:-6, ..charge.clone() };
+    assert_eq!(repo.atomic_charge_message(&denied).await.unwrap(),None);
+    repo.atomic_adjust_points(&entry("later-topup", 10)).await.unwrap();
+    assert_eq!(repo.atomic_charge_message(&denied).await.unwrap(),None);
+    assert_eq!(repo.get_member("test-group",42).await.unwrap().unwrap().points,15);
+
+    // An aborted ledger write rolls the debit and its deduplication marker back.
+    sqlx::query("CREATE TRIGGER reject_charge BEFORE INSERT ON points_ledger WHEN NEW.source='chat_cost' BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+        .execute(&repo.pool).await.unwrap();
+    let failed = PointsLedger { id:"chat-cost:test-group:57".into(), delta:-2, ..charge.clone() };
+    assert!(repo.atomic_charge_message(&failed).await.is_err());
+    assert_eq!(repo.get_member("test-group",42).await.unwrap().unwrap().points,15);
+    let n:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM points_message_events WHERE id = ?").bind(&failed.id).fetch_one(&repo.pool).await.unwrap();
+    assert_eq!(n,0);
+    sqlx::query("DROP TRIGGER reject_charge").execute(&repo.pool).await.unwrap();
+    let other_seed = PointsLedger { group_id:"other-group".into(), ..entry("other-seed",10) };
+    repo.atomic_adjust_points(&other_seed).await.unwrap();
+    let other_charge = PointsLedger { id:"chat-cost:other-group:55".into(), group_id:"other-group".into(), ..charge.clone() };
+    assert_eq!(repo.atomic_charge_message(&other_charge).await.unwrap(),Some(4));
+    assert_eq!(repo.get_member("test-group",42).await.unwrap().unwrap().points,15);
+    let a = PointsLedger { id:"chat-cost:test-group:58".into(), delta:-10, ..charge.clone() };
+    let b = PointsLedger { id:"chat-cost:test-group:59".into(), delta:-10, ..charge.clone() };
+    let (a,b) = tokio::join!(repo.atomic_charge_message(&a),repo.atomic_charge_message(&b));
+    assert_eq!([a.unwrap().is_some(),b.unwrap().is_some()].into_iter().filter(|v|*v).count(),1);
+    assert_eq!(repo.get_member("test-group",42).await.unwrap().unwrap().points,5);
+    drop(repo); let _ = std::fs::remove_file(path);
+}
+
 fn checkin(id: &str, date: &str, is_makeup: bool) -> CheckinRecord {
     CheckinRecord {
         id: id.into(),

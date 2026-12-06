@@ -375,6 +375,46 @@ pub async fn handle_checkin_rank_page_callback(
 
 // --- Check-in Calendar & Makeup ---
 
+// Telegram limits callback_data to 64 UTF-8 bytes. UUIDs normally contain
+// four hyphens; omitting them leaves room for the full Telegram user ID.
+fn compact_callback_group(group_id: &str) -> String {
+    Uuid::parse_str(group_id).map(|id| id.simple().to_string()).unwrap_or_else(|_| group_id.to_string())
+}
+
+pub(crate) fn expand_callback_group(group_id: &str) -> String {
+    if group_id.len() == 32 {
+        if let Ok(id) = Uuid::parse_str(group_id) { return id.hyphenated().to_string(); }
+    }
+    group_id.to_string()
+}
+
+fn makeup_list_callback(group_id: &str, user_id: i64) -> String {
+    format!("cl:{}:{user_id}", compact_callback_group(group_id))
+}
+
+fn makeup_date_callback(group_id: &str, user_id: i64, date: &str) -> String {
+    format!("cd:{}:{user_id}:{}", compact_callback_group(group_id), date.replace('-', ""))
+}
+
+#[cfg(test)]
+mod calendar_callback_tests {
+    use super::*;
+
+    #[test]
+    fn callback_payloads_fit_telegram_utf8_byte_limit_and_keep_full_ids() {
+        let group = "12345678-1234-1234-1234-123456789abc";
+        let uid = i64::MAX;
+        let list = makeup_list_callback(group, uid);
+        let date = makeup_date_callback(group, uid, "2026-12-06");
+        assert!(list.len() <= 64);
+        assert_eq!(date.len(), 64);
+        assert!(list.ends_with(&uid.to_string()));
+        assert!(date.ends_with(&format!("{uid}:20261206")));
+        assert_eq!(expand_callback_group(&compact_callback_group(group)), group);
+        assert_eq!(expand_callback_group(group), group); // old callback payloads
+    }
+}
+
 fn compute_month_calendar(
     offset_hours: i32,
     records: &[CheckinRecord],
@@ -455,7 +495,7 @@ pub async fn handle_checkin_calendar(
     if !missed_dates.is_empty() {
         sys_rows.push(vec![InlineKeyboardButton {
             text: format!("📝 补签漏签日期（可补 {} 天）", missed_dates.len()),
-            callback_data: Some(format!("checkin:makeup_list:{}:{}", group.id, sender.id)),
+            callback_data: Some(makeup_list_callback(&group.id, sender.id)),
             url: None,
         }]);
     }
@@ -483,6 +523,7 @@ pub async fn handle_checkin_calendar(
 
 pub async fn handle_makeup_list_callback(
     state: &AppState,
+    bot: &BotRecord,
     tg: &TelegramClient,
     callback_id: &str,
     from: &TgUser,
@@ -499,6 +540,10 @@ pub async fn handle_makeup_list_callback(
     let Some(group) = state.storage.get_group(group_id).await? else {
         return Ok(());
     };
+    if group.bot_id != bot.id || msg.is_none_or(|m| m.chat.id != group.tg_chat_id) {
+        let _ = tg.answer_callback_query(callback_id, Some("该操作只能在所属群组使用"), true).await;
+        return Ok(());
+    }
     let now_local = group_local_now(group.settings.timezone_offset_hours);
     let ym = now_local.format("%Y-%m").to_string();
     let records = state
@@ -527,7 +572,7 @@ pub async fn handle_makeup_list_callback(
                 let short = d.get(5..).unwrap_or(d);
                 InlineKeyboardButton {
                     text: format!("📅 {short}"),
-                    callback_data: Some(format!("checkin:makeup_do:{}:{}:{d}", group.id, from.id)),
+                    callback_data: Some(makeup_date_callback(&group.id, from.id, d)),
                     url: None,
                 }
             })
@@ -554,6 +599,7 @@ pub async fn handle_makeup_list_callback(
 
 pub async fn handle_makeup_do_callback(
     state: &AppState,
+    bot: &BotRecord,
     tg: &TelegramClient,
     callback_id: &str,
     from: &TgUser,
@@ -571,6 +617,10 @@ pub async fn handle_makeup_do_callback(
     let Some(group) = state.storage.get_group(group_id).await? else {
         return Ok(());
     };
+    if group.bot_id != bot.id || msg.is_none_or(|m| m.chat.id != group.tg_chat_id) {
+        let _ = tg.answer_callback_query(callback_id, Some("该操作只能在所属群组使用"), true).await;
+        return Ok(());
+    }
 
     let now_local = group_local_now(group.settings.timezone_offset_hours);
     let ym = now_local.format("%Y-%m").to_string();

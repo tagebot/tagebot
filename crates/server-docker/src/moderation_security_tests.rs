@@ -4,9 +4,9 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::sync::{Arc, Mutex};
-use teleops_core::engine::moderation::{check_message_filters, handle_admin_command};
+use teleops_core::engine::{engagement::check_and_charge_chat_cost, moderation::{check_message_filters, handle_admin_command}};
 use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::{GroupRecord, GroupSettings};
+use teleops_core::models::{GroupRecord, GroupSettings, PointsLedger};
 use teleops_core::state::AppState;
 use teleops_core::telegram::{Message, TelegramClient, User};
 use teleops_core::traits::{HttpClient, StorageRepo};
@@ -63,6 +63,57 @@ fn message() -> Message {
 
 fn sender() -> User {
     serde_json::from_value(json!({"id":101,"first_name":"Admin"})).unwrap()
+}
+
+struct CostTelegram { status: &'static str, fail_member_lookup: bool, calls: Mutex<Vec<String>> }
+#[async_trait]
+impl HttpClient for CostTelegram {
+    async fn post_json(&self, url: &str, _: &Value) -> AppResult<Value> {
+        let method = url.rsplit('/').next().unwrap_or("").to_string();
+        self.calls.lock().unwrap().push(method.clone());
+        match method.as_str() {
+            "getChatMember" if self.fail_member_lookup => Err(AppError::Telegram("unavailable".into())),
+            "getChatMember" => Ok(json!({"ok":true,"result":{"status":self.status,"user":{"id":101,"first_name":"Test"}}})),
+            "deleteMessage" => Ok(json!({"ok":true,"result":true})),
+            _ => Err(AppError::Telegram("unexpected test method".into())),
+        }
+    }
+    async fn get_json(&self, _: &str) -> AppResult<Value> { Err(AppError::Telegram("unexpected".into())) }
+}
+
+#[tokio::test]
+async fn chat_cost_exempts_admin_deduplicates_and_handles_insufficient_balance() {
+    let path = std::env::temp_dir().join(format!("teleops-chat-cost-{}.sqlite",Uuid::new_v4()));
+    let storage = Arc::new(SqliteStorage::connect(&format!("sqlite://{}",path.display())).await.unwrap());
+    let make = |id:&str, delta:i64| PointsLedger { id:id.into(), group_id:"group".into(), tg_user_id:101,
+        delta, balance_after:0, source:"seed".into(), remark:String::new(), created_at:1 };
+    storage.atomic_adjust_points(&make("cost-seed",12)).await.unwrap();
+    let http = Arc::new(CostTelegram { status:"member",fail_member_lookup:false,calls:Mutex::new(vec![]) });
+    let state = AppState { storage:storage.clone(),http:http.clone(),app_secret:"fixture".into(),public_url:String::new() };
+    let tg = TelegramClient::new(http.clone(),"token".into());
+    let mut g = group(); g.settings.chat_cost.enabled=true;
+    g.settings.chat_cost.cost_per_message=1; g.settings.chat_cost.cost_with_link=10;
+    let mut m = storage.get_member("group",101).await.unwrap().unwrap();
+    let mut msg = message(); msg.text=Some("hello".into());
+    assert!(!check_and_charge_chat_cost(&state,&g,&tg,&msg,&sender(),&mut m).await.unwrap());
+    assert!(!check_and_charge_chat_cost(&state,&g,&tg,&msg,&sender(),&mut m).await.unwrap());
+    assert_eq!(storage.get_member("group",101).await.unwrap().unwrap().points,11);
+    msg.message_id=11; msg.text=Some("HTTPS://EXAMPLE.COM".into());
+    assert!(!check_and_charge_chat_cost(&state,&g,&tg,&msg,&sender(),&mut m).await.unwrap());
+    assert_eq!(storage.get_member("group",101).await.unwrap().unwrap().points,1);
+    msg.message_id=12;
+    assert!(check_and_charge_chat_cost(&state,&g,&tg,&msg,&sender(),&mut m).await.unwrap());
+    assert!(http.calls.lock().unwrap().iter().any(|c| c=="deleteMessage"));
+
+    let admin_http=Arc::new(CostTelegram { status:"administrator",fail_member_lookup:false,calls:Mutex::new(vec![]) });
+    let admin_tg=TelegramClient::new(admin_http.clone(),"token".into()); msg.message_id=13;
+    assert!(!check_and_charge_chat_cost(&state,&g,&admin_tg,&msg,&sender(),&mut m).await.unwrap());
+    let failed_http=Arc::new(CostTelegram { status:"member",fail_member_lookup:true,calls:Mutex::new(vec![]) });
+    let failed_tg=TelegramClient::new(failed_http.clone(),"token".into()); msg.message_id=14;
+    assert!(check_and_charge_chat_cost(&state,&g,&failed_tg,&msg,&sender(),&mut m).await.is_err());
+    assert_eq!(storage.get_member("group",101).await.unwrap().unwrap().points,1);
+    assert!(!failed_http.calls.lock().unwrap().iter().any(|c| c=="deleteMessage"));
+    drop(state); drop(storage); let _=std::fs::remove_file(path);
 }
 
 #[tokio::test]

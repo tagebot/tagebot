@@ -1,4 +1,3 @@
-use crate::engine::moderation::is_group_admin;
 use crate::engine::points::{grant_points, group_today_date};
 use crate::error::{AppError, AppResult};
 use crate::models::{BotRecord, GroupMember, GroupRecord, RedPacket, RedPacketClaim, UserStreak};
@@ -357,14 +356,11 @@ pub async fn check_and_charge_chat_cost(
     member: &mut GroupMember,
 ) -> AppResult<bool> {
     let cfg = &group.settings.chat_cost;
-    if !cfg.enabled
-        || member.is_whitelisted
-        || is_group_admin(tg, group.tg_chat_id, sender.id).await
-    {
+    if !cfg.enabled || member.is_whitelisted {
         return Ok(false);
     }
     let text = msg.text.as_deref().or(msg.caption.as_deref()).unwrap_or("");
-    let has_link = text.contains("http://") || text.contains("https://") || text.contains("t.me/");
+    let has_link = super::moderation::contains_link(msg, text);
     let cost = if has_link && cfg.cost_with_link > 0 {
         cfg.cost_with_link
     } else {
@@ -373,12 +369,30 @@ pub async fn check_and_charge_chat_cost(
     if cost <= 0 {
         return Ok(false);
     }
-    if member.points < cost {
-        let _ = tg.delete_message(group.tg_chat_id, msg.message_id).await;
-        return Ok(true);
+    // Do not charge an administrator when Telegram cannot verify their role.
+    let chat_member = tg.get_chat_member(group.tg_chat_id, sender.id).await?;
+    if matches!(chat_member.status.as_str(), "administrator" | "creator") {
+        return Ok(false);
     }
-    member.points = grant_points(state, &group.id, sender.id, -cost, "chat_cost", "发言积分消耗").await?;
-    Ok(false)
+    let entry = crate::models::PointsLedger {
+        id: format!("chat-cost:{}:{}", group.id, msg.message_id),
+        group_id: group.id.clone(), tg_user_id: sender.id, delta: -cost,
+        balance_after: 0, source: "chat_cost".into(), remark: "发言积分消耗".into(),
+        created_at: Utc::now().timestamp(),
+    };
+    match state.storage.atomic_charge_message(&entry).await? {
+        Some(balance) => { member.points = balance; Ok(false) }
+        None => {
+            match tg.delete_message(group.tg_chat_id, msg.message_id).await {
+                Ok(true) => {},
+                Ok(false) => tracing::warn!(group_id = %group.id, message_id = msg.message_id,
+                    "Telegram did not confirm deletion after insufficient chat points"),
+                Err(error) => tracing::warn!(group_id = %group.id, message_id = msg.message_id, error = %error,
+                    "Failed to delete message after insufficient chat points"),
+            }
+            Ok(true)
+        }
+    }
 }
 
 /// M2-08: Update daily speech streak & award milestone bonus (3 / 7 / 30 days).

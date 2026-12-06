@@ -15,6 +15,40 @@ async fn fixture() -> (Arc<PostgresStorage>, String) {
 
 #[tokio::test]
 #[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn chat_charge_is_idempotent_and_never_overdraws() {
+    let (repo, prefix) = fixture().await;
+    let group = format!("{prefix}-group");
+    let make = |id:String, delta:i64| PointsLedger { id, group_id:group.clone(), tg_user_id:42,
+        delta, balance_after:0, source:"chat_cost".into(), remark:"发言积分消耗".into(), created_at:1 };
+    repo.atomic_adjust_points(&make(format!("{prefix}-seed"),10)).await.unwrap();
+    let charge = make(format!("chat-cost:{group}:55"),-6);
+    let mut tasks = JoinSet::new();
+    for _ in 0..12 { let repo=repo.clone(); let charge=charge.clone();
+        tasks.spawn(async move { repo.atomic_charge_message(&charge).await }); }
+    while let Some(result) = tasks.join_next().await { assert_eq!(result.unwrap().unwrap(),Some(4)); }
+    assert_eq!(repo.get_member(&group,42).await.unwrap().unwrap().points,4);
+    let reward = make(format!("message:{group}:55"),1);
+    repo.atomic_award_message_points(&reward,"2026-12-06",0,10).await.unwrap();
+    assert_eq!(repo.atomic_charge_message(&charge).await.unwrap(),Some(5));
+    let denied=make(format!("chat-cost:{group}:56"),-6);
+    assert_eq!(repo.atomic_charge_message(&denied).await.unwrap(),None);
+    repo.atomic_adjust_points(&make(format!("{prefix}-topup"),10)).await.unwrap();
+    assert_eq!(repo.atomic_charge_message(&denied).await.unwrap(),None);
+    assert_eq!(repo.get_member(&group,42).await.unwrap().unwrap().points,15);
+
+    // Competing distinct messages cannot spend the same balance twice.
+    let a=make(format!("chat-cost:{group}:57"),-10);
+    let b=make(format!("chat-cost:{group}:58"),-10);
+    let (a,b)=tokio::join!(repo.atomic_charge_message(&a),repo.atomic_charge_message(&b));
+    assert_eq!([a.unwrap().is_some(),b.unwrap().is_some()].into_iter().filter(|x|*x).count(),1);
+    assert_eq!(repo.get_member(&group,42).await.unwrap().unwrap().points,5);
+    sqlx::query("DELETE FROM points_ledger WHERE group_id = $1").bind(&group).execute(&repo.pool).await.unwrap();
+    sqlx::query("DELETE FROM points_message_events WHERE group_id = $1").bind(&group).execute(&repo.pool).await.unwrap();
+    sqlx::query("DELETE FROM group_members WHERE group_id = $1").bind(&group).execute(&repo.pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn ledger_enriches_member_and_retains_unmatched_rows() {
     let (repo, prefix) = fixture().await;
     let group = format!("{prefix}-group");

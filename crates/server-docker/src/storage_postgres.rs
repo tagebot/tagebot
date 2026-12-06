@@ -1064,6 +1064,43 @@ impl StorageRepo for PostgresStorage {
         Ok(balance)
     }
 
+    async fn atomic_charge_message(&self, e: &PointsLedger) -> AppResult<Option<i64>> {
+        if e.delta >= 0 { return Err(AppError::BadRequest("无效的发言扣分".into())); }
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        let row = sqlx::query("SELECT points FROM group_members WHERE group_id = $1 AND tg_user_id = $2 FOR UPDATE")
+            .bind(&e.group_id).bind(e.tg_user_id).fetch_optional(&mut *tx).await.map_err(map_err)?
+            .ok_or_else(|| AppError::NotFound("群成员不存在".into()))?;
+        let balance: i64 = row.get("points");
+        if balance < 0 { return Err(AppError::Conflict("积分记录异常，需要人工对账".into())); }
+        let inserted = sqlx::query("INSERT INTO points_message_events (id, group_id, tg_user_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT(id) DO NOTHING")
+            .bind(&e.id).bind(&e.group_id).bind(e.tg_user_id).bind(e.created_at)
+            .execute(&mut *tx).await.map_err(map_err)?.rows_affected();
+        if inserted == 0 {
+            let event = sqlx::query("SELECT group_id, tg_user_id FROM points_message_events WHERE id = $1")
+                .bind(&e.id).fetch_one(&mut *tx).await.map_err(map_err)?;
+            if event.get::<String, _>("group_id") != e.group_id || event.get::<i64, _>("tg_user_id") != e.tg_user_id {
+                return Err(AppError::Conflict("消息操作 ID 冲突".into()));
+            }
+            let debited: bool = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM points_ledger WHERE id = $1")
+                .bind(&e.id).fetch_one(&mut *tx).await.map_err(map_err)? != 0;
+            tx.commit().await.map_err(map_err)?;
+            return Ok(if debited { Some(balance) } else { None });
+        }
+        let new_balance = balance.checked_add(e.delta).filter(|v| *v >= 0);
+        let Some(new_balance) = new_balance else {
+            tx.commit().await.map_err(map_err)?;
+            return Ok(None);
+        };
+        sqlx::query("UPDATE group_members SET points = $1, updated_at = $2 WHERE group_id = $3 AND tg_user_id = $4")
+            .bind(new_balance).bind(e.created_at).bind(&e.group_id).bind(e.tg_user_id)
+            .execute(&mut *tx).await.map_err(map_err)?;
+        sqlx::query("INSERT INTO points_ledger (id, group_id, tg_user_id, delta, balance_after, source, remark, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+            .bind(&e.id).bind(&e.group_id).bind(e.tg_user_id).bind(e.delta).bind(new_balance)
+            .bind(&e.source).bind(&e.remark).bind(e.created_at).execute(&mut *tx).await.map_err(map_err)?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(Some(new_balance))
+    }
+
     async fn atomic_award_checkin(
         &self,
         rec: &CheckinRecord,

@@ -99,34 +99,42 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
                     )
                     .await?;
                 }
-            } else if let Some(rest) = data.strip_prefix("checkin:makeup_list:") {
+            } else if let Some(rest) = data.strip_prefix("cl:").or_else(|| data.strip_prefix("checkin:makeup_list:")) {
                 if let Some((gid, uid_str)) = rest.rsplit_once(':') {
                     if let Ok(uid) = uid_str.parse::<i64>() {
+                        let group_id = points::expand_callback_group(gid);
                         points::handle_makeup_list_callback(
                             state,
+                            bot,
                             &tg,
                             &cb.id,
                             &cb.from,
                             cb.message.as_ref(),
-                            gid,
+                            &group_id,
                             uid,
                         )
                         .await?;
                     }
                 }
-            } else if let Some(rest) = data.strip_prefix("checkin:makeup_do:") {
+            } else if let Some(rest) = data.strip_prefix("cd:").or_else(|| data.strip_prefix("checkin:makeup_do:")) {
                 let parts: Vec<&str> = rest.splitn(3, ':').collect();
                 if parts.len() == 3 {
                     if let Ok(uid) = parts[1].parse::<i64>() {
+                        let group_id = points::expand_callback_group(parts[0]);
+                        let date = chrono::NaiveDate::parse_from_str(parts[2], "%Y%m%d")
+                            .or_else(|_| chrono::NaiveDate::parse_from_str(parts[2], "%Y-%m-%d"))
+                            .map(|date| date.format("%Y-%m-%d").to_string());
+                        let Ok(date) = date else { return Ok(()); };
                         points::handle_makeup_do_callback(
                             state,
+                            bot,
                             &tg,
                             &cb.id,
                             &cb.from,
                             cb.message.as_ref(),
-                            parts[0],
+                            &group_id,
                             uid,
-                            parts[2],
+                            &date,
                         )
                         .await?;
                     }

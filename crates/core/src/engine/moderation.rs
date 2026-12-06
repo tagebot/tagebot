@@ -231,7 +231,7 @@ pub async fn check_message_filters(
     Ok(false)
 }
 
-fn contains_link(msg: &Message, text: &str) -> bool {
+pub(crate) fn contains_link(msg: &Message, text: &str) -> bool {
     if let Some(entities) = &msg.entities {
         if entities
             .iter()
