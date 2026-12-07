@@ -22,7 +22,7 @@ impl SqliteStorage {
 
         let pool = SqlitePoolOptions::new()
             .max_connections(10)
-            .connect_with(opts)
+            .connect_with(opts.clone())
             .await
             .map_err(|e| AppError::Storage(e.to_string()))?;
 
@@ -87,6 +87,15 @@ impl SqliteStorage {
         let _ = sqlx::query("ALTER TABLE lottery_entries ADD COLUMN redeemed_at INTEGER")
             .execute(&pool)
             .await;
+
+        // Schema changes can invalidate SQLite's cached SELECT * column metadata.
+        // Reopen the pool after migrations so runtime statements use the final schema.
+        pool.close().await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(10)
+            .connect_with(opts)
+            .await
+            .map_err(|e| AppError::Storage(e.to_string()))?;
 
         Ok(Self { pool })
     }
