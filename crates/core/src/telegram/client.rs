@@ -175,7 +175,7 @@ impl TelegramClient {
         }
         let ephemeral=self.ephemeral_target.filter(|(group,_)|*group==chat_id);
         if let Some((_,user_id))=ephemeral { body["ephemeral_message_parameters"]=json!({"receiver_user_id":user_id}); }
-        if let Some(rid) = reply_to_message_id.filter(|_|ephemeral.is_none()) {
+        if let Some(rid) = reply_to_message_id.filter(|id|ephemeral.is_none() && *id>0) {
             body["reply_to_message_id"] = json!(rid);
         }
         if let Some(tid) = message_thread_id {

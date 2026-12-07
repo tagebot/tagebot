@@ -6,6 +6,7 @@
 /.teleops-previous-image
 /.teleops-upgrade.lock
 /.wrangler
+/.git-initial-sha1-backup/
 /crates/worker-cf/build
 *.db
 *.db-shm

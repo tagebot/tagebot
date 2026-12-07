@@ -30,7 +30,7 @@ pub async fn list_groups(
     let bot_names: std::collections::HashMap<_, _> = bots.into_iter().map(|b| (b.id, (b.name, b.username))).collect();
     let groups: Vec<Value> = groups.into_iter().map(|group| {
         let bot = bot_names.get(&group.bot_id);
-        let mut value = serde_json::to_value(&group).unwrap_or(Value::Null);
+        let mut value = serde_json::to_value(redact_group(group)).unwrap_or(Value::Null);
         value["bot_name"] = json!(bot.map(|b| b.0.as_str()).unwrap_or(""));
         value["bot_username"] = json!(bot.map(|b| b.1.as_str()).unwrap_or(""));
         value
@@ -44,7 +44,61 @@ pub async fn get_group(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let (group, _) = ensure_group_access(&state, &auth, &id).await?;
-    Ok(Json(json!({ "ok": true, "group": group })))
+    Ok(Json(json!({ "ok": true, "group": redact_group(group) })))
+}
+
+pub(crate) fn redact_group(mut group: crate::models::GroupRecord) -> crate::models::GroupRecord {
+    group.settings.ai_reply.api_key_encrypted.clear();
+    group
+}
+
+#[derive(Deserialize)]
+pub struct AiSettingsReq {
+    enabled: bool, endpoint: String, model: String, system_prompt: String,
+    #[serde(default)] api_key: Option<String>,
+    #[serde(default)] clear_api_key: bool,
+    #[serde(default = "default_ai_cooldown")] cooldown_seconds: u64,
+}
+fn default_ai_cooldown()->u64 {10}
+
+pub async fn get_ai_settings(State(state):State<AppState>,auth:AuthUser,Path(id):Path<String>)->AppResult<Json<Value>> {
+    let (group,_)=ensure_group_access(&state,&auth,&id).await?;
+    let cfg=group.settings.ai_reply;
+    Ok(Json(json!({"ok":true,"settings":{"enabled":cfg.enabled,"endpoint":cfg.endpoint,"model":cfg.model,"system_prompt":cfg.system_prompt,"cooldown_seconds":cfg.cooldown_seconds,"has_api_key":!cfg.api_key_encrypted.is_empty()}})))
+}
+
+pub async fn set_ai_settings(State(state):State<AppState>,auth:AuthUser,Path(id):Path<String>,Json(req):Json<AiSettingsReq>)->AppResult<Json<Value>> {
+    ensure_group_access(&state,&auth,&id).await?;
+    let _lock=crate::engine::lottery::acquire_command_config_lock(&id)?;
+    let (mut group,_)=ensure_group_access(&state,&auth,&id).await?;
+    let endpoint=req.endpoint.trim(); let model=req.model.trim(); let prompt=req.system_prompt.trim();
+    if (!endpoint.is_empty() && (!endpoint.starts_with("https://") || endpoint.len()>1024 || endpoint.chars().any(char::is_whitespace))) || model.len()>200 || prompt.chars().count()>4000 || !(1..=3600).contains(&req.cooldown_seconds) {
+        return Err(AppError::BadRequest("AI 接口须使用 HTTPS，模型、系统设定或冷却时间不符合要求".into()));
+    }
+    let supplied=req.api_key.as_deref().map(str::trim).filter(|key|!key.is_empty());
+    if supplied.is_some_and(|key|key.len()>4096 || key.contains(['\r','\n'])) {return Err(AppError::BadRequest("API 密钥格式无效".into()));}
+    let old=&group.settings.ai_reply;
+    if endpoint!=old.endpoint && !old.api_key_encrypted.is_empty() && supplied.is_none() && !req.clear_api_key {
+        return Err(AppError::BadRequest("更换接口地址时请重新填写密钥或清除原密钥".into()));
+    }
+    let encrypted=if let Some(key)=supplied {crate::crypto::encrypt_aes_gcm(&state.app_secret,key)?} else if req.clear_api_key {String::new()} else {old.api_key_encrypted.clone()};
+    if req.enabled && (endpoint.is_empty() || model.is_empty() || prompt.is_empty() || encrypted.is_empty()) {return Err(AppError::BadRequest("启用 AI 时须配置接口、模型、系统设定和密钥".into()));}
+    group.settings.ai_reply=crate::models::AiReplyConfig{enabled:req.enabled,endpoint:endpoint.into(),model:model.into(),system_prompt:prompt.into(),api_key_encrypted:encrypted,cooldown_seconds:req.cooldown_seconds};
+    state.storage.update_group_settings(&id,&group.settings).await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+pub struct AiTestReq { pub question:String }
+pub async fn test_ai_settings(State(state):State<AppState>,auth:AuthUser,Path(id):Path<String>,Json(req):Json<AiTestReq>)->AppResult<Json<Value>> {
+    let (group,_)=ensure_group_access(&state,&auth,&id).await?;
+    let cfg=&group.settings.ai_reply;
+    let question=req.question.trim();
+    if question.is_empty() || question.chars().count()>2000 || cfg.endpoint.is_empty() || cfg.model.is_empty() || cfg.system_prompt.is_empty() || cfg.api_key_encrypted.is_empty() {
+        return Err(AppError::BadRequest("请先保存完整的 AI 配置，并填写不超过 2000 字的测试问题".into()));
+    }
+    let answer=crate::engine::ai_reply::complete(&state,cfg,question).await?;
+    Ok(Json(json!({"ok":true,"answer":answer})))
 }
 
 pub async fn get_curfew(State(state):State<AppState>,auth:AuthUser,Path(id):Path<String>)->AppResult<Json<Value>> {
@@ -59,8 +113,12 @@ pub struct CurfewAction { pub enabled:bool }
 pub async fn set_curfew(State(state):State<AppState>,auth:AuthUser,Path(id):Path<String>,Json(action):Json<CurfewAction>)->AppResult<Json<Value>> {
     let (group,_)=ensure_group_access(&state,&auth,&id).await?;
     if action.enabled && !group.settings.curfew.commands_enabled && !group.settings.curfew.schedule_enabled {return Err(AppError::BadRequest("请先启用并保存宵禁配置".into()));}
-    let active=crate::engine::curfew::reconcile(&state,&group,Some(action.enabled)).await?;
-    Ok(Json(json!({"ok":true,"active":active})))
+    let result=crate::engine::curfew::reconcile_detailed(&state,&group,Some(action.enabled)).await?;
+    let warning=match crate::engine::curfew::announce_status(&state,&group,result.active,None).await {
+        Ok(())=>None,
+        Err(error)=>{tracing::warn!(group_id=%group.id,error=%error,"Curfew changed but public announcement failed");Some("宵禁状态已变更，但群内公告发送失败，请检查机器人发言权限。")}
+    };
+    Ok(Json(json!({"ok":true,"active":result.active,"warning":warning})))
 }
 
 fn require_channel(group: &crate::models::GroupRecord) -> AppResult<()> {
@@ -137,13 +195,17 @@ pub async fn update_group_settings(
     Path(id): Path<String>,
     Json(mut settings): Json<GroupSettings>,
 ) -> AppResult<Json<Value>> {
+    ensure_group_access(&state, &auth, &id).await?;
+    let command_lock = crate::engine::lottery::acquire_command_config_lock(&id)?;
     let (existing_group, _) = ensure_group_access(&state, &auth, &id).await?;
+    // AI credentials and policy can only be changed through their dedicated API.
+    settings.ai_reply = existing_group.settings.ai_reply.clone();
     // The removal flag is controlled exclusively by channel management.
     settings.removed_from_management = false;
-    let command_lock = crate::engine::lottery::acquire_command_config_lock(&id)?;
     settings.validate_points_levels().map_err(|message| AppError::BadRequest(message.into()))?;
     settings.validate_level_content_permissions().map_err(|message| AppError::BadRequest(message.into()))?;
     let curfew=&settings.curfew;
+    if [&curfew.start_notice,&curfew.end_notice].iter().any(|notice|notice.trim().is_empty() || notice.chars().count()>1000) {return Err(AppError::BadRequest("宵禁开启和解除公告均需填写，且不能超过 1000 字".into()));}
     if curfew.windows.len()>20 || curfew.windows.iter().any(|w| w.weekdays.is_empty() || w.weekdays.iter().any(|d| !(1..=7).contains(d)) || w.start_minute>=1440 || w.end_minute>=1440 || w.start_minute==w.end_minute) || (curfew.schedule_enabled && (curfew.windows.is_empty() || !(-12..=14).contains(&settings.timezone_offset_hours))) { return Err(AppError::BadRequest("宵禁时段、星期或群组时区无效".into())); }
     if !curfew.schedule_enabled && !curfew.commands_enabled && state.storage.get_curfew_state(existing_group.tg_chat_id).await?.is_some_and(|s|s.group_id==id && s.phase!="off") { return Err(AppError::Conflict("请先解除当前宵禁，再停用宵禁功能".into())); }
     if curfew.commands_enabled {
@@ -203,6 +265,7 @@ pub async fn update_group_settings(
             warning = Some("等级规则已保存，但标签同步任务未能启动，请重新保存或使用成员单独同步。");
         }
     }
+    settings.ai_reply.api_key_encrypted.clear();
     Ok(Json(json!({ "ok": true, "settings": settings, "warning":warning })))
 }
 

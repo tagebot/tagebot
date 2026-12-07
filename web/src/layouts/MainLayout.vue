@@ -62,6 +62,7 @@ const menuOptions = computed(() => {
       { label: '📋 操作审计日志', key: '/system/audit' },
     )
   }
+  sysChildren.push({ label: '🤖 群组 AI 自动回复', key: '/system/ai' })
   sysChildren.push({ label: '🔐 账号安全与 2FA', key: '/system/security' })
 
   return [

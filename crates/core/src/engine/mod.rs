@@ -1,4 +1,5 @@
 pub mod engagement;
+pub mod ai_reply;
 pub mod levels;
 pub mod level_content;
 pub mod curfew;
@@ -33,6 +34,7 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
         BotCommand { command: "admin".into(), description: "私聊管理已授权的群组".into() },
         BotCommand { command: "addpoints".into(), description: "管理员回复群友消息加积分：/addpoints 50".into() },
         BotCommand { command: "removepoints".into(), description: "管理员回复群友消息扣积分：/removepoints 20".into() },
+        BotCommand { command: "checkpoints".into(), description: "管理员回复群友消息查询积分".into() },
         BotCommand { command: "report".into(), description: "回复违规消息举报，可附加理由".into() },
         BotCommand { command: "help".into(), description: "查看机器人指令说明".into() },
     ];
@@ -365,7 +367,21 @@ async fn handle_group_message(
     // group. Other command feedback is addressed only to the initiating user.
     let text=msg.text.as_deref().unwrap_or("").trim();
     let parsed_for_privacy=admin_group::parse_group_message_command(msg,&bot.username);
-    let public_activity=matches!(&parsed_for_privacy,admin_group::ParsedGroupCommand::Command{command,..} if matches!(command.as_str(),"/hb"|"/redpacket"));
+    // Only commands handled by this bot are cleaned up. Never delete messages
+    // addressed to another bot or ordinary conversation.
+    let cleanup_command = match &parsed_for_privacy {
+        admin_group::ParsedGroupCommand::Command { command, .. } => text.starts_with('/') || !text.starts_with('@')
+            || default_bot_commands().iter().any(|item|format!("/{}",item.command)==*command) || command=="/checkpoints",
+        _ => false,
+    };
+    if cleanup_command
+        && (msg.from.as_ref().is_some_and(|user| !user.is_bot && user.id > 0 && msg.sender_chat.is_none())
+            || admin_group::is_anonymous_group_admin_message(msg)) {
+        if let Err(error) = scheduler::schedule_command_deletion(state, bot, msg).await {
+            tracing::warn!(group_id=%group.id, error=%error, "Could not schedule command deletion");
+        }
+    }
+    let public_activity=matches!(&parsed_for_privacy,admin_group::ParsedGroupCommand::Command{command,..} if matches!(command.as_str(),"/hb"|"/redpacket"|"/my"|"/me"|"/level"|"/top"|"/rank"));
     let admin_command=matches!(&parsed_for_privacy,admin_group::ParsedGroupCommand::Command{command,..} if matches!(command.as_str(),"/checkpoints"|"/addpoints"|"/removepoints"|"/ban"|"/dban"|"/unban"|"/kick"|"/mute"|"/unmute"|"/warn"|"/unwarn"|"/resetwarn"|"/wl"|"/unwl"|"/info"|"/admin"|"/manage"));
     let configured_admin=[&group.settings.curfew.start_command,&group.settings.curfew.end_command,&group.settings.level_content_permissions.whitelist_add_command,&group.settings.level_content_permissions.whitelist_remove_command].iter().any(|command|!command.is_empty() && (text.eq_ignore_ascii_case(command) || (!bot.username.is_empty() && text.eq_ignore_ascii_case(&format!("@{} {}",bot.username.trim_start_matches('@'),command)))));
     let recipient=msg.from.as_ref().filter(|u|!u.is_bot && u.id>0 && msg.sender_chat.is_none());
@@ -484,6 +500,8 @@ async fn handle_group_message(
         return Ok(());
     }
 
+    if ai_reply::handle(state,bot,&group,msg,sender).await? { return Ok(()); }
+
     // Accept commands addressed to this bot, but never execute commands
     // explicitly addressed to another bot in the same group.
     let parsed = admin_group::parse_group_message_command(msg, &bot.username);
@@ -557,6 +575,7 @@ async fn handle_group_message(
                 • <code>/kick</code> / <code>/ban</code> / <code>/unban</code> — 踢出/封禁/解封\n\
                 • <code>/wl</code> / <code>/unwl</code> — 加入/移出白名单\n\
                 • <code>/addpoints 50</code> / <code>/removepoints 20</code> — 回复群友消息调整积分\n\
+                • 回复群友消息发送 <code>查积分</code> 或 <code>/checkpoints</code> — 查询其积分\n\
                 • 回复群友消息发送 <code>加积分 50</code> / <code>扣积分 20</code>（仅群管理员可用）\n\
                 • <code>/addpoints 用户ID 50</code> — 按用户 ID 调整积分\n\
                 • <code>/ban@机器人用户名</code> 或 <code>@机器人用户名 ban</code> — 指定机器人执行\n\

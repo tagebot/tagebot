@@ -6,6 +6,7 @@ backups/
 .teleops-previous-image
 .teleops-upgrade.lock
 .git/
+.git-initial-sha1-backup/
 .wrangler/
 *.db
 *.db-shm

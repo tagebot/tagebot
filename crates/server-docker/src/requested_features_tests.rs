@@ -18,6 +18,86 @@ use uuid::Uuid;
 struct FakeTelegram { calls: Mutex<Vec<(String, Value)>> }
 
 struct CurfewTelegram { permissions:Mutex<Value> }
+
+struct CurfewCommandTelegram {
+    permissions:Mutex<Value>, calls:Mutex<Vec<(String,Value)>>,
+    fail_permission:std::sync::atomic::AtomicBool, fail_public_notice:std::sync::atomic::AtomicBool,
+}
+#[async_trait]
+impl HttpClient for CurfewCommandTelegram {
+    async fn post_json(&self,url:&str,body:&Value)->AppResult<Value> {
+        use std::sync::atomic::Ordering;
+        let method=url.rsplit('/').next().unwrap_or("").to_string();
+        self.calls.lock().unwrap().push((method.clone(),body.clone()));
+        match method.as_str() {
+            "getChat"=>Ok(json!({"ok":true,"result":{"id":body["chat_id"],"type":"supergroup","permissions":self.permissions.lock().unwrap().clone()}})),
+            "getChatMember"=>{let id=body["user_id"].as_i64().unwrap();Ok(json!({"ok":true,"result":{"status":if id==1 {"administrator"} else {"member"},"user":{"id":id,"first_name":"User"}}}))},
+            "setChatPermissions" if self.fail_permission.load(Ordering::SeqCst)=>Err(AppError::Telegram("missing restrict permission".into())),
+            "setChatPermissions"=>{*self.permissions.lock().unwrap()=body["permissions"].clone();Ok(json!({"ok":true,"result":true}))},
+            "sendMessage" if body.get("ephemeral_message_parameters").is_none() && self.fail_public_notice.load(Ordering::SeqCst)=>Err(AppError::Telegram("cannot send group announcement".into())),
+            "sendMessage"=>Ok(json!({"ok":true,"result":{"message_id":123,"date":1,"chat":{"id":body["chat_id"],"type":"supergroup"}}})),
+            _=>Err(AppError::Telegram(format!("unexpected {method}"))),
+        }
+    }
+    async fn get_json(&self,_:&str)->AppResult<Value>{Err(AppError::Telegram("unexpected".into()))}
+}
+
+fn curfew_update(id:i64,text:&str,user_id:i64,anonymous:bool)->Update {
+    serde_json::from_value(json!({"update_id":id,"message":{"message_id":id,"date":1,"text":text,"message_thread_id":8,
+        "chat":{"id":-100,"type":"supergroup"},"from":{"id":if anonymous {1087968824} else {user_id},"is_bot":anonymous,"first_name":"User"},
+        "sender_chat":if anonymous {Some(json!({"id":-100,"type":"supergroup"}))} else {None}}})).unwrap()
+}
+
+#[tokio::test]
+async fn curfew_group_commands_publish_status_for_real_and_anonymous_admins() {
+    let (mut state,repo,_http,bot,mut group,path)=fixture().await;
+    group.settings.curfew.commands_enabled=true;
+    repo.update_group_settings(&group.id,&group.settings).await.unwrap();
+    let http=Arc::new(CurfewCommandTelegram{permissions:Mutex::new(json!({"can_send_messages":true,"can_send_photos":true})),calls:Mutex::new(vec![]),fail_permission:false.into(),fail_public_notice:false.into()});
+    state.http=http.clone();
+    process_update(&state,&bot,curfew_update(201,"下课",1,false)).await.unwrap();
+    assert_eq!(http.permissions.lock().unwrap()["can_send_messages"],false);
+    {
+        let calls=http.calls.lock().unwrap();
+        let notice=&calls.iter().find(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("当前为下课状态")).unwrap().1;
+        assert!(notice.get("ephemeral_message_parameters").is_none());
+        assert!(notice["text"].as_str().unwrap().contains("请上课后再来"));
+        assert_eq!(notice["message_thread_id"],8);
+    }
+    process_update(&state,&bot,curfew_update(202,"上课",1,false)).await.unwrap();
+    assert_eq!(http.permissions.lock().unwrap()["can_send_messages"],true);
+    assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="sendMessage" && body.get("ephemeral_message_parameters").is_none() && body["text"].as_str().unwrap_or("").contains("当前已上课")));
+    process_update(&state,&bot,curfew_update(203,"下课",0,true)).await.unwrap();
+    assert_eq!(http.permissions.lock().unwrap()["can_send_messages"],false);
+    process_update(&state,&bot,curfew_update(204,"上课",0,true)).await.unwrap();
+    assert_eq!(http.permissions.lock().unwrap()["can_send_messages"],true);
+    assert_eq!(http.calls.lock().unwrap().iter().filter(|(method,body)|method=="sendMessage" && body.get("ephemeral_message_parameters").is_none()).count(),4);
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn curfew_command_explains_disabled_configuration_and_never_claims_a_failed_change() {
+    use std::sync::atomic::Ordering;
+    let (mut state,repo,_http,bot,mut group,path)=fixture().await;
+    let http=Arc::new(CurfewCommandTelegram{permissions:Mutex::new(json!({"can_send_messages":true})),calls:Mutex::new(vec![]),fail_permission:false.into(),fail_public_notice:false.into()});
+    state.http=http.clone();
+    process_update(&state,&bot,curfew_update(301,"下课",1,false)).await.unwrap();
+    assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("尚未启用") && body["ephemeral_message_parameters"]["receiver_user_id"]==1));
+    assert!(!http.calls.lock().unwrap().iter().any(|(method,_)|method=="setChatPermissions"));
+    group.settings.curfew.commands_enabled=true;repo.update_group_settings(&group.id,&group.settings).await.unwrap();
+    http.fail_permission.store(true,Ordering::SeqCst);
+    process_update(&state,&bot,curfew_update(302,"下课",1,false)).await.unwrap();
+    assert_eq!(http.permissions.lock().unwrap()["can_send_messages"],true);
+    assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("操作失败") && body["ephemeral_message_parameters"]["receiver_user_id"]==1));
+    assert!(!http.calls.lock().unwrap().iter().any(|(method,body)|method=="sendMessage" && body.get("ephemeral_message_parameters").is_none()));
+    // A later retry can finish the prepared transition; a failed announcement
+    // is reported privately without rolling back the already-applied curfew.
+    http.fail_permission.store(false,Ordering::SeqCst);http.fail_public_notice.store(true,Ordering::SeqCst);
+    process_update(&state,&bot,curfew_update(303,"下课",1,false)).await.unwrap();
+    assert_eq!(http.permissions.lock().unwrap()["can_send_messages"],false);
+    assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("公告发送失败") && body["ephemeral_message_parameters"]["receiver_user_id"]==1));
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
 #[async_trait]
 impl HttpClient for CurfewTelegram {
     async fn post_json(&self,url:&str,body:&Value)->AppResult<Value> {
@@ -56,6 +136,10 @@ async fn curfew_restores_send_permissions_without_overwriting_other_changes_and_
 }
 #[async_trait]
 impl HttpClient for FakeTelegram {
+    async fn post_ai_json(&self, _url:&str, _key:&str, body:&Value)->AppResult<Value> {
+        self.calls.lock().unwrap().push(("ai".into(),body.clone()));
+        Ok(json!({"choices":[{"message":{"content":"根据设定回复"}}]}))
+    }
     async fn post_json(&self, url: &str, body: &Value) -> AppResult<Value> {
         let method = url.rsplit('/').next().unwrap();
         self.calls.lock().unwrap().push((method.to_owned(), body.clone()));
@@ -68,11 +152,96 @@ impl HttpClient for FakeTelegram {
                     "can_change_info":id == 900,"user":{"id":id,"is_bot":id == 900,"first_name":"User"}}}))
             }
             "sendMessage" => Ok(json!({"ok":true,"result":{"message_id":123,"date":1,"chat":{"id":body["chat_id"],"type":"private"}}})),
-            "answerCallbackQuery" | "setChatTitle" | "setChatDescription" => Ok(json!({"ok":true,"result":true})),
+            "answerCallbackQuery" | "setChatTitle" | "setChatDescription" | "deleteMessage" => Ok(json!({"ok":true,"result":true})),
             _ => Err(AppError::Telegram(format!("unexpected test method: {method}"))),
         }
     }
     async fn get_json(&self, _: &str) -> AppResult<Value> { Err(AppError::Telegram("unexpected GET".into())) }
+}
+
+#[tokio::test]
+async fn ai_settings_are_isolated_redacted_and_only_explicit_mentions_trigger_the_provider() {
+    use teleops_core::api::groups::{set_ai_settings,get_ai_settings,get_group,update_group_settings,AiSettingsReq};
+    let (state,repo,http,bot,group,path)=fixture().await;
+    let make_settings=|endpoint:&str,key:Option<&str>| -> AiSettingsReq {serde_json::from_value(json!({
+        "enabled":true,"endpoint":endpoint,"model":"test-model","system_prompt":"只回答汽车问题","api_key":key,"cooldown_seconds":1
+    })).unwrap()};
+    let _=set_ai_settings(State(state.clone()),auth("owner"),Path(group.id.clone()),Json(make_settings("https://ai.example/v1/chat/completions",Some("very-secret")))).await.unwrap();
+    let stored=repo.get_group(&group.id).await.unwrap().unwrap();
+    assert!(!stored.settings.ai_reply.api_key_encrypted.contains("very-secret"));
+    assert_eq!(teleops_core::crypto::decrypt_aes_gcm("secret",&stored.settings.ai_reply.api_key_encrypted).unwrap(),"very-secret");
+    let public=get_ai_settings(State(state.clone()),auth("owner"),Path(group.id.clone())).await.unwrap().0;
+    assert_eq!(public["settings"]["has_api_key"],true);
+    assert!(!public.to_string().contains("very-secret"));
+    let public_group=get_group(State(state.clone()),auth("owner"),Path(group.id.clone())).await.unwrap().0;
+    assert_eq!(public_group["group"]["settings"]["ai_reply"]["api_key_encrypted"],"");
+    assert!(set_ai_settings(State(state.clone()),auth("owner"),Path(group.id.clone()),Json(make_settings("https://other.example/v1/chat/completions",None))).await.is_err());
+    let mut ordinary=stored.settings.clone();ordinary.ai_reply=Default::default();
+    let updated=update_group_settings(State(state.clone()),auth("owner"),Path(group.id.clone()),Json(ordinary)).await.unwrap().0;
+    assert_eq!(updated["settings"]["ai_reply"]["api_key_encrypted"],"");
+    assert!(repo.get_group(&group.id).await.unwrap().unwrap().settings.ai_reply.enabled);
+    let update=|id:i64,text:&str|->Update {serde_json::from_value(json!({"update_id":id,"message":{"message_id":id,"date":1,"text":text,
+        "chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"is_bot":false,"first_name":"User"}}})).unwrap()};
+    process_update(&state,&bot,update(801,"普通聊天")).await.unwrap();
+    process_update(&state,&bot,update(802,"@TestBot 这是什么车？")).await.unwrap();
+    process_update(&state,&bot,update(803,"@TestBot 再问一次")).await.unwrap();
+    let reply=|id:i64,text:&str|->Update {serde_json::from_value(json!({"update_id":id,"message":{"message_id":id,"date":1,"text":text,
+        "chat":{"id":-100,"type":"supergroup"},"from":{"id":3,"is_bot":false,"first_name":"User"},
+        "reply_to_message":{"message_id":799,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":900,"is_bot":true,"first_name":"Bot"},"text":"Hello"}}})).unwrap()};
+    process_update(&state,&bot,reply(804,"@OtherBot hello")).await.unwrap();
+    process_update(&state,&bot,reply(805,"汽车保养有什么建议？")).await.unwrap();
+    let calls=http.calls.lock().unwrap().clone();
+    let ai:Vec<_>=calls.iter().filter(|(method,_)|method=="ai").collect();
+    assert_eq!(ai.len(),2);
+    assert_eq!(ai[0].1["messages"][0]["content"],"只回答汽车问题");
+    assert_eq!(ai[0].1["messages"][1]["content"],"这是什么车？");
+    assert_eq!(ai[1].1["messages"][1]["content"],"汽车保养有什么建议？");
+    assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["text"]=="根据设定回复" && body.get("ephemeral_message_parameters").is_none()));
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn group_command_cleanup_waits_30_seconds_and_does_not_delete_other_bots_commands() {
+    let (state,repo,http,bot,_group,path)=fixture().await;
+    let make=|id:i64,text:&str,message_id:i64| -> Update {
+        serde_json::from_value(json!({"update_id":id,"message":{"message_id":message_id,"date":1,"text":text,
+            "chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"is_bot":false,"first_name":"User"}}})).unwrap()
+    };
+    process_update(&state,&bot,make(601,"/top",601)).await.unwrap();
+    process_update(&state,&bot,make(602,"/my@TestBot",602)).await.unwrap();
+    process_update(&state,&bot,make(603,"/top@OtherBot",603)).await.unwrap();
+    process_update(&state,&bot,make(604,"普通聊天",604)).await.unwrap();
+    // Temporary-message identifiers can be reused; never queue them for delayed deletion.
+    process_update(&state,&bot,make(605,"/top",0)).await.unwrap();
+    let jobs=repo.list_due_jobs(chrono::Utc::now().timestamp()+40,50).await.unwrap();
+    let jobs:Vec<_>=jobs.into_iter().filter(|job|job.job_type=="delete_command").collect();
+    assert_eq!(jobs.len(),2);
+    assert!(jobs.iter().all(|job|job.run_at-job.created_at==30));
+    assert!(!http.calls.lock().unwrap().iter().any(|(method,_)|method=="deleteMessage"));
+    for job in &jobs {repo.retry_job(&job.id,chrono::Utc::now().timestamp()-1,"test").await.unwrap();}
+    teleops_core::engine::scheduler::run_due_jobs(&state).await.unwrap();
+    let calls=http.calls.lock().unwrap().clone();
+    let deleted:Vec<_>=calls.iter().filter(|(method,_)|method=="deleteMessage").map(|(_,body)|body["message_id"].as_i64().unwrap()).collect();
+    assert_eq!(deleted.len(),2);
+    assert!(deleted.contains(&601) && deleted.contains(&602));
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn personal_points_and_rank_queries_are_public_including_ephemeral_command_input() {
+    let (state,repo,http,bot,_group,path)=fixture().await;
+    for (id,text,message_id) in [(701,"/my@TestBot",701),(702,"/level",702),(703,"/top@TestBot",0),(704,"/rank",704)] {
+        let update:Update=serde_json::from_value(json!({"update_id":id,"message":{"message_id":message_id,"date":1,"text":text,
+            "ephemeral_message_id":if message_id==0 {Some(33)} else {None},
+            "chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"is_bot":false,"first_name":"User"}}})).unwrap();
+        process_update(&state,&bot,update).await.unwrap();
+    }
+    let calls=http.calls.lock().unwrap().clone();
+    let replies:Vec<_>=calls.iter().filter(|(method,_)|method=="sendMessage").collect();
+    assert_eq!(replies.len(),4);
+    assert!(replies.iter().all(|(_,body)|body.get("ephemeral_message_parameters").is_none()));
+    assert!(replies.iter().all(|(_,body)|body.get("reply_to_message_id")!=Some(&json!(0))));
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
 }
 
 fn auth(id: &str) -> AuthUser {

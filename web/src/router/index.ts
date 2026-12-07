@@ -11,6 +11,7 @@ import ModerationFiltersView from '../views/ModerationFiltersView.vue'
 import ModerationAutoReplyView from '../views/ModerationAutoReplyView.vue'
 import ModerationReportsView from '../views/ModerationReportsView.vue'
 import CurfewView from '../views/CurfewView.vue'
+import AiReplyView from '../views/AiReplyView.vue'
 import MembersView from '../views/MembersView.vue'
 import EngagementCheckinView from '../views/EngagementCheckinView.vue'
 import EngagementInteractiveView from '../views/EngagementInteractiveView.vue'
@@ -81,6 +82,7 @@ const router = createRouter({
 
         // 8. 平台与安全中心
         { path: 'system/global', name: 'system-global', component: GlobalConfigView },
+        { path: 'system/ai', name: 'system-ai', component: AiReplyView },
         { path: 'system/users', name: 'system-users', component: UsersView },
         { path: 'system/audit', name: 'system-audit', component: AuditLogsView },
         { path: 'system/security', name: 'system-security', component: AccountSecurityView },

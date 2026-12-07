@@ -6,6 +6,10 @@ use async_trait::async_trait;
 pub trait HttpClient: Send + Sync {
     async fn post_json(&self, url: &str, body: &serde_json::Value) -> AppResult<serde_json::Value>;
     async fn get_json(&self, url: &str) -> AppResult<serde_json::Value>;
+    /// AI providers use a separate authenticated transport with outbound-network protections.
+    async fn post_ai_json(&self, _url: &str, _key: &str, _body: &serde_json::Value) -> AppResult<serde_json::Value> {
+        Err(AppError::BadRequest("当前运行环境尚不支持安全的 AI 接口连接".into()))
+    }
 }
 
 #[async_trait]

@@ -52,5 +52,5 @@ pub async fn sync_group(
         }
         group.settings.removed_from_management = false;
     }
-    Ok(Json(json!({"ok": true, "group": group})))
+    Ok(Json(json!({"ok": true, "group": crate::api::groups::redact_group(group)})))
 }

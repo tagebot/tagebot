@@ -64,6 +64,8 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/groups/:id/channel/description", put(groups::update_channel_description))
         .route("/api/groups/:id/force-sub/check", post(groups::check_force_sub_target))
         .route("/api/groups/:id/curfew", get(groups::get_curfew).post(groups::set_curfew))
+        .route("/api/groups/:id/ai", get(groups::get_ai_settings).put(groups::set_ai_settings))
+        .route("/api/groups/:id/ai/test", post(groups::test_ai_settings))
         .route(
             "/api/groups/:id/filters",
             get(groups::list_filters).post(groups::create_filter),

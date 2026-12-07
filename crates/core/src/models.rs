@@ -539,6 +539,8 @@ pub struct GroupSettings {
     /// A channel or inactive group removed from management; history is retained.
     #[serde(default)]
     pub removed_from_management: bool,
+    #[serde(default)]
+    pub ai_reply: AiReplyConfig,
     // Verification
     #[serde(default = "default_true")]
     pub verify_enabled: bool,
@@ -778,6 +780,7 @@ impl Default for GroupSettings {
             points_levels: default_points_levels(),
             telegram_level_tags_enabled: false,
             custom_user_tags: Vec::new(),
+            ai_reply: AiReplyConfig::default(),
             checkin_enabled: default_true(),
             checkin_filter_auto_send: false,
             checkin_keyword: default_checkin_keyword(),
@@ -828,19 +831,64 @@ impl Default for GroupSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiReplyConfig {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub api_key_encrypted: String,
+    pub cooldown_seconds: u64,
+}
+impl Default for AiReplyConfig {
+    fn default() -> Self { Self { enabled:false, endpoint:String::new(), model:String::new(), system_prompt:String::new(), api_key_encrypted:String::new(), cooldown_seconds:10 } }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CurfewConfig {
-    #[serde(default)] pub schedule_enabled: bool,
-    #[serde(default)] pub commands_enabled: bool,
-    #[serde(default)] pub windows: Vec<CurfewWindow>,
-    #[serde(default = "default_curfew_start_command")] pub start_command: String,
-    #[serde(default = "default_curfew_end_command")] pub end_command: String,
+    pub schedule_enabled: bool,
+    pub commands_enabled: bool,
+    pub windows: Vec<CurfewWindow>,
+    pub start_command: String,
+    pub end_command: String,
+    pub command_mapping_version: u8,
+    pub start_notice: String,
+    pub end_notice: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurfewWindow { pub weekdays: Vec<u8>, pub start_minute: u16, pub end_minute: u16 }
-fn default_curfew_start_command() -> String { "上课".into() }
-fn default_curfew_end_command() -> String { "下课".into() }
+fn default_curfew_start_command() -> String { "下课".into() }
+fn default_curfew_end_command() -> String { "上课".into() }
+fn default_curfew_start_notice() -> String { "🔇 当前为{start_command}状态，群内暂时禁止发言，请{end_command}后再来！".into() }
+fn default_curfew_end_notice() -> String { "🔊 当前已{end_command}，宵禁解除，群友可以正常发言。".into() }
+
+#[derive(Deserialize)]
+struct CurfewConfigWire {
+    #[serde(default)] schedule_enabled: bool,
+    #[serde(default)] commands_enabled: bool,
+    #[serde(default)] windows: Vec<CurfewWindow>,
+    #[serde(default = "default_curfew_start_command")] start_command: String,
+    #[serde(default = "default_curfew_end_command")] end_command: String,
+    #[serde(default)] command_mapping_version: u8,
+    #[serde(default = "default_curfew_start_notice")] start_notice: String,
+    #[serde(default = "default_curfew_end_notice")] end_notice: String,
+}
+
+impl<'de> Deserialize<'de> for CurfewConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer:D)->Result<Self,D::Error> {
+        let mut wire=CurfewConfigWire::deserialize(deserializer)?;
+        // Only the old shipped default pair is migrated. Custom command pairs
+        // are retained, and the version marker preserves explicit later edits.
+        if wire.command_mapping_version==0 && wire.start_command=="上课" && wire.end_command=="下课" {
+            std::mem::swap(&mut wire.start_command,&mut wire.end_command);
+        }
+        Ok(Self{schedule_enabled:wire.schedule_enabled,commands_enabled:wire.commands_enabled,windows:wire.windows,
+            start_command:wire.start_command,end_command:wire.end_command,command_mapping_version:1,
+            start_notice:wire.start_notice,end_notice:wire.end_notice})
+    }
+}
 impl Default for CurfewConfig {
-    fn default() -> Self { Self { schedule_enabled:false, commands_enabled:false, windows:Vec::new(), start_command:default_curfew_start_command(), end_command:default_curfew_end_command() } }
+    fn default() -> Self { Self { schedule_enabled:false, commands_enabled:false, windows:Vec::new(), start_command:default_curfew_start_command(), end_command:default_curfew_end_command(), command_mapping_version:1, start_notice:default_curfew_start_notice(), end_notice:default_curfew_end_notice() } }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
