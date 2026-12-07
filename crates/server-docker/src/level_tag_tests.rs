@@ -151,6 +151,7 @@ async fn manual_tag_api_checks_group_owner_before_calling_telegram() {
     let mut auth=AuthUser(JwtClaims {sub:"other".into(),username:"other".into(),role:"tenant_admin".into(),exp:i64::MAX,iat:1,account_version:Some(1)});
     assert!(matches!(sync_level_tag(State(f.state.clone()),auth.clone(),Path(("group".into(),3))).await,Err(AppError::Forbidden(_))));
     assert!(f.http.calls.lock().unwrap().is_empty());
+    f.state.storage.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:"group".into(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     auth.0.sub="owner".into();
     let Json(result)=sync_level_tag(State(f.state.clone()),auth,Path(("group".into(),3))).await.unwrap();
     assert_eq!(result["ok"],true);

@@ -2,7 +2,7 @@ use crate::api::middleware::AuthUser;
 use crate::api::auth::advance_account_version;
 use crate::crypto::hash_password;
 use crate::error::{AppError, AppResult};
-use crate::models::{AuditLog, SystemSettings, User};
+use crate::models::{AuditLog, GroupAccessGrant, SystemSettings, User};
 use crate::state::AppState;
 use axum::{
     extract::{Path, State},
@@ -12,6 +12,37 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
+
+pub async fn list_group_grants(State(state): State<AppState>, auth: AuthUser, Path(user_id): Path<String>) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
+    state.storage.get_user_by_id(&user_id).await?.ok_or_else(|| AppError::NotFound("账号不存在".into()))?;
+    let grants = state.storage.list_group_access_grants(&user_id).await?;
+    Ok(Json(json!({"ok":true,"grants":grants})))
+}
+
+pub async fn grant_group(State(state): State<AppState>, auth: AuthUser, Path((user_id, group_id)): Path<(String, String)>) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
+    let user = state.storage.get_user_by_id(&user_id).await?.ok_or_else(|| AppError::NotFound("账号不存在".into()))?;
+    if user.role == "super_admin" { return Err(AppError::BadRequest("超级管理员已有全局权限".into())); }
+    let group = state.storage.get_group(&group_id).await?.ok_or_else(|| AppError::NotFound("群组不存在".into()))?;
+    if group.settings.removed_from_management || state.storage.get_bot(&group.bot_id).await?.is_none() {
+        return Err(AppError::BadRequest("群组已移除或机器人不存在".into()));
+    }
+    let now = Utc::now().timestamp();
+    let grant = GroupAccessGrant { group_id: group_id.clone(), user_id: user_id.clone(), granted_by: auth.0.sub.clone(), created_at: now };
+    let audit = AuditLog { id: Uuid::new_v4().to_string(), user_id: Some(auth.0.sub), username: auth.0.username, action: "group.grant".into(), target_type: "group".into(), target_id: group_id, detail: format!("Granted group access to user {}",user_id), created_at: now };
+    state.storage.set_group_access_audited(&grant, true, &audit).await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+pub async fn revoke_group(State(state): State<AppState>, auth: AuthUser, Path((user_id, group_id)): Path<(String, String)>) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
+    let now = Utc::now().timestamp();
+    let grant = GroupAccessGrant { group_id: group_id.clone(), user_id: user_id.clone(), granted_by: auth.0.sub.clone(), created_at: now };
+    let audit = AuditLog { id: Uuid::new_v4().to_string(), user_id: Some(auth.0.sub), username: auth.0.username, action: "group.revoke".into(), target_type: "group".into(), target_id: group_id, detail: format!("Revoked group access for user {}",user_id), created_at: now };
+    state.storage.set_group_access_audited(&grant, false, &audit).await?;
+    Ok(Json(json!({"ok":true})))
+}
 
 pub async fn dashboard_stats(
     State(state): State<AppState>,
@@ -54,6 +85,9 @@ pub async fn create_user(
     }
     if req.username.trim().len() < 3 || req.password.len() < 6 {
         return Err(AppError::BadRequest("Invalid username or password".into()));
+    }
+    if !matches!(req.role.as_str(), "super_admin" | "tenant_admin" | "group_mod") {
+        return Err(AppError::BadRequest("无效的账号角色".into()));
     }
     if state
         .storage
@@ -118,6 +152,9 @@ pub async fn update_user(
         .await?
         .ok_or_else(|| AppError::NotFound("User not found".into()))?;
     if let Some(role) = req.role {
+        if !matches!(role.as_str(), "super_admin" | "tenant_admin" | "group_mod") {
+            return Err(AppError::BadRequest("无效的账号角色".into()));
+        }
         user.role = role;
     }
     if let Some(active) = req.is_active {

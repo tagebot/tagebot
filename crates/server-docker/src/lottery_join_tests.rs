@@ -143,6 +143,7 @@ async fn custom_command_routes_exactly_replies_to_sender_and_protects_configurat
     let group=GroupRecord {id:"group".into(),bot_id:bot.id.clone(),tg_chat_id:-100123,title:"Group".into(),chat_type:"supergroup".into(),
         is_forum:true,is_active:true,settings:GroupSettings::default(),created_at:1,updated_at:1};
     repo.upsert_group(&group).await.unwrap(); seed(&*repo,"group",42,10).await;
+    repo.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let mut active=activity("activity","group",6); active.conditions.join_command="/join".into(); active.tg_message_id=99;
     repo.create_lottery(&active).await.unwrap(); let tg=state.tg_client(&bot).unwrap();
     for text in ["/join@OtherBot","/join extra","prefix /join","@OtherBot /join","@MyBot /join extra"] {

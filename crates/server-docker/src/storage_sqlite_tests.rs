@@ -4,6 +4,7 @@ use super::*;
 async fn ledger_enriches_current_member_without_losing_or_crossing_groups() {
     let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
     sqlx::raw_sql(r#"
         INSERT INTO group_members(id,group_id,tg_user_id,username,first_name,last_name,joined_at,updated_at) VALUES
           ('m1','g1',10,'alice','Alice','One',1,1),
@@ -26,11 +27,13 @@ async fn ledger_enriches_current_member_without_losing_or_crossing_groups() {
 async fn deleted_bot_groups_are_hidden_but_history_is_preserved() {
     let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
     sqlx::raw_sql(r#"
         INSERT INTO bots(id,owner_user_id,name,token_encrypted,webhook_secret,created_at,updated_at) VALUES
           ('old','owner','old','x','x',1,1), ('other','owner','other','x','x',1,1);
         INSERT INTO groups(id,bot_id,tg_chat_id,created_at,updated_at) VALUES
           ('old-group','old',-10,1,1), ('other-group','other',-11,1,1);
+        INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES ('other-group','owner','root',1);
         INSERT INTO group_members(id,group_id,tg_user_id,points,joined_at,updated_at) VALUES
           ('old-member','old-group',20,123,1,1), ('other-member','other-group',21,4,1,1);
         INSERT INTO points_ledger(id,group_id,tg_user_id,delta,balance_after,source,created_at)
@@ -56,6 +59,7 @@ async fn deleted_bot_groups_are_hidden_but_history_is_preserved() {
 async fn migration_preserves_group_data_is_idempotent_and_refuses_collisions() {
     let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
     sqlx::raw_sql(r#"
         INSERT INTO groups(id,bot_id,tg_chat_id,title,chat_type,settings_json,created_at,updated_at) VALUES
         ('g1','bot-a',-100,'old','group','{"block_links":true}',1,1),
@@ -85,6 +89,7 @@ async fn migration_preserves_group_data_is_idempotent_and_refuses_collisions() {
 async fn stale_mall_edit_cannot_restore_sold_stock_and_can_retry() {
     let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
     sqlx::raw_sql(ENHANCEMENTS_SQL).execute(&db).await.unwrap();
     sqlx::query("INSERT INTO mall_items(id,group_id,title,cost_points,stock,created_at,updated_at) VALUES('i','g','old',10,1,1,1)")
         .execute(&db).await.unwrap();
@@ -112,6 +117,7 @@ async fn explicit_resource_filter_cannot_override_owner_scope() {
         .await
         .unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
     sqlx::raw_sql(ENHANCEMENTS_SQL).execute(&db).await.unwrap();
     sqlx::raw_sql(
         r#"
@@ -119,6 +125,7 @@ async fn explicit_resource_filter_cannot_override_owner_scope() {
           ('a1','a','A','x','x',1,1), ('b1','b','B','x','x',1,1);
         INSERT INTO groups(id,bot_id,tg_chat_id,created_at,updated_at) VALUES
           ('ga','a1',100,1,1), ('gb','b1',200,1,1);
+        INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES ('ga','a','root',1),('gb','b','root',1);
         INSERT INTO lotteries(id,bot_id,group_id,tg_chat_id,title,prize,created_at) VALUES
           ('la','a1','ga',100,'a','p',1), ('lb','b1','gb',200,'b','p',1);
         "#,
@@ -161,6 +168,7 @@ async fn explicit_resource_filter_cannot_override_owner_scope() {
 async fn retry_does_not_reopen_a_completed_refund_job() {
     let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
     let repo = SqliteStorage { pool: db };
     repo.enqueue_job(&ScheduledJob {
         id: "refund".into(), job_type: "red_packet_expire".into(), payload_json: "{}".into(),
@@ -178,6 +186,7 @@ async fn retry_does_not_reopen_a_completed_refund_job() {
 async fn bot_group_settings_are_scoped_and_preserve_other_fields() {
     let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
     sqlx::raw_sql(r#"
         INSERT INTO groups(id,bot_id,tg_chat_id,settings_json,is_active,created_at,updated_at) VALUES
         ('g1','bot-a',-1001,'{"block_links":false,"checkin_enabled":true,"welcome_text":"keep"}',1,1,1),

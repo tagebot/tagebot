@@ -78,8 +78,10 @@ async fn profile_sync_repairs_unverified_identity_and_rejects_duplicates() {
     assert_eq!(refreshed.tg_bot_id, 42);
     assert_eq!(refreshed.username, "testbot");
     let mut duplicate = refreshed.clone(); duplicate.id = "second".into();
+    assert!(state.storage.create_bot(&duplicate).await.is_err());
+    duplicate.tg_bot_id = 0;
     state.storage.create_bot(&duplicate).await.unwrap();
-    assert!(matches!(sync_profile(State(state.clone()), auth(), Path("bot".into())).await, Err(AppError::Conflict(_))));
+    assert!(matches!(sync_profile(State(state.clone()), auth(), Path("second".into())).await, Err(AppError::Conflict(_))));
     drop(state); let _ = std::fs::remove_file(path);
 }
 

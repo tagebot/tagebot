@@ -24,6 +24,13 @@ pub trait StorageRepo: Send + Sync {
     async fn update_user(&self, user: &User, expected_updated_at: i64) -> AppResult<()>;
     async fn delete_user(&self, id: &str) -> AppResult<()>;
 
+    // Explicit group grants; ownership of a Bot is not a group grant.
+    async fn list_group_access_grants(&self, user_id: &str) -> AppResult<Vec<GroupAccessGrant>>;
+    async fn grant_group_access(&self, grant: &GroupAccessGrant) -> AppResult<()>;
+    async fn revoke_group_access(&self, user_id: &str, group_id: &str) -> AppResult<()>;
+    /// Apply a grant change and its audit record atomically.
+    async fn set_group_access_audited(&self, grant: &GroupAccessGrant, enabled: bool, audit: &AuditLog) -> AppResult<()>;
+
     // --- Bots ---
     async fn create_bot(&self, bot: &BotRecord) -> AppResult<()>;
     async fn get_bot(&self, id: &str) -> AppResult<Option<BotRecord>>;

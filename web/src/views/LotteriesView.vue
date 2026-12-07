@@ -312,7 +312,7 @@ async function viewEntries(id: string) {
         <div class="flex items-start justify-between mb-2">
           <div>
             <div class="text-lg font-bold text-slate-900">{{ l.title }}</div>
-            <div class="text-xs text-slate-500">目标群组：{{ groups.find(g => g.id === l.group_id)?.title || '群组不可用' }} · 群号：{{ l.tg_chat_id }}</div>
+            <div class="text-xs text-slate-500">目标群组：{{ groups.find(g => g.id === l.group_id)?.title || '群组不可用' }} · 群号：{{ l.tg_chat_id }} · Bot：{{ groups.find(g => g.id === l.group_id)?.bot_username || groups.find(g => g.id === l.group_id)?.bot_name || '未知' }}</div>
             <div class="text-xs text-slate-500 mt-0.5">
               总名额：{{ l.winner_count }} 人 · 已参与：{{ l.participant_count }} 人
               <span v-if="l.draw_type === 'count'"> / 满 {{ l.max_participants }} 人开奖</span>
@@ -381,7 +381,7 @@ async function viewEntries(id: string) {
           <NFormItem label="目标群组">
             <NSelect
               v-model:value="form.group_id"
-              :options="groups.map(g => ({ label: `${g.title} (${g.tg_chat_id})`, value: g.id }))"
+              :options="groups.map(g => ({ label: `${g.title} (${g.tg_chat_id}) · ${g.bot_username ? '@' + g.bot_username : (g.bot_name || '未知 Bot')}`, value: g.id }))"
               placeholder="请选择目标群组"
             />
           </NFormItem>
@@ -390,6 +390,7 @@ async function viewEntries(id: string) {
           </NFormItem>
         </div>
         <p class="mb-4 text-sm text-slate-600">发布目标：{{ selectedTarget ? `${selectedTarget.title}（${selectedTarget.tg_chat_id}）` : '请选择目标群组' }}</p>
+        <p v-if="selectedTarget" class="mb-4 text-sm text-slate-600">执行机器人：{{ selectedTarget.bot_username ? '@' + selectedTarget.bot_username : (selectedTarget.bot_name || '未知 Bot') }}</p>
 
         <NFormItem label="活动说明（可选）">
           <NInput v-model:value="form.description" type="textarea" :rows="2" />

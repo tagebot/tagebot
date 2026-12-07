@@ -52,6 +52,7 @@ impl Fixture {
         let group=GroupRecord{id:"group".into(),bot_id:bot.id.clone(),tg_chat_id:-100100,title:"Group".into(),chat_type:"supergroup".into(),
             is_forum:false,is_active:true,settings,created_at:1,updated_at:1};
         storage.upsert_group(&group).await.unwrap();
+        storage.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
         storage.atomic_adjust_points(&PointsLedger{id:"seed".into(),group_id:group.id.clone(),tg_user_id:42,delta:10,balance_after:0,
             source:"test".into(),remark:String::new(),created_at:1}).await.unwrap();
         http.role(-100100,42,"member",None);

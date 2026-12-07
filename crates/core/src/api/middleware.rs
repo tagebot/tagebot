@@ -51,14 +51,12 @@ pub async fn ensure_bot_access(
     auth: &AuthUser,
     bot_id: &str,
 ) -> AppResult<BotRecord> {
+    auth.require_super_admin()?;
     let bot = state
         .storage
         .get_bot(bot_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Bot not found".into()))?;
-    if !auth.is_super_admin() && bot.owner_user_id != auth.0.sub {
-        return Err(AppError::Forbidden("无权操作他人的机器人".into()));
-    }
     Ok(bot)
 }
 
@@ -72,7 +70,10 @@ pub async fn ensure_group_access(
         .get_group(group_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Group not found".into()))?;
-    let bot = ensure_bot_access(state, auth, &group.bot_id).await?;
+    if !auth.is_super_admin() && !state.storage.list_group_access_grants(&auth.0.sub).await?.iter().any(|grant| grant.group_id == group.id) {
+        return Err(AppError::Forbidden("未获得此群组的管理授权".into()));
+    }
+    let bot = state.storage.get_bot(&group.bot_id).await?.ok_or_else(|| AppError::NotFound("Bot not found".into()))?;
     if group.settings.removed_from_management {
         return Err(AppError::NotFound("群组或频道已从后台移除，请先按 ID 重新同步".into()));
     }
@@ -89,7 +90,8 @@ pub async fn ensure_lottery_access(
         .get_lottery(lottery_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Lottery not found".into()))?;
-    let _ = ensure_bot_access(state, auth, &lottery.bot_id).await?;
+    let (_, bot) = ensure_group_access(state, auth, &lottery.group_id).await?;
+    if lottery.bot_id != bot.id { return Err(AppError::Conflict("抽奖与群组机器人不匹配".into())); }
     Ok(lottery)
 }
 

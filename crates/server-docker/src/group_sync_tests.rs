@@ -28,7 +28,7 @@ impl HttpClient for FakeTelegram {
 }
 
 fn auth(owner: &str) -> AuthUser {
-    AuthUser(JwtClaims {sub:owner.into(), username:owner.into(), role:"tenant_admin".into(), exp:9999999999, iat:1, account_version:Some(1)})
+    AuthUser(JwtClaims {sub:owner.into(), username:owner.into(), role:if owner == "owner" {"super_admin"} else {"tenant_admin"}.into(), exp:9999999999, iat:1, account_version:Some(1)})
 }
 
 async fn request(state: &AppState, owner: &str, id: &str) -> AppResult<Json<Value>> {

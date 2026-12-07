@@ -4,7 +4,7 @@ use std::str::FromStr;
 use teleops_core::error::{AppError, AppResult};
 use teleops_core::models::*;
 use teleops_core::traits::StorageRepo;
-use teleops_core::{ENHANCEMENTS_SQL, INIT_SQL, PHASE1_SQL, PHASE2_SQL, PHASE3_SQL, MALL_ACCOUNTING_SQL, POINTS_MESSAGE_EVENTS_SQL, POINTS_TRANSFERS_SQL, CUSTOM_MEMBER_TAGS_SQL};
+use teleops_core::{ENHANCEMENTS_SQL, INIT_SQL, PHASE1_SQL, PHASE2_SQL, PHASE3_SQL, MALL_ACCOUNTING_SQL, POINTS_MESSAGE_EVENTS_SQL, POINTS_TRANSFERS_SQL, CUSTOM_MEMBER_TAGS_SQL, GROUP_ACCESS_GRANTS_SQL};
 use uuid::Uuid;
 
 pub struct SqliteStorage {
@@ -67,6 +67,8 @@ impl SqliteStorage {
             sqlx::raw_sql(CUSTOM_MEMBER_TAGS_SQL).execute(&pool).await
                 .map_err(|e| AppError::Storage(format!("migration 0009 failed: {e}")))?;
         }
+        sqlx::raw_sql(GROUP_ACCESS_GRANTS_SQL).execute(&pool).await
+            .map_err(|e| AppError::Storage(format!("migration 0010 failed: {e}")))?;
 
         // Safe additive column migrations for existing DBs
         let _ = sqlx::query("ALTER TABLE lotteries ADD COLUMN conditions_json TEXT NOT NULL DEFAULT '{}'")
@@ -423,6 +425,33 @@ impl StorageRepo for SqliteStorage {
         Ok(())
     }
 
+    async fn list_group_access_grants(&self, user_id: &str) -> AppResult<Vec<GroupAccessGrant>> {
+        let rows = sqlx::query("SELECT group_id,user_id,granted_by,created_at FROM group_access_grants WHERE user_id=? ORDER BY group_id")
+            .bind(user_id).fetch_all(&self.pool).await.map_err(map_err)?;
+        Ok(rows.iter().map(|r| GroupAccessGrant { group_id: r.get("group_id"), user_id: r.get("user_id"), granted_by: r.get("granted_by"), created_at: r.get("created_at") }).collect())
+    }
+    async fn grant_group_access(&self, grant: &GroupAccessGrant) -> AppResult<()> {
+        sqlx::query("INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES(?,?,?,?) ON CONFLICT(group_id,user_id) DO NOTHING")
+            .bind(&grant.group_id).bind(&grant.user_id).bind(&grant.granted_by).bind(grant.created_at).execute(&self.pool).await.map_err(map_err)?;
+        Ok(())
+    }
+    async fn revoke_group_access(&self, user_id: &str, group_id: &str) -> AppResult<()> {
+        sqlx::query("DELETE FROM group_access_grants WHERE user_id=? AND group_id=?").bind(user_id).bind(group_id).execute(&self.pool).await.map_err(map_err)?;
+        Ok(())
+    }
+    async fn set_group_access_audited(&self, grant: &GroupAccessGrant, enabled: bool, audit: &AuditLog) -> AppResult<()> {
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        if enabled {
+            sqlx::query("INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES(?,?,?,?) ON CONFLICT(group_id,user_id) DO NOTHING")
+                .bind(&grant.group_id).bind(&grant.user_id).bind(&grant.granted_by).bind(grant.created_at).execute(&mut *tx).await.map_err(map_err)?;
+        } else {
+            sqlx::query("DELETE FROM group_access_grants WHERE user_id=? AND group_id=?").bind(&grant.user_id).bind(&grant.group_id).execute(&mut *tx).await.map_err(map_err)?;
+        }
+        sqlx::query("INSERT INTO audit_logs(id,user_id,username,action,target_type,target_id,detail,created_at) VALUES(?,?,?,?,?,?,?,?)")
+            .bind(&audit.id).bind(&audit.user_id).bind(&audit.username).bind(&audit.action).bind(&audit.target_type).bind(&audit.target_id).bind(&audit.detail).bind(audit.created_at).execute(&mut *tx).await.map_err(map_err)?;
+        tx.commit().await.map_err(map_err)
+    }
+
     async fn create_bot(&self, b: &BotRecord) -> AppResult<()> {
         sqlx::query(
             "INSERT INTO bots (id, owner_user_id, name, username, tg_bot_id, token_encrypted, webhook_secret, webhook_url, mode, is_active, last_error, created_at, updated_at)
@@ -458,7 +487,7 @@ impl StorageRepo for SqliteStorage {
 
     async fn list_bots(&self, owner_user_id: Option<&str>) -> AppResult<Vec<BotRecord>> {
         let rows = if let Some(owner) = owner_user_id {
-            sqlx::query("SELECT * FROM bots WHERE owner_user_id = ? ORDER BY created_at DESC")
+            sqlx::query("SELECT * FROM bots WHERE EXISTS (SELECT 1 FROM groups g JOIN group_access_grants ga ON ga.group_id=g.id WHERE g.bot_id=bots.id AND ga.user_id = ?) ORDER BY created_at DESC")
                 .bind(owner)
                 .fetch_all(&self.pool)
                 .await
@@ -582,7 +611,7 @@ impl StorageRepo for SqliteStorage {
     async fn list_groups(&self, bot_id: Option<&str>, owner_user_id: Option<&str>) -> AppResult<Vec<GroupRecord>> {
         let rows = match (bot_id, owner_user_id) {
             (Some(bid), Some(owner)) => {
-                sqlx::query("SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE g.bot_id = ? AND b.owner_user_id = ? ORDER BY g.updated_at DESC")
+                sqlx::query("SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE g.bot_id = ? AND EXISTS (SELECT 1 FROM group_access_grants ga WHERE ga.group_id=g.id AND ga.user_id = ?) ORDER BY g.updated_at DESC")
                     .bind(bid)
                     .bind(owner)
                     .fetch_all(&self.pool)
@@ -598,7 +627,7 @@ impl StorageRepo for SqliteStorage {
             }
             (None, Some(owner)) => {
                 sqlx::query(
-                    "SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = ? ORDER BY g.updated_at DESC",
+                    "SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE EXISTS (SELECT 1 FROM group_access_grants ga WHERE ga.group_id=g.id AND ga.user_id = ?) ORDER BY g.updated_at DESC",
                 )
                 .bind(owner)
                 .fetch_all(&self.pool)
@@ -1967,7 +1996,7 @@ impl StorageRepo for SqliteStorage {
     async fn list_lotteries(&self, group_id: Option<&str>, owner_user_id: Option<&str>) -> AppResult<Vec<Lottery>> {
         let rows = match (group_id, owner_user_id) {
             (Some(gid), Some(owner)) => sqlx::query(
-                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l INNER JOIN groups g ON l.group_id = g.id AND l.bot_id = g.bot_id INNER JOIN bots b ON g.bot_id = b.id WHERE l.group_id = ? AND b.owner_user_id = ? ORDER BY l.created_at DESC",
+                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l INNER JOIN groups g ON l.group_id = g.id AND l.bot_id = g.bot_id INNER JOIN bots b ON g.bot_id = b.id WHERE l.group_id = ? AND EXISTS (SELECT 1 FROM group_access_grants ga WHERE ga.group_id=l.group_id AND ga.user_id = ?) ORDER BY l.created_at DESC",
             )
             .bind(gid)
             .bind(owner)
@@ -1982,7 +2011,7 @@ impl StorageRepo for SqliteStorage {
             .await
             .map_err(map_err)?,
             (None, Some(owner)) => sqlx::query(
-                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l INNER JOIN bots b ON l.bot_id = b.id WHERE b.owner_user_id = ? ORDER BY l.created_at DESC",
+                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l INNER JOIN bots b ON l.bot_id = b.id WHERE EXISTS (SELECT 1 FROM group_access_grants ga WHERE ga.group_id=l.group_id AND ga.user_id = ?) ORDER BY l.created_at DESC",
             )
             .bind(owner)
             .fetch_all(&self.pool)
@@ -2344,7 +2373,7 @@ impl StorageRepo for SqliteStorage {
     async fn list_broadcasts(&self, owner_user_id: Option<&str>, limit: i64) -> AppResult<Vec<BroadcastTask>> {
         let rows = if let Some(owner) = owner_user_id {
             sqlx::query(
-                "SELECT t.* FROM broadcast_tasks t INNER JOIN bots b ON t.bot_id = b.id WHERE b.owner_user_id = ? ORDER BY t.created_at DESC LIMIT ?",
+                "SELECT t.* FROM broadcast_tasks t JOIN bots b ON t.bot_id=b.id WHERE CASE WHEN json_valid(t.target_group_ids_json) THEN CASE WHEN json_type(t.target_group_ids_json)='array' THEN json_array_length(t.target_group_ids_json)>0 AND NOT EXISTS (SELECT 1 FROM json_each(t.target_group_ids_json) j WHERE NOT EXISTS (SELECT 1 FROM group_access_grants ga JOIN groups g ON g.id=ga.group_id WHERE ga.user_id=? AND ga.group_id=j.value AND g.bot_id=t.bot_id AND COALESCE(json_extract(g.settings_json,'$.removed_from_management'),0)=0)) ELSE 0 END ELSE 0 END ORDER BY t.created_at DESC LIMIT ?",
             )
             .bind(owner)
             .bind(limit)
@@ -2432,29 +2461,11 @@ impl StorageRepo for SqliteStorage {
 
     async fn get_dashboard_stats(&self, owner_user_id: Option<&str>) -> AppResult<DashboardStats> {
         if let Some(owner) = owner_user_id {
-            let total_bots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bots WHERE owner_user_id = ?")
-                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
-            let active_bots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bots WHERE owner_user_id = ? AND is_active = 1")
-                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
-            let total_groups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = ?")
-                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
-            let total_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_members m INNER JOIN groups g ON m.group_id = g.id INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = ?")
-                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
-            let total_points_issued: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(m.points), 0) FROM group_members m INNER JOIN groups g ON m.group_id = g.id INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = ?")
-                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
-            let active_lotteries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lotteries l INNER JOIN bots b ON l.bot_id = b.id WHERE b.owner_user_id = ? AND l.status = 'active'")
-                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
-            let pending_verifications: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_verifications v INNER JOIN bots b ON v.bot_id = b.id WHERE b.owner_user_id = ? AND v.status = 'pending'")
-                .bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
+            let row = sqlx::query(r#"WITH accessible_groups AS (SELECT g.id,g.bot_id FROM groups g JOIN bots b ON b.id=g.bot_id JOIN group_access_grants ga ON ga.group_id=g.id WHERE ga.user_id=?1 AND COALESCE(json_extract(g.settings_json,'$.removed_from_management'),0)=0) SELECT (SELECT COUNT(DISTINCT bot_id) FROM accessible_groups) AS total_bots,(SELECT COUNT(DISTINCT a.bot_id) FROM accessible_groups a JOIN bots b ON b.id=a.bot_id WHERE b.is_active=1) AS active_bots,(SELECT COUNT(*) FROM accessible_groups) AS total_groups,(SELECT COUNT(*) FROM group_members m JOIN accessible_groups a ON a.id=m.group_id) AS total_members,(SELECT COALESCE(SUM(m.points),0) FROM group_members m JOIN accessible_groups a ON a.id=m.group_id) AS total_points_issued,(SELECT COUNT(*) FROM lotteries l JOIN accessible_groups a ON a.id=l.group_id AND a.bot_id=l.bot_id WHERE l.status='active') AS active_lotteries,(SELECT COUNT(*) FROM pending_verifications v JOIN accessible_groups a ON a.id=v.group_id AND a.bot_id=v.bot_id WHERE v.status='pending') AS pending_verifications"#).bind(owner).fetch_one(&self.pool).await.map_err(map_err)?;
             return Ok(DashboardStats {
-                total_bots,
-                active_bots,
-                total_groups,
-                total_members,
-                total_points_issued,
-                active_lotteries,
-                pending_verifications,
-                total_users: 1,
+                total_bots: row.get("total_bots"), active_bots: row.get("active_bots"), total_groups: row.get("total_groups"),
+                total_members: row.get("total_members"), total_points_issued: row.get("total_points_issued"),
+                active_lotteries: row.get("active_lotteries"), pending_verifications: row.get("pending_verifications"), total_users: 0,
             });
         }
 

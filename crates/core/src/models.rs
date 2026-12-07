@@ -53,6 +53,14 @@ pub struct User {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupAccessGrant {
+    pub group_id: String,
+    pub user_id: String,
+    pub granted_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotRecord {
     pub id: String,
     pub owner_user_id: String,

@@ -620,6 +620,31 @@ impl StorageRepo for D1Storage {
         Ok(())
     }
 
+    async fn list_group_access_grants(&self, user_id: &str) -> AppResult<Vec<GroupAccessGrant>> {
+        d1_all!(self, "SELECT group_id,user_id,granted_by,created_at FROM group_access_grants WHERE user_id=? ORDER BY group_id", vec![Self::jv_str(user_id)], GroupAccessGrant)
+    }
+    async fn grant_group_access(&self, grant: &GroupAccessGrant) -> AppResult<()> {
+        d1_exec!(self, "INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES(?,?,?,?) ON CONFLICT(group_id,user_id) DO NOTHING", vec![Self::jv_str(&grant.group_id),Self::jv_str(&grant.user_id),Self::jv_str(&grant.granted_by),Self::jv_i64(grant.created_at)])?;
+        Ok(())
+    }
+    async fn revoke_group_access(&self, user_id: &str, group_id: &str) -> AppResult<()> {
+        d1_exec!(self, "DELETE FROM group_access_grants WHERE user_id=? AND group_id=?", vec![Self::jv_str(user_id),Self::jv_str(group_id)])?;
+        Ok(())
+    }
+    async fn set_group_access_audited(&self, grant: &GroupAccessGrant, enabled: bool, audit: &AuditLog) -> AppResult<()> {
+        let db = &self.db;
+        let grant_sql = if enabled { "INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES(?,?,?,?) ON CONFLICT(group_id,user_id) DO NOTHING" } else { "DELETE FROM group_access_grants WHERE group_id=? AND user_id=?" };
+        let mut params = vec![Self::jv_str(&grant.group_id),Self::jv_str(&grant.user_id)];
+        if enabled { params.push(Self::jv_str(&grant.granted_by)); params.push(Self::jv_i64(grant.created_at)); }
+        let audit_params = vec![Self::jv_str(&audit.id),Self::jv_opt_str(&audit.user_id),Self::jv_str(&audit.username),Self::jv_str(&audit.action),Self::jv_str(&audit.target_type),Self::jv_str(&audit.target_id),Self::jv_str(&audit.detail),Self::jv_i64(audit.created_at)];
+        SendWrapper::new(async move {
+            let change = db.prepare(grant_sql).bind(&params).map_err(d1_err)?;
+            let log = db.prepare("INSERT INTO audit_logs(id,user_id,username,action,target_type,target_id,detail,created_at) VALUES(?,?,?,?,?,?,?,?)").bind(&audit_params).map_err(d1_err)?;
+            db.batch(vec![change, log]).await.map_err(d1_err)?;
+            Ok(())
+        }).await
+    }
+
     async fn create_bot(&self, b: &BotRecord) -> AppResult<()> {
         d1_exec!(
             self,
@@ -650,7 +675,7 @@ impl StorageRepo for D1Storage {
 
     async fn list_bots(&self, owner_user_id: Option<&str>) -> AppResult<Vec<BotRecord>> {
         let rows = if let Some(o) = owner_user_id {
-            d1_all!(self, "SELECT * FROM bots WHERE owner_user_id = ? ORDER BY created_at DESC", vec![Self::jv_str(o)], BotRow)?
+            d1_all!(self, "SELECT * FROM bots WHERE EXISTS (SELECT 1 FROM groups g JOIN group_access_grants ga ON ga.group_id=g.id WHERE g.bot_id=bots.id AND ga.user_id = ?) ORDER BY created_at DESC", vec![Self::jv_str(o)], BotRow)?
         } else {
             d1_all!(self, "SELECT * FROM bots ORDER BY created_at DESC", vec![], BotRow)?
         };
@@ -756,7 +781,7 @@ impl StorageRepo for D1Storage {
             (Some(bid), None) => d1_all!(self, isolation_queries::GROUPS_BY_BOT, vec![Self::jv_str(bid)], GroupRow)?,
             (None, Some(owner)) => d1_all!(
                 self,
-                "SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE b.owner_user_id = ? ORDER BY g.updated_at DESC",
+                "SELECT g.* FROM groups g INNER JOIN bots b ON g.bot_id = b.id WHERE EXISTS (SELECT 1 FROM group_access_grants ga WHERE ga.group_id=g.id AND ga.user_id = ?) ORDER BY g.updated_at DESC",
                 vec![Self::jv_str(owner)],
                 GroupRow
             )?,
@@ -1610,7 +1635,7 @@ impl StorageRepo for D1Storage {
             )?,
             (None, Some(owner)) => d1_all!(
                 self,
-                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l INNER JOIN bots b ON l.bot_id = b.id WHERE b.owner_user_id = ? ORDER BY l.created_at DESC",
+                "SELECT l.*, (SELECT COUNT(*) FROM lottery_entries e WHERE e.lottery_id = l.id) as participant_count FROM lotteries l INNER JOIN bots b ON l.bot_id = b.id WHERE EXISTS (SELECT 1 FROM group_access_grants ga WHERE ga.group_id=l.group_id AND ga.user_id = ?) ORDER BY l.created_at DESC",
                 vec![Self::jv_str(owner)],
                 LotteryRow
             )?,

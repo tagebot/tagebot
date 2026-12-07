@@ -6,9 +6,11 @@ import {
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
 import { useGroupStore } from '../stores/group'
+import { useAuthStore } from '../stores/auth'
 
 const message = useMessage()
 const groupStore = useGroupStore()
+const auth = useAuthStore()
 const bots = ref<any[]>([])
 const showCreate = ref(false)
 const saving = ref(false)
@@ -244,7 +246,7 @@ async function deleteBot(id: string) {
     <NAlert v-if="createWarning" type="warning">{{ createWarning }}</NAlert>
     <div class="flex items-center justify-between">
       <h1 class="text-2xl font-bold text-slate-900">🤖 多机器人管理</h1>
-      <NButton type="primary" @click="showCreate = true">+ 添加机器人</NButton>
+      <NButton v-if="auth.isSuperAdmin" type="primary" @click="showCreate = true">+ 添加机器人</NButton>
     </div>
 
     <div v-if="bots.length === 0" class="bg-white rounded-xl p-12 shadow-sm">
@@ -264,15 +266,15 @@ async function deleteBot(id: string) {
             <NTag :type="bot.is_active ? 'success' : 'default'" size="small">
               {{ bot.is_active ? '已启用' : '已停用' }}
             </NTag>
-            <NTag type="info" size="small">{{ bot.mode.toUpperCase() }}</NTag>
+            <NTag v-if="auth.isSuperAdmin" type="info" size="small">{{ bot.mode?.toUpperCase() }}</NTag>
           </NSpace>
         </div>
 
-        <div class="text-xs text-slate-500 mb-4 break-all">
+        <div v-if="auth.isSuperAdmin" class="text-xs text-slate-500 mb-4 break-all">
           Webhook：{{ bot.webhook_url || (bot.mode === 'webhook' ? '未设置，机器人无法通过 Webhook 接收更新' : '未设置（Polling 模式无需设置）') }}
         </div>
 
-        <NSpace>
+        <NSpace v-if="auth.isSuperAdmin">
           <NButton size="small" @click="openEdit(bot)">编辑配置</NButton>
           <NButton size="small" @click="toggleActive(bot)">
             {{ bot.is_active ? '停用' : '启用' }}

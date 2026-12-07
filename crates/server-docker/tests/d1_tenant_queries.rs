@@ -15,6 +15,7 @@ async fn fixture() -> SqlitePool {
         .execute(&db)
         .await
         .unwrap();
+    sqlx::raw_sql(teleops_core::GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
     sqlx::raw_sql(
         r#"
         INSERT INTO users(id,username,password_hash,created_at,updated_at) VALUES
@@ -24,6 +25,8 @@ async fn fixture() -> SqlitePool {
           ('b1','b','B1','x','x',1,1,1);
         INSERT INTO groups(id,bot_id,tg_chat_id,created_at,updated_at) VALUES
           ('ga','a1',100,1,1), ('ga2','a2',101,1,1), ('gb','b1',200,1,1);
+        INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES
+          ('ga','a','root',1), ('ga2','a','root',1), ('gb','b','root',1);
         INSERT INTO group_members(id,group_id,tg_user_id,points,joined_at,updated_at) VALUES
           ('ma','ga',10,11,1,1), ('ma2','ga2',11,7,1,1), ('mb','gb',20,90,1,1);
         INSERT INTO lotteries(id,bot_id,group_id,tg_chat_id,title,prize,status,created_at) VALUES
@@ -32,8 +35,8 @@ async fn fixture() -> SqlitePool {
         INSERT INTO pending_verifications(id,bot_id,group_id,tg_chat_id,tg_user_id,expected_answer,expires_at,status,created_at) VALUES
           ('va','a1','ga',100,10,'x',1,'pending',1), ('vb','b1','gb',200,20,'x',1,'pending',1),
           ('vd','a1','ga',100,11,'x',1,'passed',1);
-        INSERT INTO broadcast_tasks(id,bot_id,created_by,content,created_at) VALUES
-          ('ba1','a1','alice','A-old',1), ('ba2','a2','alice','A-new',3), ('bb','b1','bob','B-secret',2);
+        INSERT INTO broadcast_tasks(id,bot_id,created_by,content,target_group_ids_json,created_at) VALUES
+          ('ba1','a1','alice','A-old','["ga"]',1), ('ba2','a2','alice','A-new','["ga2"]',3), ('bb','b1','bob','B-secret','["gb"]',2);
         "#,
     ).execute(&db).await.unwrap();
     db
@@ -65,6 +68,23 @@ async fn broadcasts_are_scoped_before_sorting_and_limit() {
         .await
         .unwrap();
     assert_eq!(all.len(), 3);
+}
+
+#[tokio::test]
+async fn shared_bot_broadcast_requires_access_to_every_target() {
+    let db = fixture().await;
+    sqlx::raw_sql(r#"
+      INSERT INTO groups(id,bot_id,tg_chat_id,created_at,updated_at) VALUES('ga3','a1',102,1,1);
+      INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES('ga3','b','root',1);
+      INSERT INTO broadcast_tasks(id,bot_id,created_by,content,target_group_ids_json,created_at) VALUES
+        ('shared','a1','alice','secret','["ga","ga3"]',5);
+    "#).execute(&db).await.unwrap();
+    assert!(!broadcast_ids(&db,"a",10).await.contains(&"shared".into()));
+    assert!(!broadcast_ids(&db,"b",10).await.contains(&"shared".into()));
+    sqlx::query("INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES('ga3','a','root',1)").execute(&db).await.unwrap();
+    assert!(broadcast_ids(&db,"a",10).await.contains(&"shared".into()));
+    sqlx::query("DELETE FROM group_access_grants WHERE group_id='ga' AND user_id='a'").execute(&db).await.unwrap();
+    assert!(!broadcast_ids(&db,"a",10).await.contains(&"shared".into()));
 }
 
 #[tokio::test]
@@ -136,9 +156,9 @@ async fn dashboard_counts_exclude_other_tenants_and_keep_admin_totals() {
         .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(counts(&tenant_a), [2, 1, 2, 2, 18, 1, 1, 1]);
-    assert_eq!(counts(&tenant_b), [1, 1, 1, 1, 90, 1, 1, 1]);
-    assert_eq!(counts(&unknown), [0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(counts(&tenant_a), [2, 1, 2, 2, 18, 1, 1, 0]);
+    assert_eq!(counts(&tenant_b), [1, 1, 1, 1, 90, 1, 1, 0]);
+    assert_eq!(counts(&unknown), [0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(counts(&global), [3, 2, 3, 3, 108, 2, 2, 2]);
 }
 

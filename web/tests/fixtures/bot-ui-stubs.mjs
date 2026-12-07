@@ -35,10 +35,11 @@ export const NInputNumber = defineComponent({
   setup(props, { emit, attrs }) { return () => h('input', { ...attrs, type: 'number', value: props.value, min: props.min, max: props.max, disabled: props.disabled, onInput: e => emit('update:value', e.target.value === '' ? null : Number(e.target.value)) }) },
 })
 export const NSelect = defineComponent({
-  props: ['value', 'options'], emits: ['update:value'],
-  setup(props, { emit }) { return () => h('select', { value: props.value, onChange: e => emit('update:value', e.target.value) }, props.options.map(o => h('option', { value: o.value }, o.label))) },
+  props: { value: null, options: Array, multiple: Boolean }, emits: ['update:value'],
+  setup(props, { emit }) { return () => h('select', { ...(props.multiple ? {} : { value: props.value }), multiple: props.multiple, onChange: e => emit('update:value', props.multiple ? [...e.target.selectedOptions].map(o => o.value) : e.target.value) }, (props.options || []).map(o => h('option', { value: o.value, selected: props.multiple && Array.isArray(props.value) && props.value.includes(o.value) }, o.label))) },
 })
 export const NSwitch = wrapper()
-export function useMessage() { return { success() {}, error() {}, warning() {} } }
+export function useMessage() { return { success() {}, error(message) { globalThis.__botUiTestLastError = message }, warning() {} } }
 export function apiFetch(...args) { return globalThis.__botUiTestApi(...args) }
 export function useGroupStore() { return globalThis.__botUiTestGroupStore }
+export function useAuthStore() { return globalThis.__botUiTestAuthStore || { isSuperAdmin: true } }

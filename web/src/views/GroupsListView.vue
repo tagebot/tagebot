@@ -62,12 +62,14 @@ async function removeGroup(g: any) {
     </div>
 
     <NCard class="rounded-xl shadow-sm">
+      <p class="mb-3 text-xs text-slate-500">同一 Telegram 群可由多个 Bot 分别管理；每个 Bot 的设置、积分和活动独立，多个 Bot 可能分别回复和处理相同消息。</p>
       <NEmpty v-if="groupStore.groups.length === 0" description="暂无已纳管群组，请将机器人拉入 Telegram 群组并发送一条消息" />
       <NTable v-else size="small" :bordered="false">
         <thead>
           <tr>
             <th>名称</th>
             <th>Telegram Chat ID</th>
+            <th>所属机器人</th>
             <th>群类型</th>
             <th>机器人状态</th>
             <th>入群验证</th>
@@ -80,6 +82,7 @@ async function removeGroup(g: any) {
           <tr v-for="g in groupStore.groups" :key="g.id">
             <td class="font-bold text-slate-800">{{ g.title }}</td>
             <td class="font-mono text-xs">{{ g.tg_chat_id }}</td>
+            <td>{{ g.bot_username ? '@' + g.bot_username : (g.bot_name || '未知 Bot') }}</td>
             <td>
               <NTag size="small" type="info">{{ g.chat_type }}</NTag>
               <NTag v-if="g.is_forum" size="small" type="warning" class="ml-1">话题群</NTag>

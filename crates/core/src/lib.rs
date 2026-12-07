@@ -16,3 +16,4 @@ pub const MALL_ACCOUNTING_SQL: &str = include_str!("../../../migrations/0006_mal
 pub const POINTS_MESSAGE_EVENTS_SQL: &str = include_str!("../../../migrations/0007_points_message_events.sql");
 pub const POINTS_TRANSFERS_SQL: &str = include_str!("../../../migrations/0008_points_transfers.sql");
 pub const CUSTOM_MEMBER_TAGS_SQL: &str = include_str!("../../../migrations/0009_custom_user_member_tags.sql");
+pub const GROUP_ACCESS_GRANTS_SQL: &str = include_str!("../../../migrations/0010_group_access_grants.sql");

@@ -156,6 +156,8 @@ pub fn build_api_router(state: AppState) -> Router {
             "/api/users/:id",
             put(users::update_user).delete(users::delete_user),
         )
+        .route("/api/users/:id/group-grants", get(users::list_group_grants))
+        .route("/api/users/:id/group-grants/:group_id", put(users::grant_group).delete(users::revoke_group))
         .route("/api/audit-logs", get(users::list_audit_logs))
         .with_state(state)
 }

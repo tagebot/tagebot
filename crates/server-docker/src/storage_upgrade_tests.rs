@@ -1,6 +1,22 @@
 use super::*;
 use sqlx::sqlite::SqliteConnectOptions;
 
+#[tokio::test]
+async fn duplicate_verified_bot_id_blocks_migration_without_removing_records() {
+    let path = std::env::temp_dir().join(format!("teleops-duplicate-bots-{}.db", Uuid::new_v4()));
+    let opts = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+    let old = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+    sqlx::raw_sql(INIT_SQL).execute(&old).await.unwrap();
+    sqlx::query("INSERT INTO bots(id,owner_user_id,name,tg_bot_id,token_encrypted,webhook_secret,created_at,updated_at) VALUES('a','a','A',999,'x','s',1,1),('b','b','B',999,'x','s',1,1)").execute(&old).await.unwrap();
+    old.close().await;
+    let url = format!("sqlite://{}",path.display());
+    assert!(matches!(SqliteStorage::connect(&url).await,Err(AppError::Storage(message)) if message.contains("migration 0010")));
+    let db = SqlitePoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bots WHERE tg_bot_id=999").fetch_one(&db).await.unwrap();
+    assert_eq!(count,2);
+    db.close().await; let _ = std::fs::remove_file(path);
+}
+
 /// Exercises the actual production startup migration on a disposable database
 /// containing the previous five schema versions and representative old data.
 #[tokio::test]
@@ -48,6 +64,7 @@ async fn upgrading_legacy_database_preserves_accounting_data_and_is_repeatable()
 
     let url = format!("sqlite://{}", path.display());
     let migrated = SqliteStorage::connect(&url).await.unwrap();
+    assert!(migrated.list_group_access_grants("old-owner").await.unwrap().is_empty(), "legacy ownership must not silently create grants");
     let member: (i64, i64, i64, i64) = sqlx::query_as("SELECT points,total_checkins,checkin_streak,message_count FROM group_members WHERE id='old-member'")
         .fetch_one(&migrated.pool).await.unwrap();
     assert_eq!(member, (85, 7, 3, 23));

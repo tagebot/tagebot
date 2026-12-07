@@ -5,8 +5,9 @@ use axum::{extract::{Path, State}, Json};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use teleops_core::{
-    api::{bot_group_sync::{sync_group, SyncGroupReq}, groups::{get_channel, remove_group, update_channel_title, ChannelTextReq},
-        lotteries::{create_lottery, preview_lottery, CreateLotteryReq, PreviewLotteryReq}, middleware::AuthUser},
+    api::{bot_group_sync::{sync_group, SyncGroupReq}, groups::{get_channel, remove_group, update_channel_title, ChannelTextReq, list_groups, ListGroupsQuery},
+        lotteries::{create_lottery, preview_lottery, CreateLotteryReq, PreviewLotteryReq}, middleware::AuthUser,
+        users::{grant_group, list_group_grants, revoke_group}},
     crypto::{encrypt_aes_gcm, JwtClaims}, engine::process_update,
     error::{AppError, AppResult}, models::{BotRecord, GroupRecord, GroupSettings},
     state::AppState, telegram::Update, traits::{HttpClient, StorageRepo},
@@ -51,6 +52,7 @@ async fn fixture() -> (AppState, Arc<SqliteStorage>, Arc<FakeTelegram>, BotRecor
     let group = GroupRecord{id:"group".into(),bot_id:"bot".into(),tg_chat_id:-100,title:"Group".into(),chat_type:"supergroup".into(),
         is_forum:false,is_active:true,settings:GroupSettings::default(),created_at:1,updated_at:1};
     repo.upsert_group(&group).await.unwrap();
+    repo.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let state = AppState{storage:repo.clone(),http:http.clone(),app_secret:"secret".into(),public_url:String::new()};
     (state, repo, http, bot, group, path)
 }
@@ -136,10 +138,93 @@ async fn lottery_publication_uses_selected_group_and_rejects_mismatched_targets(
 }
 
 #[tokio::test]
+async fn group_grant_management_requires_super_admin_and_is_scoped() {
+    use teleops_core::models::User;
+    let (state, repo, _http, _bot, group, path) = fixture().await;
+    let user = User { id:"operator".into(), username:"operator".into(), password_hash:"hash".into(), role:"group_mod".into(), totp_secret:None, totp_enabled:false, telegram_id:None, is_active:true, created_at:1, updated_at:1 };
+    repo.create_user(&user).await.unwrap();
+    let super_admin = AuthUser(JwtClaims{sub:"root".into(),username:"root".into(),role:"super_admin".into(),exp:i64::MAX,iat:1,account_version:Some(1)});
+    let ids = || Path((user.id.clone(),group.id.clone()));
+    assert!(matches!(grant_group(State(state.clone()),auth("owner"),ids()).await,Err(AppError::Forbidden(_))));
+    assert!(repo.list_group_access_grants(&user.id).await.unwrap().is_empty());
+    let _ = grant_group(State(state.clone()),super_admin.clone(),ids()).await.unwrap();
+    let _ = grant_group(State(state.clone()),super_admin.clone(),ids()).await.unwrap();
+    let Json(list) = list_group_grants(State(state.clone()),super_admin.clone(),Path(user.id.clone())).await.unwrap();
+    assert_eq!(list["grants"].as_array().unwrap().len(),1);
+    assert_eq!(list["grants"][0]["group_id"],group.id);
+    let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect(&format!("sqlite://{}",path.display())).await.unwrap();
+    sqlx::query("CREATE TRIGGER reject_grant_audit BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT, 'audit failure'); END").execute(&db).await.unwrap();
+    assert!(revoke_group(State(state.clone()),super_admin.clone(),ids()).await.is_err());
+    assert_eq!(repo.list_group_access_grants(&user.id).await.unwrap().len(),1);
+    sqlx::query("DROP TRIGGER reject_grant_audit").execute(&db).await.unwrap();
+    let _ = revoke_group(State(state.clone()),super_admin,ids()).await.unwrap();
+    assert!(repo.list_group_access_grants(&user.id).await.unwrap().is_empty());
+    db.close().await;
+    drop(state); drop(repo); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn shared_bot_exposes_only_granted_groups_and_revocation_takes_effect() {
+    use teleops_core::api::{bots::{create_bot, list_bots, CreateBotReq}, middleware::ensure_group_access, users::dashboard_stats};
+    use axum::extract::Query;
+    let (state, repo, _http, _bot, group, path) = fixture().await;
+    let mut other = group.clone(); other.id="other-group".into(); other.tg_chat_id=-200; other.title="Other".into();
+    repo.upsert_group(&other).await.unwrap();
+    assert!(ensure_group_access(&state,&auth("owner"),&group.id).await.is_ok());
+    assert!(matches!(ensure_group_access(&state,&auth("owner"),&other.id).await,Err(AppError::Forbidden(_))));
+    let Json(list) = list_groups(State(state.clone()),auth("owner"),Query(ListGroupsQuery{bot_id:Some("bot".into())})).await.unwrap();
+    assert_eq!(list["groups"].as_array().unwrap().len(),1);
+    assert_eq!(list["groups"][0]["id"],group.id);
+    assert_eq!(list["groups"][0]["bot_username"],"TestBot");
+    let Json(bots) = list_bots(State(state.clone()),auth("owner")).await.unwrap();
+    assert_eq!(bots["bots"].as_array().unwrap().len(),1);
+    assert!(bots["bots"][0].get("webhook_url").is_none());
+    let Json(stats) = dashboard_stats(State(state.clone()),auth("owner")).await.unwrap();
+    assert_eq!(stats["stats"]["total_groups"],1);
+    let req: CreateBotReq = serde_json::from_value(json!({"name":"test","token":"fake","skip_verify":true})).unwrap();
+    assert!(matches!(create_bot(State(state.clone()),auth("owner"),Json(req)).await,Err(AppError::Forbidden(_))));
+    repo.revoke_group_access("owner",&group.id).await.unwrap();
+    assert!(matches!(ensure_group_access(&state,&auth("owner"),&group.id).await,Err(AppError::Forbidden(_))));
+    let Json(empty) = list_groups(State(state.clone()),auth("owner"),Query(ListGroupsQuery{bot_id:None})).await.unwrap();
+    assert_eq!(empty["groups"].as_array().unwrap().len(),0);
+    drop(state); drop(repo); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn same_telegram_group_can_use_multiple_bots_with_separate_permissions_and_points() {
+    use teleops_core::models::{GroupAccessGrant, PointsLedger};
+    use teleops_core::api::middleware::ensure_group_access;
+    let (state, repo, _http, bot, group, path) = fixture().await;
+    let mut second = bot.clone(); second.id = "second-bot".into(); second.tg_bot_id = 901; second.username = "SecondBot".into();
+    repo.create_bot(&second).await.unwrap();
+    let mut other = group.clone(); other.id = "same-chat-second-bot".into(); other.bot_id = second.id.clone();
+    repo.upsert_group(&other).await.unwrap();
+    assert!(matches!(ensure_group_access(&state,&auth("owner"),&other.id).await,Err(AppError::Forbidden(_))));
+    repo.grant_group_access(&GroupAccessGrant{group_id:other.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    let make_entry = |id: &str, group_id: &str, delta| PointsLedger{id:id.into(),group_id:group_id.into(),tg_user_id:77,delta,balance_after:0,source:"test".into(),remark:String::new(),created_at:1};
+    repo.atomic_adjust_points(&make_entry("a",&group.id,10)).await.unwrap();
+    repo.atomic_adjust_points(&make_entry("b",&other.id,25)).await.unwrap();
+    assert_eq!(repo.get_member(&group.id,77).await.unwrap().unwrap().points,10);
+    assert_eq!(repo.get_member(&other.id,77).await.unwrap().unwrap().points,25);
+    let update = || -> Update { serde_json::from_value(json!({"update_id":100,"message":{"message_id":100,"date":1,"text":"签到","chat":{"id":-100,"type":"supergroup","title":"Group"},"from":{"id":77,"is_bot":false,"first_name":"Member"}}})).unwrap() };
+    process_update(&state,&bot,update()).await.unwrap();
+    process_update(&state,&second,update()).await.unwrap();
+    process_update(&state,&bot,update()).await.unwrap();
+    process_update(&state,&second,update()).await.unwrap();
+    assert_eq!(repo.get_member(&group.id,77).await.unwrap().unwrap().total_checkins,1);
+    assert_eq!(repo.get_member(&other.id,77).await.unwrap().unwrap().total_checkins,1);
+    assert_eq!(repo.list_groups(None,Some("owner")).await.unwrap().len(),2);
+    let (first, second) = (ensure_group_access(&state,&auth("owner"),&group.id).await.unwrap(),ensure_group_access(&state,&auth("owner"),&other.id).await.unwrap());
+    assert_ne!(first.1.id,second.1.id);
+    drop(state); drop(repo); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn channels_can_be_managed_removed_and_explicitly_restored_without_erasing_history() {
     let (state, repo, http, _bot, group, path) = fixture().await;
     let mut channel = group.clone(); channel.id="channel".into(); channel.tg_chat_id=-200; channel.chat_type="channel".into();
     repo.upsert_group(&channel).await.unwrap();
+    repo.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:channel.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     assert!(get_channel(State(state.clone()),auth("other"),Path(channel.id.clone())).await.is_err());
     let Json(info) = get_channel(State(state.clone()),auth("owner"),Path(channel.id.clone())).await.unwrap();
     assert_eq!(info["channel"]["description"],"Intro"); assert_eq!(info["can_edit"],true);
@@ -151,7 +236,7 @@ async fn channels_can_be_managed_removed_and_explicitly_restored_without_erasing
     assert!(repo.get_group(&channel.id).await.unwrap().unwrap().settings.removed_from_management);
     repo.set_group_membership("bot",-200,true).await.unwrap();
     assert!(repo.get_group(&channel.id).await.unwrap().unwrap().settings.removed_from_management);
-    let _ = sync_group(State(state.clone()),auth("owner"),Path("bot".into()),Json(SyncGroupReq{chat_id:"-200".into()})).await.unwrap();
+    let _ = sync_group(State(state.clone()),AuthUser(JwtClaims{sub:"root".into(),username:"root".into(),role:"super_admin".into(),exp:i64::MAX,iat:1,account_version:Some(1)}),Path("bot".into()),Json(SyncGroupReq{chat_id:"-200".into()})).await.unwrap();
     let restored=repo.get_group(&channel.id).await.unwrap().unwrap();
     assert!(!restored.settings.removed_from_management && restored.is_active);
     assert!(http.calls.lock().unwrap().iter().all(|(method,_)| method != "leaveChat" && method != "deleteChat"));

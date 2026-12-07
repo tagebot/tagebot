@@ -215,7 +215,7 @@ watch(
             size="small"
             :loading="groupStore.loading"
             :placeholder="groupStore.loading ? '正在加载群组…' : groupStore.groups.some(g => g.chat_type !== 'channel') ? '请选择群组' : '暂无群组（先拉机器人进群）'"
-            :options="groupStore.groups.filter(g => g.chat_type !== 'channel').map(g => ({ label: `${g.title} (${g.tg_chat_id})`, value: g.id }))"
+            :options="groupStore.groups.filter(g => g.chat_type !== 'channel').map(g => ({ label: `${g.title} (${g.tg_chat_id}) · ${g.bot_username ? '@' + g.bot_username : (g.bot_name || '未知 Bot')}`, value: g.id }))"
             @update:value="handleGroupChange"
           />
           <NButton size="tiny" secondary :loading="groupStore.loading" @click="refreshGroups">刷新群列表</NButton>
@@ -224,7 +224,7 @@ watch(
         <NSpace align="center" class="header-actions">
           <NTag v-if="appVersion" size="small" round>系统版本 v{{ appVersion }}</NTag>
           <NTag v-if="auth.user" :type="auth.isSuperAdmin ? 'warning' : 'info'" size="small" round>
-            {{ auth.user.username }} · {{ auth.isSuperAdmin ? '👑 超级管理员' : '🤖 机器人管理员' }}
+            {{ auth.user.username }} · {{ auth.isSuperAdmin ? '👑 超级管理员' : '👥 群管理员' }}
           </NTag>
           <NButton size="small" quaternary type="error" @click="handleLogout">
             退出

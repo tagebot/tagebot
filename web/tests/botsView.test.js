@@ -33,6 +33,7 @@ test('robot controls open, submit only changed settings and register a webhook',
     .replace("from 'naive-ui'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../api/client'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../stores/group'", "from './fixtures/bot-ui-stubs.mjs'")
+    .replace("from '../stores/auth'", "from './fixtures/bot-ui-stubs.mjs'")
   const output = await transform(script, { loader: 'ts', format: 'esm' })
   const tmp = new URL(`./.bots-${randomUUID()}.mjs`, import.meta.url)
   await fs.writeFile(tmp, output.code)

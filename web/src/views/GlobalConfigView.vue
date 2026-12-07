@@ -54,9 +54,6 @@ async function save() {
         <NFormItem label="默认公网 Webhook 域名">
           <NInput v-model:value="settings.default_public_url" placeholder="https://bot.yourdomain.com" />
         </NFormItem>
-        <NFormItem label="机器人管理员最大配额">
-          <NInputNumber v-model:value="settings.max_bots_per_tenant" :min="1" :max="100" />
-        </NFormItem>
         <NFormItem label="允许机器人管理员多群广播">
           <NSwitch v-model:value="settings.allow_tenant_broadcast" />
         </NFormItem>

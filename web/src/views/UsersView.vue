@@ -9,6 +9,10 @@ const message = useMessage()
 const users = ref<any[]>([])
 const showCreate = ref(false)
 const newUser = ref({ username: '', password: '', role: 'tenant_admin' })
+const grantModal = ref({ show: false, userId: '', username: '', selected: [] as string[], original: [] as string[] })
+const groups = ref<any[]>([])
+const bots = ref<any[]>([])
+const savingGrants = ref(false)
 
 async function loadUsers() {
   if (!auth.isSuperAdmin) return
@@ -39,6 +43,42 @@ async function deleteUser(id: string) {
     message.error(e.message)
   }
 }
+
+async function openGrants(user: any) {
+  try {
+    const [groupResult, grantResult, botResult] = await Promise.all([apiFetch('/api/groups'), apiFetch(`/api/users/${user.id}/group-grants`), apiFetch('/api/bots')])
+    groups.value = groupResult.groups || []
+    bots.value = botResult.bots || []
+    const existing: string[] = (grantResult.grants || []).map((g: any) => g.group_id)
+    grantModal.value = { show: true, userId: user.id, username: user.username, selected: [...existing], original: [...existing] }
+  } catch (e: any) { message.error(e.message || '获取群授权失败') }
+}
+
+async function saveGrants() {
+  if (savingGrants.value) return
+  savingGrants.value = true
+  const { userId, selected, original } = grantModal.value
+  try {
+    for (const id of original.filter(id => !selected.includes(id))) {
+      await apiFetch(`/api/users/${userId}/group-grants/${id}`, { method: 'DELETE' })
+    }
+    for (const id of selected.filter(id => !original.includes(id))) {
+      await apiFetch(`/api/users/${userId}/group-grants/${id}`, { method: 'PUT' })
+    }
+    message.success('群授权已保存')
+    grantModal.value.show = false
+  } catch (e: any) {
+    message.error(`授权保存未完全成功：${e.message || '请重试'}；请重新打开以查看已保存的结果`)
+    grantModal.value.show = false
+  } finally { savingGrants.value = false }
+}
+
+function selectPreviouslyOwnedGroups() {
+  const ownedBotIds = new Set(bots.value.filter(bot => bot.owner_user_id === grantModal.value.userId).map(bot => bot.id))
+  const legacyGroups = groups.value.filter(group => ownedBotIds.has(group.bot_id)).map(group => group.id)
+  grantModal.value.selected = [...new Set([...grantModal.value.selected, ...legacyGroups])]
+  message.warning(`已选中该账号原有机器人关联的 ${legacyGroups.length} 个群，请核对后保存`)
+}
 </script>
 
 <template>
@@ -65,12 +105,13 @@ async function deleteUser(id: string) {
             <td class="font-bold">{{ u.username }}</td>
             <td>
               <NTag size="small" :type="u.role === 'super_admin' ? 'warning' : 'info'">
-                {{ u.role === 'super_admin' ? '超级管理员 (全局)' : u.role === 'tenant_admin' ? '机器人管理员 (自有Bot)' : '群协管员' }}
+                {{ u.role === 'super_admin' ? '超级管理员 (全局)' : '群管理员 (按群授权)' }}
               </NTag>
             </td>
             <td>{{ u.totp_enabled ? '✅ 已绑定' : '-' }}</td>
             <td><NTag size="small" :type="u.is_active ? 'success' : 'error'">{{ u.is_active ? '启用' : '禁用' }}</NTag></td>
             <td>
+              <NButton v-if="u.role !== 'super_admin'" size="tiny" @click="openGrants(u)">管理群授权</NButton>
               <NButton v-if="u.id !== auth.user?.id" size="tiny" type="error" quaternary @click="deleteUser(u.id)">
                 删除
               </NButton>
@@ -92,14 +133,21 @@ async function deleteUser(id: string) {
           <NSelect
             v-model:value="newUser.role"
             :options="[
-              { label: '机器人管理员 (tenant_admin — 仅管理本人机器人)', value: 'tenant_admin' },
-              { label: '群协管员 (group_mod)', value: 'group_mod' },
+              { label: '群管理员 (tenant_admin — 按群授权)', value: 'tenant_admin' },
+              { label: '群管理员 (group_mod — 按群授权)', value: 'group_mod' },
               { label: '超级管理员 (super_admin — 全局权限)', value: 'super_admin' },
             ]"
           />
         </NFormItem>
         <NButton type="primary" block @click="createUser">确认创建</NButton>
       </NForm>
+    </NModal>
+    <NModal v-model:show="grantModal.show" preset="card" :title="`管理 ${grantModal.username} 的群授权`" class="max-w-lg">
+      <p class="mb-3 text-sm text-slate-600">授权后可管理所选群的设置、成员、积分与活动；机器人配置仍由超级管理员管理。授权的变更会立即生效。</p>
+      <p class="mb-3 text-xs text-slate-500">旧版 Bot 创建者不会自动获得群授权。可先选中原有群，核对后保存。</p>
+      <NButton class="mb-3" size="small" @click="selectPreviouslyOwnedGroups">选中账号原有机器人关联的群</NButton>
+      <NSelect v-model:value="grantModal.selected" multiple filterable :options="groups.map(g => ({ label: `${g.title} (${g.tg_chat_id}) · ${bots.find(b => b.id === g.bot_id)?.name || '未知机器人'}`, value: g.id }))" placeholder="选择可管理的群组或频道" />
+      <NButton class="mt-4" type="primary" block :loading="savingGrants" @click="saveGrants">保存群授权</NButton>
     </NModal>
   </div>
 </template>

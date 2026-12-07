@@ -15,6 +15,10 @@ use uuid::Uuid;
 
 pub async fn list_bots(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<Value>> {
     let bots = state.storage.list_bots(auth.owner_scope()).await?;
+    if auth.is_super_admin() { return Ok(Json(json!({ "ok": true, "bots": bots }))); }
+    let groups = state.storage.list_groups(None, auth.owner_scope()).await?;
+    let visible: std::collections::HashSet<String> = groups.into_iter().filter(|g| !g.settings.removed_from_management).map(|g| g.bot_id).collect();
+    let bots: Vec<Value> = bots.into_iter().filter(|bot| visible.contains(&bot.id)).map(|bot| json!({"id":bot.id,"name":bot.name,"username":bot.username,"tg_bot_id":bot.tg_bot_id,"is_active":bot.is_active})).collect();
     Ok(Json(json!({ "ok": true, "bots": bots })))
 }
 
@@ -45,21 +49,10 @@ pub async fn create_bot(
     auth: AuthUser,
     Json(req): Json<CreateBotReq>,
 ) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
     let token = req.token.trim().to_string();
     if token.is_empty() {
         return Err(AppError::BadRequest("Bot token is required".into()));
-    }
-
-    // Enforce global tenant bot quota for non-super-admins
-    if !auth.is_super_admin() {
-        let sys = state.storage.get_system_settings().await?;
-        let existing = state.storage.list_bots(Some(&auth.0.sub)).await?;
-        if sys.max_bots_per_tenant > 0 && (existing.len() as i64) >= sys.max_bots_per_tenant {
-            return Err(AppError::Forbidden(format!(
-                "已达到管理员配额上限（最多 {} 个机器人），请联系超级管理员调整全局配额",
-                sys.max_bots_per_tenant
-            )));
-        }
     }
 
     if req.mode != "webhook" && req.mode != "polling" {
@@ -89,8 +82,8 @@ pub async fn create_bot(
 
     // A Telegram identity must not be polled by multiple registered records:
     // they would consume each other's updates and contend for one webhook.
-    // The database has no unique constraint yet, so this is best-effort under
-    // concurrent creates and deliberately ignores unverified fixture ID 0.
+    // The partial unique index also protects concurrent inserts; unverified
+    // fixture ID 0 is deliberately excluded from the uniqueness rule.
     if tg_bot_id > 0 && state.storage.list_bots(None).await?.iter().any(|b| b.tg_bot_id == tg_bot_id) {
         return Err(AppError::Conflict("该 Telegram 机器人已注册，请勿重复添加".into()));
     }
@@ -180,14 +173,12 @@ pub async fn update_bot(
     Path(id): Path<String>,
     Json(req): Json<UpdateBotReq>,
 ) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
     let mut bot = state
         .storage
         .get_bot(&id)
         .await?
         .ok_or_else(|| AppError::NotFound("Bot not found".into()))?;
-    if !auth.is_super_admin() && bot.owner_user_id != auth.0.sub {
-        return Err(AppError::Forbidden("Not owner of this bot".into()));
-    }
 
     let previous = bot.clone();
     let requested_mode = req.mode.clone();
@@ -254,14 +245,12 @@ pub async fn delete_bot(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let bot = state
+    auth.require_super_admin()?;
+    let _bot = state
         .storage
         .get_bot(&id)
         .await?
         .ok_or_else(|| AppError::NotFound("Bot not found".into()))?;
-    if !auth.is_super_admin() && bot.owner_user_id != auth.0.sub {
-        return Err(AppError::Forbidden("Not owner of this bot".into()));
-    }
     state.storage.delete_bot(&id).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -361,14 +350,12 @@ pub async fn set_webhook(
     Path(id): Path<String>,
     Json(req): Json<SetWebhookReq>,
 ) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
     let mut bot = state
         .storage
         .get_bot(&id)
         .await?
         .ok_or_else(|| AppError::NotFound("Bot not found".into()))?;
-    if !auth.is_super_admin() && bot.owner_user_id != auth.0.sub {
-        return Err(AppError::Forbidden("Not owner of this bot".into()));
-    }
 
     let base = req
         .public_base_url
@@ -402,14 +389,12 @@ pub async fn sync_commands(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
     let bot = state
         .storage
         .get_bot(&id)
         .await?
         .ok_or_else(|| AppError::NotFound("Bot not found".into()))?;
-    if !auth.is_super_admin() && bot.owner_user_id != auth.0.sub {
-        return Err(AppError::Forbidden("Not owner of this bot".into()));
-    }
     let tg = state.tg_client(&bot)?;
     reception_succeeded(tg.set_my_commands(&default_bot_commands()).await?, "setting bot commands")?;
     Ok(Json(json!({ "ok": true })))

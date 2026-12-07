@@ -1,4 +1,4 @@
-use crate::api::middleware::{ensure_bot_access, ensure_group_access, AuthUser};
+use crate::api::middleware::{ensure_group_access, AuthUser};
 use crate::error::{AppError, AppResult};
 use crate::models::{AutoReplyRule, BroadcastTask, FilterRule, GroupSettings};
 use crate::state::AppState;
@@ -22,13 +22,19 @@ pub async fn list_groups(
     auth: AuthUser,
     Query(q): Query<ListGroupsQuery>,
 ) -> AppResult<Json<Value>> {
-    if let Some(bot_id) = q.bot_id.as_deref() {
-        let _ = ensure_bot_access(&state, &auth, bot_id).await?;
-    }
     let groups: Vec<_> = state
         .storage
         .list_groups(q.bot_id.as_deref(), auth.owner_scope())
         .await?.into_iter().filter(|group| !group.settings.removed_from_management).collect();
+    let bots = state.storage.list_bots(auth.owner_scope()).await?;
+    let bot_names: std::collections::HashMap<_, _> = bots.into_iter().map(|b| (b.id, (b.name, b.username))).collect();
+    let groups: Vec<Value> = groups.into_iter().map(|group| {
+        let bot = bot_names.get(&group.bot_id);
+        let mut value = serde_json::to_value(&group).unwrap_or(Value::Null);
+        value["bot_name"] = json!(bot.map(|b| b.0.as_str()).unwrap_or(""));
+        value["bot_username"] = json!(bot.map(|b| b.1.as_str()).unwrap_or(""));
+        value
+    }).collect();
     Ok(Json(json!({ "ok": true, "groups": groups })))
 }
 
@@ -373,7 +379,7 @@ pub async fn create_broadcast(
             return Err(AppError::Forbidden("超级管理员已关闭普通管理员的多群广播权限".into()));
         }
     }
-    let bot = ensure_bot_access(&state, &auth, &req.bot_id).await?;
+    let bot = state.storage.get_bot(&req.bot_id).await?.ok_or_else(|| AppError::NotFound("机器人不存在".into()))?;
 
     // Validate the entire audience before creating a task or sending anything.
     // This prevents a partially delivered broadcast when a later target is not

@@ -15,6 +15,33 @@ async fn fixture() -> (Arc<PostgresStorage>, String) {
 
 #[tokio::test]
 #[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn shared_bot_group_grants_scope_lists_broadcasts_and_statistics() {
+    let (repo, prefix) = fixture().await;
+    let bot = format!("{prefix}-bot");
+    let a = format!("{prefix}-group-a");
+    let b = format!("{prefix}-group-b");
+    let user = format!("{prefix}-user");
+    sqlx::query("INSERT INTO bots(id,owner_user_id,name,token_encrypted,webhook_secret,created_at,updated_at) VALUES($1,'root','Bot','x','x',1,1)").bind(&bot).execute(&repo.pool).await.unwrap();
+    for (id,chat) in [(&a,-6001_i64),(&b,-6002_i64)] {
+        sqlx::query("INSERT INTO groups(id,bot_id,tg_chat_id,created_at,updated_at) VALUES($1,$2,$3,1,1)").bind(id).bind(&bot).bind(chat).execute(&repo.pool).await.unwrap();
+    }
+    let grant = |group_id: &str| GroupAccessGrant { group_id:group_id.into(),user_id:user.clone(),granted_by:"root".into(),created_at:1 };
+    repo.grant_group_access(&grant(&a)).await.unwrap();
+    let make_task = |id: &str, targets: Vec<String>| BroadcastTask { id:format!("{prefix}-{id}"),bot_id:bot.clone(),created_by:"root".into(),content:"test".into(),parse_mode:"HTML".into(),target_group_ids:targets,topic_id:None,status:"sent".into(),sent_count:1,failed_count:0,created_at:1 };
+    repo.create_broadcast(&make_task("one",vec![a.clone()])).await.unwrap();
+    repo.create_broadcast(&make_task("both",vec![a.clone(),b.clone()])).await.unwrap();
+    assert_eq!(repo.list_groups(Some(&bot),Some(&user)).await.unwrap().len(),1);
+    assert_eq!(repo.list_broadcasts(Some(&user),10).await.unwrap().len(),1);
+    assert_eq!(repo.get_dashboard_stats(Some(&user)).await.unwrap().total_groups,1);
+    repo.grant_group_access(&grant(&b)).await.unwrap();
+    assert_eq!(repo.list_broadcasts(Some(&user),10).await.unwrap().len(),2);
+    repo.revoke_group_access(&user,&a).await.unwrap();
+    assert!(repo.list_broadcasts(Some(&user),10).await.unwrap().is_empty());
+    assert_eq!(repo.get_dashboard_stats(Some(&user)).await.unwrap().total_groups,1);
+}
+
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn level_tag_jobs_restore_one_cursor_and_page_by_stable_member_id() {
     let (repo, prefix) = fixture().await;
     let group = format!("{prefix}-levels");
@@ -212,6 +239,7 @@ async fn entities_settings_scope_and_bigint_ids() {
         updated_at: 1,
     };
     repo.upsert_group(&group).await.unwrap();
+    repo.grant_group_access(&GroupAccessGrant { group_id:group.id.clone(),user_id:user.id.clone(),granted_by:"fixture".into(),created_at:1 }).await.unwrap();
     assert_eq!(
         repo.get_group_by_chat(&bot.id, group.tg_chat_id)
             .await
@@ -388,6 +416,7 @@ async fn business_queries_roundtrip_and_tenant_stats() {
     .execute(&repo.pool)
     .await
     .unwrap();
+    repo.grant_group_access(&GroupAccessGrant { group_id:group.clone(),user_id:owner.clone(),granted_by:"fixture".into(),created_at:1 }).await.unwrap();
     sqlx::query("INSERT INTO lotteries(id,bot_id,group_id,tg_chat_id,title,prize,created_at) VALUES($1,$2,$3,$4,'lottery','prize',1)")
         .bind(&lottery).bind(&bot).bind(&group).bind(-uid).execute(&repo.pool).await.unwrap();
     let draw_entry = LotteryEntry {
