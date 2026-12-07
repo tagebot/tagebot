@@ -190,6 +190,12 @@ fn row_to_group(r: &sqlx::sqlite::SqliteRow) -> GroupRecord {
 }
 
 fn row_to_member(r: &sqlx::sqlite::SqliteRow) -> GroupMember {
+    let custom_tag_ids = if r.columns().iter().any(|column| column.name() == "custom_tag_ids_json") {
+        serde_json::from_str(r.get::<String, _>("custom_tag_ids_json").as_str()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     GroupMember {
         id: r.get("id"),
         group_id: r.get("group_id"),
@@ -210,12 +216,7 @@ fn row_to_member(r: &sqlx::sqlite::SqliteRow) -> GroupMember {
         daily_msg_points: r.get("daily_msg_points"),
         daily_msg_points_date: r.get("daily_msg_points_date"),
         invited_by_tg_id: r.get("invited_by_tg_id"),
-        custom_tag_ids: serde_json::from_str(
-            r.try_get::<String, _>("custom_tag_ids_json")
-                .unwrap_or_else(|_| "[]".to_string())
-                .as_str(),
-        )
-        .unwrap_or_default(),
+        custom_tag_ids,
         joined_at: r.get("joined_at"),
         updated_at: r.get("updated_at"),
     }
