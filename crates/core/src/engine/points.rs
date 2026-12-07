@@ -25,6 +25,48 @@ pub fn group_today_date(offset_hours: i32) -> (String, String) {
     (today, yesterday)
 }
 
+/// Shared plain summary for replies and safe Telegram validation fallbacks.
+pub fn level_summary(settings: &crate::models::GroupSettings, points: i64) -> String {
+    let progress = settings.point_level(points);
+    let next = match progress.next_label {
+        Some(label) => format!("距离下一级「{label}」还需 {} 积分", progress.points_to_next),
+        None => "已达到最高等级".into(),
+    };
+    format!("当前积分：{points} | 等级：{}\n{next}", progress.label)
+}
+
+fn render_level_template(text: &str, settings: &crate::models::GroupSettings, points: i64) -> String {
+    let progress = settings.point_level(points);
+    text.replace("{rank}", &escape_html(&progress.label))
+        .replace("{level}", &escape_html(&progress.label))
+        .replace("{next_level}", &escape_html(progress.next_label.as_deref().unwrap_or("已满级")))
+        .replace("{points_to_next}", &progress.points_to_next.to_string())
+}
+
+fn with_level_summary(text: &str, settings: &crate::models::GroupSettings, points: i64) -> String {
+    // Always include the summary: existing/custom templates may omit points
+    // and all rank placeholders. No data rewrite is needed for older groups.
+    format!("{}\n\n🏅 {}", render_level_template(text, settings, points),
+        escape_html(&level_summary(settings, points)))
+}
+
+#[cfg(test)]
+mod level_render_tests {
+    use super::*;
+
+    #[test]
+    fn custom_placeholders_and_legacy_templates_include_progress() {
+        let settings = crate::models::GroupSettings::default();
+        let text = render_level_template("{rank}|{level}|{next_level}|{points_to_next}", &settings, 100);
+        assert_eq!(text, "青铜成员|青铜成员|白银活跃|200");
+        assert_eq!(render_level_template("{next_level}|{points_to_next}", &settings, 5000), "已满级|0");
+        let legacy = with_level_summary("签到完成", &settings, 99);
+        assert!(legacy.contains("当前积分：99"));
+        assert!(legacy.contains("等级：社群新人"));
+        assert!(legacy.contains("还需 1 积分"));
+    }
+}
+
 pub fn is_auto_sent_message(msg: &Message) -> bool {
     msg.via_bot.is_some()
         || msg.forward_origin.is_some()
@@ -213,10 +255,10 @@ pub async fn handle_checkin(
             .replace("{streak}", &member.checkin_streak.to_string())
             .replace("{total}", &member.total_checkins.to_string())
             .replace("{points}", &member.points.to_string())
-            .replace("{rank}", member.rank_title())
             .replace("{date}", &today);
+        let text = with_level_summary(&text, &group.settings, member.points);
         let kb = build_markup(vec![], &group.settings.checkin_duplicate_buttons);
-        let fallback = format!("您今天已经签到，当前积分：{}。", member.points);
+        let fallback = format!("您今天已经签到。\n{}", level_summary(&group.settings, member.points));
         send_checkin_response(state, bot, group, tg, msg, &text, kb, &fallback, delete_secs, "duplicate").await;
         return Ok(());
     }
@@ -236,11 +278,11 @@ pub async fn handle_checkin(
         .replace("{streak}", &streak.to_string())
         .replace("{total}", &member.total_checkins.to_string())
         .replace("{points}", &member.points.to_string())
-        .replace("{rank}", member.rank_title())
         .replace("{date}", &today);
+    let text = with_level_summary(&text, &group.settings, member.points);
     let kb = build_markup(vec![], &group.settings.checkin_success_buttons);
 
-    let fallback = format!("签到成功，获得 {earned} 积分，当前积分：{}。", member.points);
+    let fallback = format!("签到成功，获得 {earned} 积分。\n{}", level_summary(&group.settings, member.points));
     send_checkin_response(state, bot, group, tg, msg, &text, kb, &fallback, delete_secs, "checkin").await;
     Ok(())
 }
@@ -516,8 +558,10 @@ pub async fn handle_checkin_calendar(
             .replace("{points}", &member.points.to_string())
     };
 
+    let text = with_level_summary(&text, &group.settings, member.points);
+    let fallback = format!("签到日历暂时无法显示，请稍后重试或联系管理员。\n{}", level_summary(&group.settings, member.points));
     send_checkin_response(state, bot, group, tg, msg, &text, kb,
-        "签到日历暂时无法显示，请稍后重试或联系管理员。", delete_secs, "calendar").await;
+        &fallback, delete_secs, "calendar").await;
     Ok(())
 }
 
@@ -677,6 +721,7 @@ pub async fn handle_makeup_do_callback(
         .replace("{earned}", &earned.to_string())
         .replace("{points}", &new_bal.to_string())
         .replace("{streak}", &new_streak.to_string());
+    let text = with_level_summary(&text, &group.settings, new_bal);
     let kb = build_markup(vec![], &group.settings.checkin_makeup_success_buttons);
 
     if let Some(m) = msg {
@@ -782,17 +827,18 @@ pub async fn handle_points_commands(
             handle_checkin(state, bot, group, tg, msg, sender, member).await?;
             Ok(true)
         }
-        "/my" | "/me" => {
+        "/my" | "/me" | "/level" => {
             let text = format!(
                 "👤 <b>个人社群名片</b>\n\n成员：{}\n段位：{}\n💰 积分余额：<b>{}</b>\n📅 累计签到：<b>{}</b> 次（连签 {} 天）\n💬 群内发言：<b>{}</b> 条\n⚠️ 警告记录：<b>{}</b> 次",
                 sender.mention_html(),
-                member.rank_title(),
+                escape_html(&group.settings.point_level(member.points).label),
                 member.points,
                 member.total_checkins,
                 member.checkin_streak,
                 member.message_count,
                 member.warns_count
             );
+            let text = format!("{text}\n\n{}", escape_html(&level_summary(&group.settings, member.points)));
             let _ = tg
                 .send_message(
                     group.tg_chat_id,
@@ -822,7 +868,7 @@ pub async fn handle_points_commands(
                     "{medal} <b>{}</b> — <code>{}</code> 分 ({})",
                     escape_html(&m.display_name()),
                     m.points,
-                    m.rank_title()
+                    escape_html(&group.settings.point_level(m.points).label)
                 ));
             }
             if top.is_empty() {

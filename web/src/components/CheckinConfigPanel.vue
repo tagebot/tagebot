@@ -5,6 +5,7 @@ import {
 } from 'naive-ui'
 import ButtonListEditor from './ButtonListEditor.vue'
 import { sanitizePreviewHtml } from '../utils/previewHtml'
+import { pointsLevelProgress } from '../utils/pointsLevels'
 
 const props = defineProps<{
   settings: any
@@ -27,9 +28,18 @@ function ensureArrays() {
 }
 ensureArrays()
 
+function withLevelPreview(template: string, points: number) {
+  const progress = pointsLevelProgress(points, props.settings.points_levels)
+  const text = template.replaceAll('{level}', progress.label)
+    .replaceAll('{rank}', progress.label)
+    .replaceAll('{next_level}', progress.next_label || '已满级')
+    .replaceAll('{points_to_next}', String(progress.points_to_next))
+  return `${text}\n\n当前积分：${points} · 等级：${progress.label}\n${progress.next_label ? `距「${progress.next_label}」还需 ${progress.points_to_next} 积分` : '已达到最高等级'}`
+}
+
 const previewSuccess = computed(() => {
   const s = props.settings
-  return (s.checkin_success_template || '')
+  return withLevelPreview((s.checkin_success_template || '')
     .replaceAll('{user}', '<b>小明</b>')
     .replaceAll('{earned}', String((s.checkin_base_points || 1) + (s.checkin_streak_bonus || 0)))
     .replaceAll('{base}', String(s.checkin_base_points || 1))
@@ -37,19 +47,17 @@ const previewSuccess = computed(() => {
     .replaceAll('{streak}', '7')
     .replaceAll('{total}', '23')
     .replaceAll('{points}', '188')
-    .replaceAll('{rank}', '🥉 青铜成员')
-    .replaceAll('{date}', '2026-12-06')
+    .replaceAll('{date}', '2026-12-06'), 188)
 })
 
 const previewDuplicate = computed(() => {
   const s = props.settings
-  return (s.checkin_duplicate_template || '')
+  return withLevelPreview((s.checkin_duplicate_template || '')
     .replaceAll('{user}', '<b>小明</b>')
     .replaceAll('{streak}', '7')
     .replaceAll('{total}', '23')
     .replaceAll('{points}', '188')
-    .replaceAll('{rank}', '🥉 青铜成员')
-    .replaceAll('{date}', '2026-12-06')
+    .replaceAll('{date}', '2026-12-06'), 188)
 })
 
 const previewRank = computed(() => {
@@ -140,7 +148,7 @@ const previewMakeupSuccess = computed(() => {
     <!-- 2. 签到成功 & 重复签到消息 + 实时预览 -->
     <NCard title="💬 签到成功与重复签到提示（支持变量标签与自定义按钮）" size="small" class="rounded-lg">
       <div class="text-xs text-slate-500 mb-3">
-        可用变量：<code>{user}</code> <code>{earned}</code> <code>{base}</code> <code>{bonus}</code> <code>{streak}</code> <code>{total}</code> <code>{points}</code> <code>{rank}</code> <code>{date}</code>
+        可用变量：<code>{user}</code> <code>{earned}</code> <code>{base}</code> <code>{bonus}</code> <code>{streak}</code> <code>{total}</code> <code>{points}</code> <code>{rank}</code> <code>{level}</code> <code>{next_level}</code> <code>{points_to_next}</code> <code>{date}</code>。{rank} 与 {level} 均为当前群等级标签；签到回复会附带积分与升级进度摘要。
       </div>
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div class="space-y-3">

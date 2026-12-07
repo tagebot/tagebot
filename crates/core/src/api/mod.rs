@@ -54,6 +54,7 @@ pub fn build_api_router(state: AppState) -> Router {
             "/api/groups/:id/settings",
             put(groups::update_group_settings),
         )
+        .route("/api/groups/:id/force-sub/check", post(groups::check_force_sub_target))
         .route(
             "/api/groups/:id/filters",
             get(groups::list_filters).post(groups::create_filter),
@@ -78,6 +79,7 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         // Members & Points
         .route("/api/groups/:id/members", get(members::list_members))
+        .route("/api/groups/:id/members/:tg_user_id/level-tag", post(members::sync_level_tag))
         .route(
             "/api/groups/:id/members/inherit",
             post(members::inherit_points_api),
@@ -108,6 +110,7 @@ pub fn build_api_router(state: AppState) -> Router {
             "/api/lotteries/:id/entries",
             get(lotteries::list_lottery_entries),
         )
+        .route("/api/lotteries/:id/join-command", put(lotteries::update_join_command))
         .route("/api/lotteries/:id/draw", post(lotteries::trigger_draw))
         .route("/api/lotteries/:id/cancel", post(lotteries::trigger_cancel))
         // Points Mall & Redemption Codes (EchoWaveBot)

@@ -175,6 +175,10 @@ pub struct ChatMember {
     #[serde(default)]
     pub can_change_info: bool,
     #[serde(default)]
+    pub can_manage_tags: bool,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
     pub is_member: Option<bool>,
 }
 

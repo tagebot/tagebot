@@ -10,6 +10,7 @@ export const NSpace = wrapper()
 export const NTag = wrapper()
 export const NEmpty = wrapper()
 export const NAlert = wrapper()
+export const NDivider = wrapper()
 export const NForm = wrapper('form')
 export const NFormItem = wrapper('label')
 export const NButton = defineComponent({
@@ -27,6 +28,11 @@ export const NModal = defineComponent({
 export const NInput = defineComponent({
   props: ['value', 'placeholder', 'type'], emits: ['update:value'],
   setup(props, { emit }) { return () => h('input', { value: props.value, placeholder: props.placeholder, type: props.type || 'text', onInput: e => emit('update:value', e.target.value) }) },
+})
+export const NInputNumber = defineComponent({
+  inheritAttrs: false,
+  props: ['value', 'min', 'max', 'precision', 'disabled'], emits: ['update:value'],
+  setup(props, { emit, attrs }) { return () => h('input', { ...attrs, type: 'number', value: props.value, min: props.min, max: props.max, disabled: props.disabled, onInput: e => emit('update:value', e.target.value === '' ? null : Number(e.target.value)) }) },
 })
 export const NSelect = defineComponent({
   props: ['value', 'options'], emits: ['update:value'],

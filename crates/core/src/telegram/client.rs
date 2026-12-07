@@ -40,6 +40,10 @@ impl TelegramClient {
         self.call("getMe", json!({})).await
     }
 
+    pub async fn set_chat_member_tag(&self, chat_id: i64, user_id: i64, tag: &str) -> AppResult<bool> {
+        self.call("setChatMemberTag", json!({"chat_id":chat_id,"user_id":user_id,"tag":tag})).await
+    }
+
     pub async fn set_webhook(&self, url: &str, secret_token: &str) -> AppResult<bool> {
         self.call(
             "setWebhook",

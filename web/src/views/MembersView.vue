@@ -7,11 +7,15 @@ import {
 import { apiFetch } from '../api/client'
 import { useGroupStore } from '../stores/group'
 import NoGroupSelected from '../components/NoGroupSelected.vue'
+import { pointsLevelProgress } from '../utils/pointsLevels'
 
 const groupStore = useGroupStore()
 const message = useMessage()
 const search = ref('')
 const members = ref<any[]>([])
+const syncingTag = ref<number | null>(null)
+let membersRequest = 0
+const levelFor = (member: any) => pointsLevelProgress(member.points, groupStore.currentGroup?.settings?.points_levels)
 const pointsModal = ref({
   show: false,
   tg_user_id: 0,
@@ -21,18 +25,37 @@ const pointsModal = ref({
 })
 
 async function loadMembers() {
-  if (!groupStore.currentGroupId) return
+  const request = ++membersRequest
+  const groupId = groupStore.currentGroupId
+  members.value = []
+  if (!groupId) return
   try {
     const q = search.value ? `?search=${encodeURIComponent(search.value)}` : ''
-    const res = await apiFetch(`/api/groups/${groupStore.currentGroupId}/members${q}`)
+    const res = await apiFetch(`/api/groups/${groupId}/members${q}`)
+    if (request !== membersRequest || groupStore.currentGroupId !== groupId) return
     members.value = res.members || []
   } catch (e: any) {
+    if (request !== membersRequest || groupStore.currentGroupId !== groupId) return
     message.error(e.message)
   }
 }
 
 watch(() => groupStore.currentGroupId, loadMembers)
 onMounted(loadMembers)
+
+async function syncLevelTag(tgUserId: number) {
+  const groupId = groupStore.currentGroupId
+  if (!groupId || syncingTag.value !== null) return
+  syncingTag.value = tgUserId
+  try {
+    const result = await apiFetch(`/api/groups/${groupId}/members/${tgUserId}/level-tag`, { method: 'POST' })
+    if (groupStore.currentGroupId !== groupId) return
+    if (result.status === 'skipped') message.warning('该成员不适用普通成员标签，已跳过同步')
+    else message.success(result.status === 'unchanged' ? 'Telegram 标签已是当前等级' : `已同步 Telegram 标签：${result.tag}`)
+  } catch (error: any) {
+    if (groupStore.currentGroupId === groupId) message.error(error.message || '标签同步失败')
+  } finally { syncingTag.value = null }
+}
 
 async function submitPoints() {
   if (!groupStore.currentGroupId) return
@@ -84,6 +107,7 @@ async function doAction(tgUserId: number, action: string) {
             <th>成员昵称</th>
             <th>Telegram ID</th>
             <th>积分余额</th>
+            <th>等级 / 升级进度</th>
             <th>签到（累计/连签）</th>
             <th>有效发言</th>
             <th>状态标签</th>
@@ -98,6 +122,10 @@ async function doAction(tgUserId: number, action: string) {
             </td>
             <td class="font-mono text-xs">{{ m.tg_user_id }}</td>
             <td class="font-bold text-indigo-600">{{ m.points }}</td>
+            <td>
+              <NTag size="small" type="info">{{ levelFor(m).label }}</NTag>
+              <div class="mt-1 text-xs text-slate-500">{{ levelFor(m).next_label ? `距「${levelFor(m).next_label}」还需 ${levelFor(m).points_to_next} 分` : '已达到最高等级' }}</div>
+            </td>
             <td>{{ m.total_checkins }} / {{ m.checkin_streak }}天</td>
             <td>{{ m.message_count }}</td>
             <td>
@@ -118,6 +146,7 @@ async function doAction(tgUserId: number, action: string) {
                 >
                   调积分
                 </NButton>
+                <NButton v-if="groupStore.currentGroup.settings.telegram_level_tags_enabled" size="tiny" :loading="syncingTag === m.tg_user_id" :disabled="syncingTag !== null" @click="syncLevelTag(m.tg_user_id)">同步等级标签</NButton>
                 <NButton size="tiny" @click="doAction(m.tg_user_id, m.is_whitelisted ? 'unwhitelist' : 'whitelist')">
                   {{ m.is_whitelisted ? '移白名单' : '加白名单' }}
                 </NButton>

@@ -48,8 +48,61 @@ pub async fn update_group_settings(
     Json(settings): Json<GroupSettings>,
 ) -> AppResult<Json<Value>> {
     let _ = ensure_group_access(&state, &auth, &id).await?;
+    settings.validate_points_levels().map_err(|message| AppError::BadRequest(message.into()))?;
+    crate::engine::pipeline::validate_report_command(&settings)?;
+    if settings.force_sub.enabled {
+        if settings.force_sub.required_chats.is_empty() {
+            return Err(AppError::BadRequest("启用强制关注时请至少添加一个目标频道或群组".into()));
+        }
+        let mut chat_ids = HashSet::new();
+        for chat in &settings.force_sub.required_chats {
+            if !(-9_007_199_254_740_991..=-1).contains(&chat.chat_id) || !chat_ids.insert(chat.chat_id) {
+                return Err(AppError::BadRequest("强制关注目标 ID 需为不重复的负数 Telegram 群组或频道 ID".into()));
+            }
+        }
+    }
+    // Changing a group command must not turn a familiar non-paying action into
+    // an enrollment command for an already running paid activity.
+    let group_commands=[&settings.checkin_keyword,&settings.checkin_rank_command,&settings.checkin_calendar_command,
+        &settings.lottery.query_command,&settings.report.command];
+    for lottery in state.storage.list_lotteries(Some(&id),None).await? {
+        if lottery.status!="active" || lottery.conditions.join_command.is_empty() {continue;}
+        let command=crate::engine::lottery::normalize_join_command(&lottery.conditions.join_command)?;
+        if group_commands.iter().any(|value|crate::engine::lottery::normalize_join_command(value).ok().as_deref()==Some(command.as_str())) {
+            return Err(AppError::Conflict(format!("群指令与进行中的抽奖「{}」报名口令重复，请先修改该活动口令",lottery.title)));
+        }
+    }
     state.storage.update_group_settings(&id, &settings).await?;
-    Ok(Json(json!({ "ok": true, "settings": settings })))
+    let mut warning = None;
+    if settings.telegram_level_tags_enabled {
+        if let Err(error) = state.storage.save_level_sync_job(&id, 0, Utc::now().timestamp(), None).await {
+            tracing::warn!(group_id=%id,error=%error,"Level settings saved but tag sync could not be scheduled");
+            warning = Some("等级规则已保存，但标签同步任务未能启动，请重新保存或使用成员单独同步。");
+        }
+    }
+    Ok(Json(json!({ "ok": true, "settings": settings, "warning":warning })))
+}
+
+#[derive(Deserialize)]
+pub struct ForceSubCheckReq { pub chat_id: i64 }
+
+/// Read-only diagnostic for a configured (or being configured) target chat.
+pub async fn check_force_sub_target(
+    State(state): State<AppState>, auth: AuthUser, Path(group_id): Path<String>, Json(req): Json<ForceSubCheckReq>,
+) -> AppResult<Json<Value>> {
+    let (_, bot) = ensure_group_access(&state, &auth, &group_id).await?;
+    if !(-9_007_199_254_740_991..=-1).contains(&req.chat_id) {
+        return Err(AppError::BadRequest("请输入负数 Telegram 频道或群组 ID".into()));
+    }
+    let tg = state.tg_client(&bot)?;
+    let bot_id = if bot.tg_bot_id > 0 { Some(bot.tg_bot_id) } else { tg.get_me().await.ok().map(|u| u.id).filter(|id| *id > 0) };
+    let role = match bot_id { Some(id) => tg.get_chat_member(req.chat_id, id).await.ok().filter(|m| m.user.id == id), None => None };
+    let (status, message) = match role.as_ref().map(|m| m.status.as_str()) {
+        Some("creator" | "administrator") => ("ready", "机器人是目标频道/群组管理员，可核验成员状态。"),
+        Some(_) => ("not_admin", "机器人不是目标频道/群组管理员，请将机器人添加并设为管理员。"),
+        None => ("unavailable", "无法访问目标频道/群组，请核对完整负数 ID、机器人是否加入及网络连接。"),
+    };
+    Ok(Json(json!({"ok":true,"status":status,"message":message,"chat_id":req.chat_id})))
 }
 
 pub async fn list_filters(

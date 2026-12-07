@@ -15,6 +15,47 @@ async fn fixture() -> (Arc<PostgresStorage>, String) {
 
 #[tokio::test]
 #[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn level_tag_jobs_restore_one_cursor_and_page_by_stable_member_id() {
+    let (repo, prefix) = fixture().await;
+    let group = format!("{prefix}-levels");
+    let other = format!("{prefix}-other");
+    for (scope, uid, points) in [(&group, 9_i64, 1_i64), (&group, 3, 100), (&group, 9007199254740000, 0), (&other, 4, 99)] {
+        sqlx::query("INSERT INTO group_members(id,group_id,tg_user_id,points,joined_at,updated_at) VALUES ($1,$2,$3,$4,1,1)")
+            .bind(format!("{prefix}-{scope}-{uid}")).bind(scope).bind(uid).bind(points)
+            .execute(&repo.pool).await.unwrap();
+    }
+    assert_eq!(repo.level_sync_member_ids(&group,0,2).await.unwrap(),vec![3,9]);
+    sqlx::query("UPDATE group_members SET points=9999 WHERE group_id=$1 AND tg_user_id=9")
+        .bind(&group).execute(&repo.pool).await.unwrap();
+    assert_eq!(repo.level_sync_member_ids(&group,9,2).await.unwrap(),vec![9007199254740000]);
+    assert!(repo.level_sync_member_ids(&group,9007199254740000,2).await.unwrap().is_empty());
+    repo.save_level_sync_job(&group,0,-10,None).await.unwrap();
+    repo.save_level_sync_job(&group,9,-10,Some("retry pending")).await.unwrap();
+    let id=format!("level-tags:{group}");
+    let jobs=repo.due_level_sync_jobs(-9).await.unwrap();
+    assert_eq!(jobs.len(),1);
+    assert_eq!(jobs[0].id,id);
+    assert_eq!(jobs[0].last_error.as_deref(),Some("retry pending"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&jobs[0].payload_json).unwrap()["after_user_id"],9);
+    assert!(repo.list_due_jobs(i64::MAX,1000).await.unwrap().iter().all(|job|job.job_type!="level_tag_sync"));
+    assert!(repo.due_level_sync_jobs(-11).await.unwrap().is_empty());
+    repo.mark_job_done(&id).await.unwrap();
+    assert!(repo.due_level_sync_jobs(-9).await.unwrap().is_empty());
+    repo.save_level_sync_job(&group,0,-10,None).await.unwrap();
+    let jobs=repo.due_level_sync_jobs(-9).await.unwrap();
+    assert_eq!(jobs.len(),1);
+    assert_eq!(jobs[0].status,"pending");
+    assert!(jobs[0].last_error.is_none());
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE id=$1")
+        .bind(&id).fetch_one(&repo.pool).await.unwrap();
+    assert_eq!(count,1);
+    sqlx::query("DELETE FROM scheduled_jobs WHERE id=$1").bind(&id).execute(&repo.pool).await.unwrap();
+    sqlx::query("DELETE FROM group_members WHERE group_id=$1 OR group_id=$2")
+        .bind(&group).bind(&other).execute(&repo.pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn chat_charge_is_idempotent_and_never_overdraws() {
     let (repo, prefix) = fixture().await;
     let group = format!("{prefix}-group");

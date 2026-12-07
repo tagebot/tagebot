@@ -73,3 +73,15 @@ pub async fn run_due_jobs(state: &AppState) -> AppResult<usize> {
 
     Ok(processed)
 }
+
+/// Slow Telegram tag I/O is isolated from the critical scheduled-job loop.
+pub async fn run_due_level_jobs(state: &AppState) -> AppResult<()> {
+    for job in state.storage.due_level_sync_jobs(Utc::now().timestamp()).await? {
+        let payload: Value = serde_json::from_str(&job.payload_json).unwrap_or(Value::Null);
+        if let Err(e) = crate::engine::levels::run_batch(state, &payload).await {
+            state.storage.retry_job(&job.id, Utc::now().timestamp()+300, &e.to_string()).await?;
+            tracing::warn!(job_id=%job.id,error=%e,"Level tag sync deferred");
+        }
+    }
+    Ok(())
+}

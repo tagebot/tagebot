@@ -75,9 +75,10 @@ fn default_draw_type() -> String {
 pub async fn create_lottery(
     State(state): State<AppState>,
     auth: AuthUser,
-    Json(req): Json<CreateLotteryReq>,
+    Json(mut req): Json<CreateLotteryReq>,
 ) -> AppResult<Json<Value>> {
     let (group, bot) = ensure_group_access(&state, &auth, &req.group_id).await?;
+    req.conditions.join_command = crate::engine::lottery::validate_join_command(&state,&group,&req.conditions.join_command,None).await?;
     let now = Utc::now().timestamp();
     let lottery_id = Uuid::new_v4().to_string();
 
@@ -146,11 +147,29 @@ pub async fn create_lottery(
         state.storage.add_lottery_prize(p).await?;
     }
 
-    if let Err(e) = publish_lottery_to_group(&state, &bot, &mut lottery).await {
-        tracing::warn!(error = %e, "Failed to publish lottery message to Telegram group");
-    }
+    let warning=publish_lottery_to_group(&state,&bot,&mut lottery).await.err().map(|e| {
+        tracing::warn!(error=%e,"Failed to publish lottery message to Telegram group");
+        "活动已创建，但群内卡片发送失败，请检查机器人权限；可配置口令供群友报名，或取消后重新创建。"
+    });
+    Ok(Json(json!({ "ok": true, "lottery": lottery,"warning":warning })))
+}
 
-    Ok(Json(json!({ "ok": true, "lottery": lottery })))
+#[derive(Deserialize)]
+pub struct JoinCommandReq { pub join_command: String }
+
+pub async fn update_join_command(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>, Json(req): Json<JoinCommandReq>) -> AppResult<Json<Value>> {
+    let lottery=ensure_lottery_access(&state,&auth,&id).await?;
+    if lottery.status!="active" { return Err(AppError::BadRequest("只能修改进行中的抽奖报名口令".into())); }
+    let (group,_)=ensure_group_access(&state,&auth,&lottery.group_id).await?;
+    let command=crate::engine::lottery::validate_join_command(&state,&group,&req.join_command,Some(&id)).await?;
+    if !state.storage.set_lottery_join_command(&id,&command).await? { return Err(AppError::Conflict("抽奖状态已变更，请刷新后重试".into())); }
+    // Update the existing announcement only; never send a new announcement.
+    let warning=if lottery.tg_message_id<=0 {
+        Some("口令已保存；此活动尚无群内卡片，请向群友说明报名口令与积分费用。")
+    } else if lottery.conditions.join_command!=command {
+        refresh_lottery_card(&state,&id).await.err().map(|_|"口令已保存，但群内卡片更新失败，群内旧提示可能过时。")
+    } else { None };
+    Ok(Json(json!({"ok":true,"join_command":command,"warning":warning})))
 }
 
 pub async fn add_prize(

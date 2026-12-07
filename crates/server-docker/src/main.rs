@@ -23,6 +23,14 @@ mod bot_reception_tests;
 mod checkin_engine_tests;
 #[cfg(test)]
 mod group_sync_tests;
+#[cfg(test)]
+mod level_tag_tests;
+#[cfg(test)]
+mod lottery_join_tests;
+#[cfg(test)]
+mod report_engine_tests;
+#[cfg(test)]
+mod force_sub_tests;
 
 use crate::http_reqwest::ReqwestHttpClient;
 use crate::storage_sqlite::SqliteStorage;
@@ -146,6 +154,17 @@ async fn main() {
                 }
             } else {
                 tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    });
+
+    let tag_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            if let Err(error) = teleops_core::engine::scheduler::run_due_level_jobs(&tag_state).await {
+                tracing::warn!(error=%error,"Level tag worker failed");
             }
         }
     });

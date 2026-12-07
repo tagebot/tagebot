@@ -2018,6 +2018,46 @@ impl StorageRepo for SqliteStorage {
         Ok(())
     }
 
+
+    async fn atomic_join_lottery(&self, e: &LotteryEntry, min_points: i64) -> AppResult<bool> {
+        let mut tx=self.pool.begin().await.map_err(map_err)?;
+        sqlx::query("UPDATE lotteries SET id=id WHERE id=?").bind(&e.lottery_id).execute(&mut *tx).await.map_err(map_err)?;
+        let lottery=sqlx::query("SELECT group_id,status,draw_at,max_participants,min_points,cost_points,title FROM lotteries WHERE id=?").bind(&e.lottery_id)
+            .fetch_optional(&mut *tx).await.map_err(map_err)?.ok_or_else(||AppError::NotFound("抽奖不存在".into()))?;
+        let exists: i64=sqlx::query_scalar("SELECT COUNT(*) FROM lottery_entries WHERE lottery_id=? AND tg_user_id=?").bind(&e.lottery_id).bind(e.tg_user_id).fetch_one(&mut *tx).await.map_err(map_err)?;
+        if exists>0 { tx.commit().await.map_err(map_err)?; return Ok(false); }
+        let now=chrono::Utc::now().timestamp();
+        if lottery.get::<String,_>("status")!="active" || lottery.get::<Option<i64>,_>("draw_at").is_some_and(|at|at<=now) {
+            return Err(AppError::BadRequest("该抽奖已结束或超过报名截止时间".into()));
+        }
+        let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM lottery_entries WHERE lottery_id=?").bind(&e.lottery_id).fetch_one(&mut *tx).await.map_err(map_err)?;
+        if lottery.get::<Option<i64>,_>("max_participants").is_some_and(|limit|limit>0 && count>=limit) {
+            return Err(AppError::BadRequest("该抽奖报名人数已满".into()));
+        }
+        let gid:String=lottery.get("group_id");
+        let row=sqlx::query("SELECT points FROM group_members WHERE group_id=? AND tg_user_id=?").bind(&gid).bind(e.tg_user_id)
+            .fetch_optional(&mut *tx).await.map_err(map_err)?.ok_or_else(||AppError::BadRequest("请先在群内发送消息建立成员档案".into()))?;
+        let balance:i64=row.get("points");
+        let cost:i64=lottery.get("cost_points");
+        let required=lottery.get::<i64,_>("min_points").max(min_points).max(0);
+        if cost<0 || balance<required || balance<cost { return Err(AppError::BadRequest("积分不足，无法报名".into())); }
+        sqlx::query("INSERT INTO lottery_entries (id,lottery_id,tg_user_id,username,display_name,is_winner,prize_name,created_at) VALUES (?,?,?,?,?,0,'',?)").bind(&e.id).bind(&e.lottery_id).bind(e.tg_user_id).bind(&e.username).bind(&e.display_name).bind(e.created_at)
+            .execute(&mut *tx).await.map_err(map_err)?;
+        if cost>0 {
+            let balance_after=balance.checked_sub(cost).ok_or_else(||AppError::BadRequest("积分超出范围".into()))?;
+            sqlx::query("UPDATE group_members SET points=?,updated_at=? WHERE group_id=? AND tg_user_id=?").bind(balance_after).bind(now).bind(&gid).bind(e.tg_user_id).execute(&mut *tx).await.map_err(map_err)?;
+            sqlx::query("INSERT INTO points_ledger (id,group_id,tg_user_id,delta,balance_after,source,remark,created_at) VALUES (?,?,?,?,?,'lottery_cost',?,?)")
+                .bind(format!("lottery-join:{}:{}",e.lottery_id,e.tg_user_id)).bind(&gid).bind(e.tg_user_id).bind(-cost).bind(balance_after)
+                .bind(format!("参与抽奖：{}",lottery.get::<String,_>("title"))).bind(now).execute(&mut *tx).await.map_err(map_err)?;
+        }
+        tx.commit().await.map_err(map_err)?;
+        Ok(true)
+    }
+
+    async fn set_lottery_join_command(&self, id: &str, command: &str) -> AppResult<bool> {
+        Ok(sqlx::query("UPDATE lotteries SET conditions_json=json_set(conditions_json,'$.join_command',?) WHERE id=? AND status='active'").bind(command).bind(id).execute(&self.pool).await.map_err(map_err)?.rows_affected()>0)
+    }
+
     async fn add_lottery_entry(&self, e: &LotteryEntry) -> AppResult<bool> {
         let res = sqlx::query(
             "INSERT OR IGNORE INTO lottery_entries (id, lottery_id, tg_user_id, username, display_name, is_winner, prize_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2134,6 +2174,18 @@ impl StorageRepo for SqliteStorage {
         Ok(())
     }
 
+    async fn save_level_sync_job(&self, group_id: &str, after_user_id: i64, run_at: i64, error: Option<&str>) -> AppResult<()> {
+        let payload = serde_json::json!({"group_id":group_id,"after_user_id":after_user_id}).to_string();
+        sqlx::query("INSERT INTO scheduled_jobs (id,job_type,payload_json,run_at,status,last_error,created_at) VALUES (?, 'level_tag_sync', ?, ?, 'pending', ?, ?) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,run_at=excluded.run_at,status='pending',last_error=excluded.last_error")
+            .bind(format!("level-tags:{group_id}")).bind(payload).bind(run_at).bind(error).bind(chrono::Utc::now().timestamp())
+            .execute(&self.pool).await.map_err(map_err)?;
+        Ok(())
+    }
+    async fn level_sync_member_ids(&self, group_id: &str, after_user_id: i64, limit: i64) -> AppResult<Vec<i64>> {
+        sqlx::query_scalar("SELECT tg_user_id FROM group_members WHERE group_id=? AND tg_user_id>? ORDER BY tg_user_id LIMIT ?").bind(group_id).bind(after_user_id).bind(limit)
+            .fetch_all(&self.pool).await.map_err(map_err)
+    }
+
     async fn enqueue_job(&self, j: &ScheduledJob) -> AppResult<()> {
         sqlx::query(
             "INSERT INTO scheduled_jobs (id, job_type, payload_json, run_at, status, last_error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -2151,9 +2203,32 @@ impl StorageRepo for SqliteStorage {
         Ok(())
     }
 
+    async fn due_level_sync_jobs(&self, now: i64) -> AppResult<Vec<ScheduledJob>> {
+        let rows = sqlx::query(
+            "SELECT * FROM scheduled_jobs WHERE status = 'pending' AND job_type = 'level_tag_sync' AND run_at <= ? ORDER BY run_at ASC LIMIT ?",
+        )
+        .bind(now)
+        .bind(1i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| ScheduledJob {
+                id: r.get("id"),
+                job_type: r.get("job_type"),
+                payload_json: r.get("payload_json"),
+                run_at: r.get("run_at"),
+                status: r.get("status"),
+                last_error: r.get("last_error"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     async fn list_due_jobs(&self, now: i64, limit: i64) -> AppResult<Vec<ScheduledJob>> {
         let rows = sqlx::query(
-            "SELECT * FROM scheduled_jobs WHERE status = 'pending' AND run_at <= ? ORDER BY run_at ASC LIMIT ?",
+            "SELECT * FROM scheduled_jobs WHERE status = 'pending' AND job_type <> 'level_tag_sync' AND run_at <= ? ORDER BY run_at ASC LIMIT ?",
         )
         .bind(now)
         .bind(limit)

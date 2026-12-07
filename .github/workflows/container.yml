@@ -50,6 +50,7 @@ jobs:
         run: |
           cargo test -p teleops-server --locked postgres_tests -- --ignored
           cargo test -p teleops-server --locked pg_accounting_concurrency -- --ignored
+          cargo test -p teleops-server --locked postgres_lottery_join -- --ignored
       - name: Test upgrade and backup scripts
         run: |
           bash -n scripts/upgrade.sh

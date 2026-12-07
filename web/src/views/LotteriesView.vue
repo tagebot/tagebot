@@ -5,13 +5,17 @@ import {
   NTag, NSpace, NEmpty, NTable, NDivider, NSwitch, useMessage
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
+import { lotteryCommandError, normalizeLotteryCommand } from '../utils/lotteryCommand'
 
 const message = useMessage()
 const groups = ref<any[]>([])
 const lotteries = ref<any[]>([])
 const showCreate = ref(false)
+const creating = ref(false)
 const showEntries = ref(false)
 const entries = ref<any[]>([])
+const commandModal = ref({ show: false, id: '', title: '', command: '', cost_points: 0 })
+const savingCommand = ref(false)
 
 // Post-creation prize management modal
 const prizeModal = ref<{ show: boolean; lottery: any; name: string; quantity: number }>({
@@ -32,6 +36,7 @@ const form = ref({
   max_participants: 20,
   draw_minutes: 60,
   conditions: {
+    join_command: '',
     lottery_mode: 'basic',
     min_join_days: 0,
     min_messages: 0,
@@ -83,6 +88,10 @@ function removeRequiredChat(idx: number) {
 }
 
 async function createLottery() {
+  if (creating.value) return
+  const commandError = lotteryCommandError(form.value.conditions.join_command)
+  if (commandError) { message.error(commandError); return }
+  creating.value = true
   try {
     const validPrizes = form.value.prizes.filter((p) => p.name.trim())
     const validChats = form.value.conditions.required_chats
@@ -104,6 +113,7 @@ async function createLottery() {
       min_points: form.value.min_points,
       draw_type: form.value.draw_type,
       conditions: {
+        join_command: normalizeLotteryCommand(form.value.conditions.join_command),
         lottery_mode: form.value.conditions.lottery_mode,
         min_join_days: form.value.conditions.min_join_days,
         min_messages: form.value.conditions.min_messages,
@@ -124,16 +134,41 @@ async function createLottery() {
       payload.draw_at = Math.floor(Date.now() / 1000) + form.value.draw_minutes * 60
     }
 
-    await apiFetch('/api/lotteries', {
+    const result = await apiFetch('/api/lotteries', {
       method: 'POST',
       body: JSON.stringify(payload),
     })
-    message.success('抽奖活动已创建并发送到群组！可在活动中继续追加奖品。')
+    message.success('抽奖活动已创建，可在活动中继续追加奖品。')
+    if (result.warning) message.warning(result.warning)
     showCreate.value = false
     await loadAll()
   } catch (e: any) {
     message.error(e.message)
+  } finally {
+    creating.value = false
   }
+}
+
+function openCommandEditor(lottery: any) {
+  commandModal.value = { show: true, id: lottery.id, title: lottery.title, command: lottery.conditions?.join_command || '', cost_points: lottery.cost_points || 0 }
+}
+
+async function saveJoinCommand() {
+  if (savingCommand.value || !commandModal.value.id) return
+  const commandError = lotteryCommandError(commandModal.value.command)
+  if (commandError) { message.error(commandError); return }
+  const id = commandModal.value.id
+  savingCommand.value = true
+  try {
+    const result = await apiFetch(`/api/lotteries/${id}/join-command`, {
+      method: 'PUT', body: JSON.stringify({ join_command: normalizeLotteryCommand(commandModal.value.command) }),
+    })
+    message.success('抽奖参与指令已保存')
+    if (result.warning) message.warning(result.warning)
+    commandModal.value.show = false
+    await loadAll()
+  } catch (error: any) { message.error(error.message || '保存参与指令失败') }
+  finally { savingCommand.value = false }
 }
 
 function openPrizeManager(lottery: any) {
@@ -241,6 +276,7 @@ async function viewEntries(id: string) {
         </div>
 
         <!-- Participation Conditions -->
+        <p class="mb-3 text-sm text-slate-600">群内参与指令：<code v-if="l.conditions?.join_command" class="font-semibold text-indigo-700">{{ l.conditions.join_command }}</code><span v-else>未设置（仍可点击抽奖按钮参与）</span></p>
         <div class="flex flex-wrap gap-1.5 mb-4">
           <NTag size="tiny" type="info">消耗 {{ l.cost_points }} 分</NTag>
           <NTag v-if="l.min_points > 0" size="tiny" type="warning">最低积分 ≥ {{ l.min_points }}</NTag>
@@ -259,6 +295,7 @@ async function viewEntries(id: string) {
         </div>
 
         <NSpace>
+          <NButton v-if="l.status === 'active'" size="small" secondary @click="openCommandEditor(l)">设置参与指令</NButton>
           <NButton v-if="l.status === 'active'" size="small" type="info" secondary @click="openPrizeManager(l)">
             🏆 追加/管理奖品
           </NButton>
@@ -291,6 +328,11 @@ async function viewEntries(id: string) {
         <NFormItem label="活动说明（可选）">
           <NInput v-model:value="form.description" type="textarea" :rows="2" />
         </NFormItem>
+
+        <NFormItem label="群内参与指令（可选）">
+          <NInput v-model:value="form.conditions.join_command" placeholder="例如：参加周年庆 或 /join_event" />
+        </NFormItem>
+        <p class="mb-4 text-xs text-slate-500">群友发送完整指令即可参加本活动，首次报名消耗 {{ form.cost_points || 0 }} 积分，仍需满足参与条件；重复发送不会重复报名或扣费。留空仅保留按钮参与，同群进行中活动的指令不得重复，也不能占用签到、举报等现有命令。</p>
 
         <NDivider title-placement="left">🏆 初始奖品配置（创建后仍可继续追加）</NDivider>
         <div class="space-y-2 mb-4">
@@ -391,7 +433,18 @@ async function viewEntries(id: string) {
           <NButton size="small" dashed block @click="addRequiredChat">+ 添加必须关注的频道/群组</NButton>
         </div>
 
-        <NButton type="primary" block size="large" @click="createLottery">创建并发送到群组</NButton>
+        <NButton type="primary" block size="large" :loading="creating" :disabled="creating" @click="createLottery">创建并发送到群组</NButton>
+      </NForm>
+    </NModal>
+
+    <NModal v-model:show="commandModal.show" preset="card" :title="`参与指令：${commandModal.title}`" class="max-w-md">
+      <NForm>
+        <NFormItem label="群内参与指令">
+          <NInput v-model:value="commandModal.command" :disabled="savingCommand" placeholder="留空关闭文字指令参与" />
+        </NFormItem>
+        <p class="mb-4 text-sm text-slate-600">发送完整指令即参与此活动，首次报名消耗 {{ commandModal.cost_points }} 积分，重复发送不重复扣分；不会更改参与资格或已报名名单。留空关闭此入口，抽奖按钮仍可使用。</p>
+        <p class="mb-4 text-xs text-slate-500">最多 32 字，不含空格或 @。文字指令支持文字、数字、下划线；/ 指令仅支持英文字母、数字与下划线。不得与同群签到、举报、查询或其他进行中抽奖命令重复。</p>
+        <NButton type="primary" block :loading="savingCommand" :disabled="savingCommand" @click="saveJoinCommand">保存参与指令</NButton>
       </NForm>
     </NModal>
 

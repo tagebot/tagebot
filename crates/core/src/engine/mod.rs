@@ -1,4 +1,5 @@
 pub mod engagement;
+pub mod levels;
 pub mod admin_dm;
 pub mod admin_group;
 pub mod invite;
@@ -21,12 +22,16 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
     vec![
         BotCommand { command: "checkin".into(), description: "每日签到领取积分".into() },
         BotCommand { command: "my".into(), description: "查看我的积分与段位".into() },
+        BotCommand { command: "level".into(), description: "查看我的积分等级和升级所需积分".into() },
         BotCommand { command: "top".into(), description: "查看本群积分排行榜".into() },
         BotCommand { command: "shop".into(), description: "打开群积分商城兑换奖品".into() },
         BotCommand { command: "myredemptions".into(), description: "私聊查询我的兑换凭证".into() },
         BotCommand { command: "hb".into(), description: "发积分红包 (/hb 总分 份数)".into() },
         BotCommand { command: "invite".into(), description: "获取专属邀请裂变链接".into() },
         BotCommand { command: "admin".into(), description: "私聊管理已授权的群组".into() },
+        BotCommand { command: "addpoints".into(), description: "管理员回复群友消息加积分：/addpoints 50".into() },
+        BotCommand { command: "removepoints".into(), description: "管理员回复群友消息扣积分：/removepoints 20".into() },
+        BotCommand { command: "report".into(), description: "回复违规消息举报，可附加理由".into() },
         BotCommand { command: "help".into(), description: "查看机器人指令说明".into() },
     ]
 }
@@ -48,7 +53,13 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
                     .await?;
                 }
             } else if let Some(lid) = data.strip_prefix("lottery:join:") {
-                lottery::handle_lottery_join(state, &tg, &cb.id, &cb.from, lid).await?;
+                let valid=state.storage.get_lottery(lid).await?.is_some_and(|lottery|
+                    lottery.bot_id==bot.id && cb.message.as_ref().is_some_and(|msg|msg.chat.id==lottery.tg_chat_id));
+                if valid && !cb.from.is_bot {
+                    lottery::handle_lottery_join(state, &tg, &cb.id, &cb.from, lid).await?;
+                } else {
+                    tg.answer_callback_query(&cb.id,Some("请在活动所属群组内参与抽奖"),true).await?;
+                }
             } else if let Some(item_id) = data.strip_prefix("mall:redeem:") {
                 mall::handle_mall_redeem(state, &tg, &bot.id, &cb.id, &cb.from, item_id).await?;
             } else if let Some(rest) = data.strip_prefix("joinreq:") {
@@ -375,6 +386,15 @@ async fn handle_group_message(
 
     let text = msg.text.as_deref().unwrap_or("").trim();
 
+    // Activity enrollment uses exact commands and the same eligibility/atomic
+    // debit as its button. Never also reward or charge the triggering message.
+    if lottery::handle_join_command(state, bot, &group, tg, msg, sender).await? { return Ok(()); }
+
+    if let Some(reason) = pipeline::report_reason(text, &group.settings.report.command, &bot.username) {
+        pipeline::handle_report_command(state,&group,tg,msg,sender,reason).await?;
+        return Ok(());
+    }
+
     // 3. Check-in / Streak Leaderboard / Calendar custom text commands
     if group.settings.checkin_enabled {
         let kw = group.settings.checkin_keyword.trim();
@@ -404,7 +424,7 @@ async fn handle_group_message(
 
     // Accept commands addressed to this bot, but never execute commands
     // explicitly addressed to another bot in the same group.
-    let parsed = admin_group::parse_group_command(text, &bot.username);
+    let parsed = admin_group::parse_group_message_command(msg, &bot.username);
     let is_report = text == "@admin" || text.starts_with("@admin ");
     if matches!(&parsed, admin_group::ParsedGroupCommand::OtherBot) && !is_report {
         return Ok(());
@@ -470,15 +490,18 @@ async fn handle_group_message(
                 <b>群友功能：</b>\n\
                 • <code>/checkin</code> 或发送「签到」— 每日签到领积分\n\
                 • <code>/my</code> — 查看个人积分、连签与段位\n\
+                • <code>/level</code> — 查看本群积分等级及距离下一级所需积分\n\
                 • <code>/top</code> — 查看本群积分排行榜\n\
                 • <code>/shop</code> — 打开积分商城兑换商品与核销码\n\
                 • <code>/invite</code> — 生成专属邀请裂变链接\n\n\
+                • 回复违规消息发送 <code>/report 理由</code> — 举报，可不填理由；也支持后台设置的中文口令\n\n\
                 <b>管理员指令（回复目标消息使用）：</b>\n\
                 • <code>/warn [原因]</code> — 警告并触发阶梯处罚\n\
                 • <code>/mute [分钟]</code> / <code>/unmute</code> — 禁言/解禁\n\
                 • <code>/kick</code> / <code>/ban</code> / <code>/unban</code> — 踢出/封禁/解封\n\
                 • <code>/wl</code> / <code>/unwl</code> — 加入/移出白名单\n\
                 • <code>/addpoints 50</code> / <code>/removepoints 20</code> — 回复群友消息调整积分\n\
+                • 回复群友消息发送 <code>加积分 50</code> / <code>扣积分 20</code>（仅群管理员可用）\n\
                 • <code>/addpoints 用户ID 50</code> — 按用户 ID 调整积分\n\
                 • <code>/ban@机器人用户名</code> 或 <code>@机器人用户名 ban</code> — 指定机器人执行\n\
                 • 回复成员并发送 <code>@机器人用户名 加积分 50</code> 或 <code>@机器人用户名 禁言 10m</code>\n\

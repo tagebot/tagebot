@@ -425,6 +425,17 @@ async fn dispatch_only_executes_commands_addressed_to_this_bot_and_preserves_adm
     .await
     .unwrap();
     assert_eq!(points, 40);
+    process_update(&state, &bot, make_update(6, 104, 1, "加积分 50 活动奖励"))
+        .await.unwrap();
+    let deduct = make_update(7, 105, 1, "扣积分 10 违规扣分");
+    process_update(&state, &bot, deduct.clone()).await.unwrap();
+    process_update(&state, &bot, deduct).await.unwrap();
+    // Plain Chinese aliases have exactly the same live administrator check.
+    process_update(&state, &bot, make_update(8, 106, 2, "加分 999"))
+        .await.unwrap();
+    let member = storage.get_member("group", 2).await.unwrap().unwrap();
+    assert_eq!(member.points, 80);
+    assert_eq!(storage.list_points_ledger("group", Some(2), 100).await.unwrap().len(), 4);
     process_update(&state, &bot, make_update(4, 102, 2, "@admin spam"))
         .await
         .unwrap();

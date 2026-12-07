@@ -195,6 +195,13 @@ pub trait StorageRepo: Send + Sync {
     async fn list_lottery_prizes(&self, lottery_id: &str) -> AppResult<Vec<LotteryPrize>>;
     async fn delete_lottery_prize(&self, prize_id: &str) -> AppResult<()>;
     async fn add_lottery_entry(&self, entry: &LotteryEntry) -> AppResult<bool>;
+    /// Validate active/deadline/capacity and atomically insert enrollment and its debit.
+    /// False means already enrolled; unsupported backends fail before any mutation.
+    async fn atomic_join_lottery(&self, _entry: &LotteryEntry, _min_points: i64) -> AppResult<bool> {
+        Err(AppError::BadRequest("当前存储后端暂不支持安全抽奖报名事务".into()))
+    }
+    async fn set_lottery_join_command(&self, id: &str, command: &str) -> AppResult<bool>;
+
     async fn list_lottery_entries(&self, lottery_id: &str) -> AppResult<Vec<LotteryEntry>>;
     async fn mark_lottery_winners(&self, lottery_id: &str, winners: &[(i64, String, String)]) -> AppResult<()>;
     async fn list_user_winning_entries(&self, tg_user_id: i64, limit: i64) -> AppResult<Vec<LotteryEntry>>;
@@ -202,7 +209,11 @@ pub trait StorageRepo: Send + Sync {
     async fn mark_lottery_entry_redeemed(&self, entry_id: &str, redeemed_by: &str, redeemed_at: i64) -> AppResult<()>;
 
     // --- Scheduled Jobs ---
+    async fn due_level_sync_jobs(&self, now: i64) -> AppResult<Vec<ScheduledJob>>;
     async fn enqueue_job(&self, job: &ScheduledJob) -> AppResult<()>;
+    /// One durable reconciliation cursor per group; never creates parallel chains.
+    async fn save_level_sync_job(&self, group_id: &str, after_user_id: i64, run_at: i64, error: Option<&str>) -> AppResult<()>;
+    async fn level_sync_member_ids(&self, group_id: &str, after_user_id: i64, limit: i64) -> AppResult<Vec<i64>>;
     async fn list_due_jobs(&self, now: i64, limit: i64) -> AppResult<Vec<ScheduledJob>>;
     async fn mark_job_done(&self, id: &str) -> AppResult<()>;
     async fn mark_job_failed(&self, id: &str, err: &str) -> AppResult<()>;

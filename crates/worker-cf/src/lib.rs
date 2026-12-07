@@ -50,5 +50,8 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         if let Err(e) = run_due_jobs(&state).await {
             console_error!("TeleOps scheduled job error: {e}");
         }
+        if let Err(e) = teleops_core::engine::scheduler::run_due_level_jobs(&state).await {
+            console_error!("TeleOps level tag job error: {e}");
+        }
     }
 }

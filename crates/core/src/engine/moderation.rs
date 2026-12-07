@@ -489,7 +489,7 @@ pub async fn handle_admin_command(
                     "📋 <b>群成员档案</b>\n\n用户：{} (<code>{}</code>)\n段位：{}\n💰 积分：<b>{}</b>\n📅 签到：{} 次（连签 {} 天）\n💬 有效发言：{} 条\n⚠️ 警告：{} 次 | 白名单：{}",
                     target_mention,
                     m.tg_user_id,
-                    m.rank_title(),
+                    escape_html(&group.settings.point_level(m.points).label),
                     m.points,
                     m.total_checkins,
                     m.checkin_streak,

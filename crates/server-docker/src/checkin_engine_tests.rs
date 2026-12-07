@@ -128,7 +128,11 @@ async fn addressed_and_text_checkins_are_idempotent_and_errors_are_visible() {
     let bot = BotRecord { id:"bot".into(), owner_user_id:"owner".into(), name:"Bot".into(), username:"MyBot".into(),
         tg_bot_id:123, token_encrypted:encrypt_aes_gcm(secret,"test-token").unwrap(), webhook_secret:"test".into(),
         webhook_url:String::new(), mode:"polling".into(), is_active:true, last_error:None, created_at:1, updated_at:1 };
-    let settings = GroupSettings { checkin_auto_delete_secs:0, ..GroupSettings::default() };
+    let settings = GroupSettings { checkin_auto_delete_secs:0,
+        checkin_success_template:"签到成功".into(), checkin_duplicate_template:"已经签到".into(),
+        points_levels: vec![teleops_core::models::PointsLevel {label:"初阶".into(), min_points:0},
+            teleops_core::models::PointsLevel {label:"进阶".into(), min_points:10}],
+        ..GroupSettings::default() };
     let group = GroupRecord { id:"group".into(), bot_id:"bot".into(), tg_chat_id:-1001234567890,
         title:"Group".into(), chat_type:"supergroup".into(), is_forum:false, is_active:true, settings, created_at:1, updated_at:1 };
     repo.upsert_group(&group).await.unwrap();
@@ -141,6 +145,12 @@ async fn addressed_and_text_checkins_are_idempotent_and_errors_are_visible() {
     assert_eq!(m.total_checkins, 1);
     assert_eq!(repo.list_points_ledger("group",Some(11),100).await.unwrap().len(),1);
     assert_eq!(http.calls.lock().unwrap().len(),2);
+    for call in http.calls.lock().unwrap().iter() {
+        let text = call["text"].as_str().unwrap();
+        assert!(text.contains("当前积分：1"));
+        assert!(text.contains("等级：初阶"));
+        assert!(text.contains("还需 9 积分"));
+    }
 
     // Commands for another bot must not be processed.
     process_update(&state, &bot, update(3, 12, "/checkin@OtherBot")).await.unwrap();
@@ -154,6 +164,7 @@ async fn addressed_and_text_checkins_are_idempotent_and_errors_are_visible() {
     let calls = http.calls.lock().unwrap().clone();
     assert_eq!(calls.len(),4);
     assert!(calls[3]["text"].as_str().unwrap().contains("签到成功"));
+    assert!(calls[3]["text"].as_str().unwrap().contains("等级：初阶"));
     assert!(calls[3].get("parse_mode").is_none());
     assert_eq!(repo.list_points_ledger("group",Some(13),100).await.unwrap().len(),1);
 
@@ -183,6 +194,13 @@ async fn addressed_and_text_checkins_are_idempotent_and_errors_are_visible() {
     process_update(&state, &bot, update(8, 15, "/checkin@MyBot")).await.unwrap();
     assert!(http.calls.lock().unwrap().last().unwrap()["text"].as_str().unwrap().contains("尚未开启签到"));
     assert!(repo.list_points_ledger("group",Some(15),100).await.unwrap().is_empty());
+    let mut changed = group.settings.clone();
+    changed.points_levels = vec![teleops_core::models::PointsLevel {label:"新标签".into(), min_points:0}];
+    repo.update_group_settings("group", &changed).await.unwrap();
+    process_update(&state, &bot, update(9, 11, "/level@MyBot")).await.unwrap();
+    let text = http.calls.lock().unwrap().last().unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.contains("新标签"));
+    assert!(text.contains("已达到最高等级"));
     drop(state); drop(repo); let _ = std::fs::remove_file(path);
 }
 

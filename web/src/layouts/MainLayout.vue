@@ -91,6 +91,7 @@ const menuOptions = computed(() => {
       key: 'grp-points',
       children: [
         { label: '⚙️ 积分与晒单规则', key: '/points/rules' },
+        { label: '🏅 群友积分等级', key: '/points/levels' },
         { label: '📜 积分流水账本', key: '/points/ledger' },
         { label: '🔄 群友积分继承', key: '/points/inherit' },
         { label: '🧧 群内积分红包', key: '/points/red-packets' },

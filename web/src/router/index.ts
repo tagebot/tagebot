@@ -15,6 +15,7 @@ import EngagementCheckinView from '../views/EngagementCheckinView.vue'
 import EngagementInteractiveView from '../views/EngagementInteractiveView.vue'
 import CommandsGuideView from '../views/CommandsGuideView.vue'
 import PointsRulesView from '../views/PointsRulesView.vue'
+import PointsLevelsView from '../views/PointsLevelsView.vue'
 import PointsLedgerView from '../views/PointsLedgerView.vue'
 import PointsInheritView from '../views/PointsInheritView.vue'
 import PointsRedPacketsView from '../views/PointsRedPacketsView.vue'
@@ -59,6 +60,7 @@ const router = createRouter({
 
         // 4. 积分经济与红包
         { path: 'points/rules', name: 'points-rules', component: PointsRulesView },
+        { path: 'points/levels', name: 'points-levels', component: PointsLevelsView },
         { path: 'points/ledger', name: 'points-ledger', component: PointsLedgerView },
         { path: 'points/inherit', name: 'points-inherit', component: PointsInheritView },
         { path: 'points/red-packets', name: 'points-red-packets', component: PointsRedPacketsView },

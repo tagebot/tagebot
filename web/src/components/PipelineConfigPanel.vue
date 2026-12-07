@@ -5,6 +5,7 @@ import {
   NButton, NSpace, NTag, useMessage
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
+import ForceSubTargets from './ForceSubTargets.vue'
 
 const props = defineProps<{
   groupId: string
@@ -51,14 +52,6 @@ watch(() => props.groupId, () => {
   loadAutoReplies()
 })
 onMounted(loadAutoReplies)
-
-function addForceSubChat() {
-  props.settings.force_sub.required_chats.push({ chat_id: null, title: '', invite_link: '' })
-}
-
-function removeForceSubChat(idx: number) {
-  props.settings.force_sub.required_chats.splice(idx, 1)
-}
 
 async function addAutoReply() {
   if (!newReply.value.keyword.trim() || !newReply.value.reply_text.trim()) return
@@ -207,15 +200,7 @@ async function deleteAutoReply(id: string) {
             <NInputNumber v-model:value="settings.force_sub.prompt_delete_secs" :min="0" class="w-full" />
           </NFormItem>
         </NForm>
-        <div class="space-y-2 mt-2">
-          <div v-for="(c, idx) in settings.force_sub.required_chats" :key="idx" class="grid grid-cols-12 gap-2">
-            <NInputNumber v-model:value="c.chat_id" placeholder="Chat ID (-100...)" class="col-span-4" :show-button="false" size="small" />
-            <NInput v-model:value="c.title" placeholder="频道名" class="col-span-3" size="small" />
-            <NInput v-model:value="c.invite_link" placeholder="https://t.me/..." class="col-span-4" size="small" />
-            <NButton size="tiny" type="error" quaternary class="col-span-1" @click="removeForceSubChat(idx)">删</NButton>
-          </div>
-          <NButton size="tiny" dashed block @click="addForceSubChat">+ 添加强制关注频道/群组</NButton>
-        </div>
+        <ForceSubTargets :group-id="groupId" :chats="settings.force_sub.required_chats" class="mt-2" />
       </NCard>
     </div>
 

@@ -23,6 +23,20 @@ function storage() {
   return { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, String(value)), removeItem: key => data.delete(key) }
 }
 
+test('legacy report settings receive the Chinese command without changing existing notification settings', () => {
+  globalThis.localStorage = storage()
+  const store = useGroupStore()
+  store.currentGroup = { settings: {} }
+  store.ensureNestedDefaults()
+  assert.equal(store.currentGroup.settings.report.command, '举报')
+  store.currentGroup.settings.report = { enabled: false, auto_delete_threshold: 9, admin_log_chat_id: -100123 }
+  store.ensureNestedDefaults()
+  assert.deepEqual(store.currentGroup.settings.report, { enabled: false, command: '举报', auto_delete_threshold: 9, admin_log_chat_id: -100123 })
+  store.currentGroup.settings.report.command = '投诉违规'
+  store.ensureNestedDefaults()
+  assert.equal(store.currentGroup.settings.report.command, '投诉违规')
+})
+
 test('empty or inaccessible group clears selection and persistent cache', async () => {
   globalThis.localStorage = storage()
   localStorage.setItem('teleops_current_group_id', 'removed')

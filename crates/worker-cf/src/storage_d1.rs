@@ -1648,6 +1648,11 @@ impl StorageRepo for D1Storage {
         Ok(())
     }
 
+    async fn set_lottery_join_command(&self, id: &str, command: &str) -> AppResult<bool> {
+        let res=d1_exec!(self, "UPDATE lotteries SET conditions_json=json_set(conditions_json,'$.join_command',?) WHERE id=? AND status='active'", vec![Self::jv_str(command),Self::jv_str(id)])?;
+        Ok(res.meta().ok().flatten().and_then(|m|m.changes).unwrap_or(0)>0)
+    }
+
     async fn add_lottery_entry(&self, e: &LotteryEntry) -> AppResult<bool> {
         let res = d1_exec!(
             self,
@@ -1716,6 +1721,19 @@ impl StorageRepo for D1Storage {
         Ok(())
     }
 
+    async fn save_level_sync_job(&self, group_id: &str, after_user_id: i64, run_at: i64, error: Option<&str>) -> AppResult<()> {
+        let payload = serde_json::json!({"group_id":group_id,"after_user_id":after_user_id}).to_string();
+        d1_exec!(self, "INSERT INTO scheduled_jobs (id,job_type,payload_json,run_at,status,last_error,created_at) VALUES (?, 'level_tag_sync', ?, ?, 'pending', ?, ?) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,run_at=excluded.run_at,status='pending',last_error=excluded.last_error",
+            vec![Self::jv_str(&format!("level-tags:{group_id}")),Self::jv_str(&payload),Self::jv_i64(run_at),Self::jv_opt_str(&error.map(str::to_owned)),Self::jv_i64(chrono::Utc::now().timestamp())])?;
+        Ok(())
+    }
+    async fn level_sync_member_ids(&self, group_id: &str, after_user_id: i64, limit: i64) -> AppResult<Vec<i64>> {
+        #[derive(serde::Deserialize)] struct MemberId { tg_user_id: i64 }
+        let rows = d1_all!(self, "SELECT tg_user_id FROM group_members WHERE group_id=? AND tg_user_id>? ORDER BY tg_user_id LIMIT ?",
+            vec![Self::jv_str(group_id),Self::jv_i64(after_user_id),Self::jv_i64(limit)], MemberId)?;
+        Ok(rows.into_iter().map(|m|m.tg_user_id).collect())
+    }
+
     async fn enqueue_job(&self, j: &ScheduledJob) -> AppResult<()> {
         d1_exec!(
             self,
@@ -1733,10 +1751,19 @@ impl StorageRepo for D1Storage {
         Ok(())
     }
 
+    async fn due_level_sync_jobs(&self, now: i64) -> AppResult<Vec<ScheduledJob>> {
+        d1_all!(
+            self,
+            "SELECT * FROM scheduled_jobs WHERE status = 'pending' AND job_type = 'level_tag_sync' AND run_at <= ? ORDER BY run_at ASC LIMIT ?",
+            vec![Self::jv_i64(now), Self::jv_i64(1)],
+            ScheduledJob
+        )
+    }
+
     async fn list_due_jobs(&self, now: i64, limit: i64) -> AppResult<Vec<ScheduledJob>> {
         d1_all!(
             self,
-            "SELECT * FROM scheduled_jobs WHERE status = 'pending' AND run_at <= ? ORDER BY run_at ASC LIMIT ?",
+            "SELECT * FROM scheduled_jobs WHERE status = 'pending' AND job_type <> 'level_tag_sync' AND run_at <= ? ORDER BY run_at ASC LIMIT ?",
             vec![Self::jv_i64(now), Self::jv_i64(limit)],
             ScheduledJob
         )

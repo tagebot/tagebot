@@ -19,6 +19,14 @@ pub struct MemberQuery {
     pub offset: Option<i64>,
 }
 
+pub async fn sync_level_tag(State(state): State<AppState>, auth: AuthUser,
+    Path((group_id, uid)): Path<(String,i64)>) -> AppResult<Json<Value>> {
+    let (group,bot) = ensure_group_access(&state,&auth,&group_id).await?;
+    let mut result = crate::engine::levels::sync_member(&state,&group,&bot,uid).await?;
+    result["ok"] = json!(true);
+    Ok(Json(result))
+}
+
 pub async fn list_members(
     State(state): State<AppState>,
     auth: AuthUser,

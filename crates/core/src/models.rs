@@ -196,6 +196,8 @@ impl Default for AntiFloodConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportConfig {
+    #[serde(default = "default_report_command")]
+    pub command: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_auto_delete_reports")]
@@ -205,10 +207,12 @@ pub struct ReportConfig {
 }
 
 fn default_auto_delete_reports() -> i64 { 3 }
+fn default_report_command() -> String { "举报".into() }
 
 impl Default for ReportConfig {
     fn default() -> Self {
         Self {
+            command: default_report_command(),
             enabled: true,
             auto_delete_threshold: default_auto_delete_reports(),
             admin_log_chat_id: None,
@@ -566,6 +570,12 @@ pub struct GroupSettings {
     #[serde(default)]
     pub block_forwards: bool,
 
+    // Group-owned levels use the current spendable points balance.
+    #[serde(default = "default_points_levels")]
+    pub points_levels: Vec<PointsLevel>,
+    #[serde(default)]
+    pub telegram_level_tags_enabled: bool,
+
     // Points & Check-in (Full Customizable Check-in Suite)
     #[serde(default = "default_true")]
     pub checkin_enabled: bool,
@@ -743,6 +753,8 @@ impl Default for GroupSettings {
             warn_mute_seconds: default_mute_secs(),
             block_links: false,
             block_forwards: false,
+            points_levels: default_points_levels(),
+            telegram_level_tags_enabled: false,
             checkin_enabled: default_true(),
             checkin_filter_auto_send: false,
             checkin_keyword: default_checkin_keyword(),
@@ -788,6 +800,72 @@ impl Default for GroupSettings {
             random_drop: RandomDropConfig::default(),
             speech_streak: SpeechStreakConfig::default(),
             chat_cost: ChatCostConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PointsLevel {
+    pub label: String,
+    pub min_points: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PointsLevelProgress {
+    pub label: String,
+    pub min_points: i64,
+    pub next_label: Option<String>,
+    pub points_to_next: i64,
+}
+
+pub fn default_points_levels() -> Vec<PointsLevel> {
+    [("社群新人", 0), ("青铜成员", 100), ("白银活跃", 300),
+        ("黄金骨干", 800), ("钻石先锋", 2000), ("传奇元老", 5000)]
+        .into_iter().map(|(label, min_points)| PointsLevel { label: label.into(), min_points }).collect()
+}
+
+impl GroupSettings {
+    pub fn validate_points_levels(&self) -> Result<(), &'static str> {
+        if self.points_levels.is_empty() || self.points_levels.len() > 30 {
+            return Err("等级数量必须为 1 至 30 个");
+        }
+        if self.points_levels[0].min_points != 0 {
+            return Err("首个等级的积分门槛必须为 0");
+        }
+        let mut previous = -1;
+        let mut labels = std::collections::HashSet::new();
+        for level in &self.points_levels {
+            if level.min_points <= previous || level.min_points > 9_007_199_254_740_991 {
+                return Err("等级积分门槛必须严格递增，且不能超过 9007199254740991");
+            }
+            let label = level.label.as_str();
+            if label.trim() != label || label.is_empty() || label.chars().count() > 16
+                || !label.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')) {
+                return Err("等级标签需为 1 至 16 个字符，仅支持文字、数字、空格、横线和下划线，且首尾不能有空格");
+            }
+            if !labels.insert(label.to_lowercase()) { return Err("等级标签不能重复"); }
+            previous = level.min_points;
+        }
+        Ok(())
+    }
+
+    pub fn point_level(&self, points: i64) -> PointsLevelProgress {
+        // Existing settings deserialize defaults. Also tolerate corrupt/empty
+        // lists on read without panicking or displaying a fabricated threshold.
+        let fallback;
+        let levels = if self.validate_points_levels().is_ok() { &self.points_levels } else {
+            fallback = default_points_levels();
+            &fallback
+        };
+        let balance = points.max(0);
+        let index = levels.iter().rposition(|level| level.min_points <= balance).unwrap_or(0);
+        let current = &levels[index];
+        let next = levels.get(index + 1);
+        PointsLevelProgress {
+            label: current.label.clone(),
+            min_points: current.min_points,
+            next_label: next.map(|level| level.label.clone()),
+            points_to_next: next.map_or(0, |level| level.min_points.saturating_sub(balance)),
         }
     }
 }
@@ -984,6 +1062,8 @@ pub struct RequiredChat {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LotteryConditions {
     #[serde(default)]
+    pub join_command: String, // Exact per-activity group enrollment command; empty disables.
+    #[serde(default)]
     pub lottery_mode: String, // basic | task | lotto | points | speech | speech_rank | invite_rank
     #[serde(default)]
     pub min_join_days: i64, // 最低入群天数
@@ -1115,4 +1195,51 @@ pub struct DashboardStats {
     pub active_lotteries: i64,
     pub pending_verifications: i64,
     pub total_users: i64,
+}
+
+#[cfg(test)]
+mod points_level_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_receive_safe_defaults_and_levels_track_current_balance() {
+        let old: GroupSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.telegram_level_tags_enabled);
+        assert!(old.validate_points_levels().is_ok());
+        assert_eq!(old.point_level(99).label, "社群新人");
+        assert_eq!(old.point_level(99).points_to_next, 1);
+        assert_eq!(old.point_level(100).label, "青铜成员");
+        assert_eq!(old.point_level(100).points_to_next, 200);
+        assert_eq!(old.point_level(99).label, "社群新人", "spending can downgrade");
+        assert_eq!(old.point_level(i64::MAX).next_label, None);
+        assert_eq!(old.point_level(i64::MAX).points_to_next, 0);
+        assert_eq!(old.point_level(-1).label, "社群新人");
+    }
+
+    #[test]
+    fn custom_levels_validate_unique_safe_labels_and_strict_thresholds() {
+        let mut settings = GroupSettings::default();
+        settings.points_levels = vec![PointsLevel { label:"起点".into(), min_points:0 },
+            PointsLevel { label:"Level 2".into(), min_points:5 }];
+        assert!(settings.validate_points_levels().is_ok());
+        assert_eq!(settings.point_level(5).label, "Level 2");
+        assert_eq!(settings.point_level(4).next_label.as_deref(), Some("Level 2"));
+        for label in ["", " ", "起点", "😀", "<b>x</b>", "a\n", "01234567890123456"] {
+            settings.points_levels[1].label = label.into();
+            assert!(settings.validate_points_levels().is_err(), "{label}");
+        }
+        settings.points_levels[1].label = "高阶".into();
+        for threshold in [-1, 0, 9_007_199_254_740_992] {
+            settings.points_levels[1].min_points = threshold;
+            assert!(settings.validate_points_levels().is_err());
+        }
+        settings.points_levels[1].min_points = 5;
+        settings.points_levels[0].min_points = 1;
+        assert!(settings.validate_points_levels().is_err());
+        settings.points_levels.clear();
+        assert!(settings.validate_points_levels().is_err());
+        assert_eq!(settings.point_level(100).label, "青铜成员");
+        settings.points_levels = (0..31).map(|n| PointsLevel { label:format!("等级{n}"), min_points:n }).collect();
+        assert!(settings.validate_points_levels().is_err());
+    }
 }

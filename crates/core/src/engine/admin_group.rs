@@ -29,9 +29,34 @@ fn bot_matches(mentioned: &str, username: &str) -> bool {
     !username.is_empty() && mentioned.eq_ignore_ascii_case(username)
 }
 
+fn points_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "加分" | "加积分" | "增加积分" => Some("addpoints"),
+        "减分" | "扣分" | "扣积分" | "减少积分" => Some("removepoints"),
+        _ => None,
+    }
+}
+
+/// Bare Chinese adjustments are accepted only as an explicit reply to a
+/// member. Ordinary discussion mentioning points must never change a balance.
+pub fn parse_group_message_command(msg: &Message, username: &str) -> ParsedGroupCommand {
+    let text = msg.text.as_deref().unwrap_or("").trim();
+    let parsed = parse_group_command(text, username);
+    if parsed != ParsedGroupCommand::NotCommand || msg.reply_to_message.is_none() {
+        return parsed;
+    }
+    let (name, args) = split_first(text);
+    match points_alias(name) {
+        Some(command) => ParsedGroupCommand::Command {
+            command: format!("/{command}"), args: args.to_string(),
+        },
+        None => ParsedGroupCommand::NotCommand,
+    }
+}
+
 fn looks_like_command(text: &str) -> bool {
     let (first, _) = split_first(text);
-    first.starts_with('/')
+    first.starts_with('/') || points_alias(first).is_some()
         || matches!(
             first,
             "加积分"
@@ -68,6 +93,7 @@ fn looks_like_command(text: &str) -> bool {
                 | "panel"
                 | "checkin"
                 | "my"
+                | "level"
                 | "top"
                 | "shop"
                 | "report"
@@ -105,12 +131,12 @@ pub fn parse_group_command(text: &str, username: &str) -> ParsedGroupCommand {
     };
     let mut pieces = without_slash.split('@');
     let name = pieces.next().unwrap_or("");
-    if !mentioned_prefix && !name.is_ascii() {
+    if !mentioned_prefix && !name.is_ascii() && points_alias(name).is_none() {
         return ParsedGroupCommand::NotCommand;
     }
     let normalized = match name {
-        "加积分" | "增加积分" => "addpoints".to_string(),
-        "扣积分" | "减少积分" => "removepoints".to_string(),
+        "加分" | "加积分" | "增加积分" => "addpoints".to_string(),
+        "减分" | "扣分" | "扣积分" | "减少积分" => "removepoints".to_string(),
         "封禁" => "ban".to_string(),
         "解封" => "unban".to_string(),
         "禁言" => "mute".to_string(),
@@ -192,7 +218,7 @@ fn parse_adjustment(msg: &Message, command: &str, args: &str) -> Result<Adjustme
 }
 
 async fn reply(tg: &TelegramClient, group: &GroupRecord, msg: &Message, text: &str) {
-    let _ = tg
+    if let Err(error) = tg
         .send_message(
             group.tg_chat_id,
             text,
@@ -201,7 +227,10 @@ async fn reply(tg: &TelegramClient, group: &GroupRecord, msg: &Message, text: &s
             Some(msg.message_id),
             msg.message_thread_id,
         )
-        .await;
+        .await {
+        tracing::warn!(group_id = %group.id, message_id = msg.message_id, error = %error,
+            "Failed to deliver administrator points response");
+    }
 }
 
 /// Handles only point-adjustment commands; every attempt checks the sender's
@@ -252,7 +281,7 @@ pub async fn handle_admin_points(
     let adjustment = match parse_adjustment(msg, command, args) {
         Ok(adjustment) => adjustment,
         Err(reason) => {
-            reply(tg, group, msg, &format!("ℹ️ {reason}\n用法：回复群友消息发送 /addpoints 50，或发送 /addpoints 用户ID 50；扣分使用 /removepoints。" )).await;
+            reply(tg, group, msg, &format!("ℹ️ {reason}\n回复群友消息发送：加积分 50 或 扣积分 20。\n也支持 /addpoints 50、/removepoints 20；不回复时使用 /addpoints 用户ID 50。\n多机器人群请指定：/addpoints@机器人用户名 50。" )).await;
             return Ok(true);
         }
     };
@@ -405,7 +434,7 @@ mod tests {
         );
         assert_eq!(
             parse_group_command("/加积分 50", "MyBot"),
-            ParsedGroupCommand::NotCommand
+            ParsedGroupCommand::Command { command: "/addpoints".into(), args: "50".into() }
         );
         assert_eq!(
             parse_group_command("@someone 你好", "MyBot"),
@@ -458,5 +487,24 @@ mod tests {
         let mut cross_group = message(true);
         cross_group.reply_to_message.as_mut().unwrap().chat.id = -200;
         assert!(parse_adjustment(&cross_group, "/addpoints", "10").is_err());
+    }
+
+    #[test]
+    fn chinese_point_aliases_require_a_reply_and_respect_addressing() {
+        for (alias, expected) in [("加分", "/addpoints"), ("加积分", "/addpoints"),
+            ("增加积分", "/addpoints"), ("减分", "/removepoints"),
+            ("扣分", "/removepoints"), ("扣积分", "/removepoints"), ("减少积分", "/removepoints")] {
+            let mut msg = message(true);
+            msg.text = Some(format!("{alias} 20 活动奖励"));
+            assert_eq!(parse_group_message_command(&msg, "MyBot"), ParsedGroupCommand::Command {
+                command: expected.into(), args: "20 活动奖励".into() });
+            msg.reply_to_message = None;
+            assert_eq!(parse_group_message_command(&msg, "MyBot"), ParsedGroupCommand::NotCommand);
+            assert_eq!(parse_group_command(&format!("@OtherBot {alias} 20"), "MyBot"), ParsedGroupCommand::OtherBot);
+            assert_eq!(parse_group_command(&format!("/{alias}@OtherBot 20"), "MyBot"), ParsedGroupCommand::OtherBot);
+        }
+        let mut msg = message(true);
+        msg.text = Some("今天加积分 20".into());
+        assert_eq!(parse_group_message_command(&msg, "MyBot"), ParsedGroupCommand::NotCommand);
     }
 }
