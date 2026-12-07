@@ -764,22 +764,31 @@ impl StorageRepo for D1Storage {
     }
 
     async fn list_bot_groups_page(&self, bot_id: &str, offset: i64, limit: i64) -> AppResult<Vec<GroupRecord>> {
-        let rows = d1_all!(self, "SELECT * FROM groups WHERE bot_id=? AND is_active=1 ORDER BY id ASC LIMIT ? OFFSET ?",
+        let rows = d1_all!(self, "SELECT * FROM groups WHERE bot_id=? AND is_active=1 AND COALESCE(json_extract(settings_json,'$.removed_from_management'),0)=0 ORDER BY id ASC LIMIT ? OFFSET ?",
             vec![Self::jv_str(bot_id), Self::jv_i64(limit.clamp(1, 21)), Self::jv_i64(offset.max(0))], GroupRow)?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn set_channel_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool> {
+        let result = d1_exec!(self, "UPDATE groups SET settings_json=json_set(settings_json,'$.removed_from_management',json(?)), updated_at=? WHERE id=? AND bot_id=? AND chat_type='channel'",
+            vec![Self::jv_str(if removed { "true" } else { "false" }), Self::jv_i64(chrono::Utc::now().timestamp()), Self::jv_str(group_id), Self::jv_str(bot_id)])?;
+        Ok(result.meta().map_err(d1_err)?.and_then(|m| m.changes).unwrap_or(0) == 1)
+    }
+
     async fn update_group_settings(&self, group_id: &str, settings: &GroupSettings) -> AppResult<()> {
         let settings_json = serde_json::to_string(settings).unwrap_or_else(|_| "{}".into());
-        d1_exec!(
+        let result = d1_exec!(
             self,
-            "UPDATE groups SET settings_json = ?, updated_at = ? WHERE id = ?",
+            "UPDATE groups SET settings_json = ?, updated_at = ? WHERE id = ? AND COALESCE(json_extract(settings_json,'$.removed_from_management'),0)=0",
             vec![
                 Self::jv_str(&settings_json),
                 Self::jv_i64(chrono::Utc::now().timestamp()),
                 Self::jv_str(group_id),
             ]
         )?;
+        if result.meta().map_err(d1_err)?.and_then(|m| m.changes).unwrap_or(0) == 0 {
+            return Err(AppError::Conflict("群组已移除或不存在".into()));
+        }
         Ok(())
     }
 
@@ -1521,9 +1530,10 @@ impl StorageRepo for D1Storage {
 
     async fn create_lottery(&self, l: &Lottery) -> AppResult<()> {
         let cond_json = serde_json::to_string(&l.conditions).unwrap_or_else(|_| "{}".into());
-        d1_exec!(
+        let command = teleops_core::engine::lottery::normalize_join_command(&l.conditions.join_command)?;
+        let result = d1_exec!(
             self,
-            "INSERT INTO lotteries (id, bot_id, group_id, tg_chat_id, tg_message_id, title, description, prize, winner_count, cost_points, min_points, draw_type, draw_at, max_participants, conditions_json, status, created_by, created_at, drawn_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO lotteries (id, bot_id, group_id, tg_chat_id, tg_message_id, title, description, prize, winner_count, cost_points, min_points, draw_type, draw_at, max_participants, conditions_json, status, created_by, created_at, drawn_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ? <> 'active' OR ? = '' OR NOT EXISTS (SELECT 1 FROM lotteries WHERE group_id=? AND status='active' AND CASE WHEN substr(trim(COALESCE(json_extract(conditions_json,'$.join_command'),'')),1,1)='/' THEN lower(trim(json_extract(conditions_json,'$.join_command'))) ELSE trim(COALESCE(json_extract(conditions_json,'$.join_command'),'')) END=?)",
             vec![
                 Self::jv_str(&l.id),
                 Self::jv_str(&l.bot_id),
@@ -1544,8 +1554,12 @@ impl StorageRepo for D1Storage {
                 Self::jv_str(&l.created_by),
                 Self::jv_i64(l.created_at),
                 Self::jv_opt_i64(l.drawn_at),
+                Self::jv_str(&l.status), Self::jv_str(&command), Self::jv_str(&l.group_id), Self::jv_str(&command),
             ]
         )?;
+        if result.meta().map_err(d1_err)?.and_then(|m| m.changes).unwrap_or(0) == 0 {
+            return Err(AppError::Conflict("本群已有进行中的抽奖使用该口令".into()));
+        }
         Ok(())
     }
 
@@ -1602,14 +1616,12 @@ impl StorageRepo for D1Storage {
     }
 
     async fn update_lottery(&self, l: &Lottery) -> AppResult<()> {
-        let cond_json = serde_json::to_string(&l.conditions).unwrap_or_else(|_| "{}".into());
         d1_exec!(
             self,
-            "UPDATE lotteries SET tg_message_id=?, winner_count=?, conditions_json=?, status=?, drawn_at=? WHERE id=?",
+            "UPDATE lotteries SET tg_message_id=?, winner_count=?, status=?, drawn_at=? WHERE id=?",
             vec![
                 Self::jv_i64(l.tg_message_id),
                 Self::jv_i64(l.winner_count),
-                Self::jv_str(&cond_json),
                 Self::jv_str(&l.status),
                 Self::jv_opt_i64(l.drawn_at),
                 Self::jv_str(&l.id),
@@ -1649,7 +1661,8 @@ impl StorageRepo for D1Storage {
     }
 
     async fn set_lottery_join_command(&self, id: &str, command: &str) -> AppResult<bool> {
-        let res=d1_exec!(self, "UPDATE lotteries SET conditions_json=json_set(conditions_json,'$.join_command',?) WHERE id=? AND status='active'", vec![Self::jv_str(command),Self::jv_str(id)])?;
+        let command = teleops_core::engine::lottery::normalize_join_command(command)?;
+        let res=d1_exec!(self, "UPDATE lotteries SET conditions_json=json_set(conditions_json,'$.join_command',?) WHERE id=? AND status='active' AND (?='' OR NOT EXISTS (SELECT 1 FROM lotteries other WHERE other.group_id=lotteries.group_id AND other.id<>lotteries.id AND other.status='active' AND CASE WHEN substr(trim(COALESCE(json_extract(other.conditions_json,'$.join_command'),'')),1,1)='/' THEN lower(trim(json_extract(other.conditions_json,'$.join_command'))) ELSE trim(COALESCE(json_extract(other.conditions_json,'$.join_command'),'')) END=?))", vec![Self::jv_str(&command),Self::jv_str(id),Self::jv_str(&command),Self::jv_str(&command)])?;
         Ok(res.meta().ok().flatten().and_then(|m|m.changes).unwrap_or(0)>0)
     }
 

@@ -528,6 +528,9 @@ impl Default for GroupLotteryConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupSettings {
+    /// A channel removed from the management interface; history is retained.
+    #[serde(default)]
+    pub removed_from_management: bool,
     // Verification
     #[serde(default = "default_true")]
     pub verify_enabled: bool,
@@ -734,6 +737,7 @@ fn default_referral_points() -> i64 { 30 }
 impl Default for GroupSettings {
     fn default() -> Self {
         Self {
+            removed_from_management: false,
             verify_enabled: default_true(),
             verify_mode: default_verify_mode(),
             verify_timeout_secs: default_verify_timeout(),
@@ -1063,6 +1067,9 @@ pub struct RequiredChat {
 pub struct LotteryConditions {
     #[serde(default)]
     pub join_command: String, // Exact per-activity group enrollment command; empty disables.
+    /// Optional per-activity announcement template; empty uses the group template.
+    #[serde(default)]
+    pub announcement_template: String,
     #[serde(default)]
     pub lottery_mode: String, // basic | task | lotto | points | speech | speech_rank | invite_rank
     #[serde(default)]

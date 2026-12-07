@@ -19,10 +19,11 @@ export const useGroupStore = defineStore('group', {
         // An older request may finish after a deletion-triggered refresh.
         if (version !== this.loadVersion) return
         this.groups = res.groups || []
-        if (this.groups.length > 0) {
-          const exists = this.groups.some((g) => g.id === this.currentGroupId)
+        const selectableGroups = this.groups.filter((g) => g.chat_type !== 'channel')
+        if (selectableGroups.length > 0) {
+          const exists = selectableGroups.some((g) => g.id === this.currentGroupId)
           if (!this.currentGroupId || !exists) {
-            await this.selectGroup(this.groups[0].id)
+            await this.selectGroup(selectableGroups[0].id)
           } else if (!this.currentGroup || this.currentGroup.id !== this.currentGroupId) {
             await this.selectGroup(this.currentGroupId)
           }

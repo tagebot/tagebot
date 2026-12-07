@@ -14,6 +14,8 @@ COPY migrations ./migrations
 COPY migrations-postgres ./migrations-postgres
 COPY crates/core ./crates/core
 COPY crates/server-docker ./crates/server-docker
+ARG TELEOPS_BUILD_VERSION=0.1.1
+ENV TELEOPS_BUILD_VERSION=${TELEOPS_BUILD_VERSION}
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
     cargo test --locked --lib --package teleops-core && \

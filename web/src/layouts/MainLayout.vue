@@ -7,12 +7,14 @@ import {
 } from 'naive-ui'
 import { useAuthStore } from '../stores/auth'
 import { useGroupStore } from '../stores/group'
+import { apiFetch } from '../api/client'
 
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const groupStore = useGroupStore()
 const message = useMessage()
+const appVersion = ref('')
 
 // 菜单默认全部收起
 const expandedKeys = ref<string[]>([])
@@ -33,6 +35,7 @@ function refreshVisibleGroups() {
   }
 }
 onMounted(async () => {
+  apiFetch('/api/health').then(info => { appVersion.value = info.version || '' }).catch(() => {})
   groupRefreshTimer = setInterval(refreshVisibleGroups, 30_000)
   document.addEventListener('visibilitychange', refreshVisibleGroups)
   await auth.fetchMe()
@@ -81,6 +84,7 @@ const menuOptions = computed(() => {
       key: 'grp-members',
       children: [
         { label: '📇 群成员档案库', key: '/members/list' },
+        { label: '🏷️ 群友标签级别管理', key: '/points/levels' },
         { label: '📅 每日签到系统 (21项)', key: '/engagement/checkin' },
         { label: '🔥 火花·宝箱·发言扣费', key: '/engagement/interactive' },
         { label: '📖 群管与成员指令表', key: '/commands-guide' },
@@ -91,7 +95,6 @@ const menuOptions = computed(() => {
       key: 'grp-points',
       children: [
         { label: '⚙️ 积分与晒单规则', key: '/points/rules' },
-        { label: '🏅 群友积分等级', key: '/points/levels' },
         { label: '📜 积分流水账本', key: '/points/ledger' },
         { label: '🔄 群友积分继承', key: '/points/inherit' },
         { label: '🧧 群内积分红包', key: '/points/red-packets' },
@@ -211,14 +214,15 @@ watch(
             class="group-picker__select"
             size="small"
             :loading="groupStore.loading"
-            :placeholder="groupStore.loading ? '正在加载群组…' : groupStore.groups.length ? '请选择群组' : '暂无群组（先拉机器人进群）'"
-            :options="groupStore.groups.map(g => ({ label: `${g.title} (${g.tg_chat_id})`, value: g.id }))"
+            :placeholder="groupStore.loading ? '正在加载群组…' : groupStore.groups.some(g => g.chat_type !== 'channel') ? '请选择群组' : '暂无群组（先拉机器人进群）'"
+            :options="groupStore.groups.filter(g => g.chat_type !== 'channel').map(g => ({ label: `${g.title} (${g.tg_chat_id})`, value: g.id }))"
             @update:value="handleGroupChange"
           />
           <NButton size="tiny" secondary :loading="groupStore.loading" @click="refreshGroups">刷新群列表</NButton>
         </div>
 
         <NSpace align="center" class="header-actions">
+          <NTag v-if="appVersion" size="small" round>系统版本 v{{ appVersion }}</NTag>
           <NTag v-if="auth.user" :type="auth.isSuperAdmin ? 'warning' : 'info'" size="small" round>
             {{ auth.user.username }} · {{ auth.isSuperAdmin ? '👑 超级管理员' : '🤖 机器人管理员' }}
           </NTag>

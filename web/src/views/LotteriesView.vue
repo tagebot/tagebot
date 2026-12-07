@@ -12,6 +12,8 @@ const groups = ref<any[]>([])
 const lotteries = ref<any[]>([])
 const showCreate = ref(false)
 const creating = ref(false)
+const previewing = ref(false)
+const previewAdminId = ref('')
 const showEntries = ref(false)
 const entries = ref<any[]>([])
 const commandModal = ref({ show: false, id: '', title: '', command: '', cost_points: 0 })
@@ -37,6 +39,7 @@ const form = ref({
   draw_minutes: 60,
   conditions: {
     join_command: '',
+    announcement_template: '',
     lottery_mode: 'basic',
     min_join_days: 0,
     min_messages: 0,
@@ -55,7 +58,7 @@ const form = ref({
 async function loadAll() {
   try {
     const [gRes, lRes] = await Promise.all([apiFetch('/api/groups'), apiFetch('/api/lotteries')])
-    groups.value = gRes.groups || []
+    groups.value = (gRes.groups || []).filter((g: any) => g.chat_type !== 'channel' && g.is_active)
     lotteries.value = lRes.lotteries || []
     if (groups.value.length > 0 && !form.value.group_id) {
       form.value.group_id = groups.value[0].id
@@ -87,12 +90,7 @@ function removeRequiredChat(idx: number) {
   form.value.conditions.required_chats.splice(idx, 1)
 }
 
-async function createLottery() {
-  if (creating.value) return
-  const commandError = lotteryCommandError(form.value.conditions.join_command)
-  if (commandError) { message.error(commandError); return }
-  creating.value = true
-  try {
+function lotteryPayload() {
     const validPrizes = form.value.prizes.filter((p) => p.name.trim())
     const validChats = form.value.conditions.required_chats
       .filter((c) => c.chat_id !== null && c.chat_id !== 0)
@@ -114,6 +112,7 @@ async function createLottery() {
       draw_type: form.value.draw_type,
       conditions: {
         join_command: normalizeLotteryCommand(form.value.conditions.join_command),
+        announcement_template: form.value.conditions.announcement_template,
         lottery_mode: form.value.conditions.lottery_mode,
         min_join_days: form.value.conditions.min_join_days,
         min_messages: form.value.conditions.min_messages,
@@ -133,10 +132,33 @@ async function createLottery() {
     } else if (form.value.draw_type === 'time') {
       payload.draw_at = Math.floor(Date.now() / 1000) + form.value.draw_minutes * 60
     }
+    return payload
+}
 
+async function previewLottery() {
+  if (previewing.value) return
+  const commandError = lotteryCommandError(form.value.conditions.join_command)
+  if (commandError) { message.error(commandError); return }
+  if (!/^\d+$/.test(previewAdminId.value.trim())) { message.error('请输入群管理员的 Telegram 数字用户 ID'); return }
+  previewing.value = true
+  try {
+    await apiFetch('/api/lotteries/preview', {
+      method: 'POST', body: JSON.stringify({ ...lotteryPayload(), admin_tg_user_id: previewAdminId.value.trim() }),
+    })
+    message.success('预览已发送，请到机器人私聊查看')
+  } catch (e: any) { message.error(e.message || '发送预览失败') }
+  finally { previewing.value = false }
+}
+
+async function createLottery() {
+  if (creating.value) return
+  const commandError = lotteryCommandError(form.value.conditions.join_command)
+  if (commandError) { message.error(commandError); return }
+  creating.value = true
+  try {
     const result = await apiFetch('/api/lotteries', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(lotteryPayload()),
     })
     message.success('抽奖活动已创建，可在活动中继续追加奖品。')
     if (result.warning) message.warning(result.warning)
@@ -400,6 +422,9 @@ async function viewEntries(id: string) {
           <NFormItem label="最低发言数">
             <NInputNumber v-model:value="form.conditions.min_messages" :min="0" />
           </NFormItem>
+          <NFormItem label="连续发言天数（需启用发言火花）">
+            <NInputNumber v-model:value="form.conditions.min_continuous_speech" :min="0" />
+          </NFormItem>
           <NFormItem label="最低签到次数">
             <NInputNumber v-model:value="form.conditions.min_checkins" :min="0" />
           </NFormItem>
@@ -433,7 +458,17 @@ async function viewEntries(id: string) {
           <NButton size="small" dashed block @click="addRequiredChat">+ 添加必须关注的频道/群组</NButton>
         </div>
 
-        <NButton type="primary" block size="large" :loading="creating" :disabled="creating" @click="createLottery">创建并发送到群组</NButton>
+        <NDivider title-placement="left">📝 活动消息与私聊预览</NDivider>
+        <NFormItem label="本活动消息模板（可选）">
+          <NInput v-model:value="form.conditions.announcement_template" type="textarea" :rows="5" maxlength="3000" show-count placeholder="留空使用群组默认模板；支持 Telegram HTML 格式" />
+        </NFormItem>
+        <p class="mb-4 text-xs text-slate-500">可用变量：{title}、{desc}、{prizeList}、{conditions}、{drawRule}、{participants}、{sponsor}。报名指令说明会自动附加。</p>
+        <NFormItem label="接收预览的群管理员 Telegram 数字 ID">
+          <NInput v-model:value="previewAdminId" placeholder="例如 123456789" />
+        </NFormItem>
+        <p class="mb-3 text-xs text-slate-500">管理员需先私聊该机器人并发送 /start。预览不会创建活动或扣分，可反复修改后重发。</p>
+        <NButton block class="mb-3" :loading="previewing" :disabled="previewing || creating" @click="previewLottery">发送预览到管理员私聊</NButton>
+        <NButton type="primary" block size="large" :loading="creating" :disabled="creating || previewing" @click="createLottery">创建并发送到群组</NButton>
       </NForm>
     </NModal>
 

@@ -278,6 +278,36 @@ pub async fn handle_admin_points(
             return Ok(true);
         }
     }
+    execute_points_adjustment(state, bot, group, tg, msg, command, args,
+        &format!("Telegram 管理员 {}", sender.id)).await
+}
+
+/// Telegram identifies an anonymous administrator by the supergroup itself,
+/// without identifying which administrator sent the message. The caller must
+/// authenticate the webhook; never attribute the operation to the fake user.
+pub async fn handle_anonymous_points(
+    state: &AppState, bot: &BotRecord, group: &GroupRecord, tg: &TelegramClient,
+    msg: &Message, command: &str, args: &str,
+) -> AppResult<bool> {
+    if !matches!(command, "/addpoints" | "/removepoints") { return Ok(false); }
+    if !is_anonymous_group_admin_message(msg) || msg.chat.id != group.tg_chat_id
+        || group.bot_id != bot.id || !group.is_active {
+        return Err(AppError::Forbidden("无法确认匿名群管理员身份".into()));
+    }
+    execute_points_adjustment(state, bot, group, tg, msg, command, args, "Telegram 匿名管理员（群身份，无法识别个人）").await
+}
+
+pub fn is_anonymous_group_admin_message(msg: &Message) -> bool {
+    msg.chat.chat_type == "supergroup"
+        && msg.sender_chat.as_ref().is_some_and(|chat| chat.id == msg.chat.id && chat.chat_type == "supergroup")
+        && !msg.is_automatic_forward && msg.via_bot.is_none()
+        && msg.forward_origin.is_none() && msg.forward_from.is_none() && msg.forward_from_chat.is_none()
+}
+
+async fn execute_points_adjustment(
+    state: &AppState, bot: &BotRecord, group: &GroupRecord, tg: &TelegramClient,
+    msg: &Message, command: &str, args: &str, actor: &str,
+) -> AppResult<bool> {
     let adjustment = match parse_adjustment(msg, command, args) {
         Ok(adjustment) => adjustment,
         Err(reason) => {
@@ -326,7 +356,7 @@ pub async fn handle_admin_points(
         delta: adjustment.delta,
         balance_after: 0,
         source: "admin_group_adjust".into(),
-        remark: format!("Telegram 管理员 {}；{}", sender.id, adjustment.reason),
+        remark: format!("{}；{}", actor, adjustment.reason),
         created_at: Utc::now().timestamp(),
     };
     match state.storage.atomic_adjust_points(&ledger).await {

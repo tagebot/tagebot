@@ -16,12 +16,17 @@ use axum::{
 };
 use serde_json::json;
 
+/// The image embeds its CI build version; local builds use the first version.
+pub fn application_version() -> &'static str {
+    option_env!("TELEOPS_BUILD_VERSION").unwrap_or("0.1.1")
+}
+
 pub fn build_api_router(state: AppState) -> Router {
     Router::new()
         // Health check
         .route(
             "/api/health",
-            get(|| async { Json(json!({ "ok": true, "service": "teleops", "version": "0.1.0" })) }),
+            get(|| async { Json(json!({ "ok": true, "service": "teleops", "version": application_version() })) }),
         )
         // Telegram Webhook
         .route("/api/webhook/:bot_id", post(webhook::telegram_webhook))
@@ -54,6 +59,9 @@ pub fn build_api_router(state: AppState) -> Router {
             "/api/groups/:id/settings",
             put(groups::update_group_settings),
         )
+        .route("/api/groups/:id/channel", get(groups::get_channel).delete(groups::remove_channel))
+        .route("/api/groups/:id/channel/title", put(groups::update_channel_title))
+        .route("/api/groups/:id/channel/description", put(groups::update_channel_description))
         .route("/api/groups/:id/force-sub/check", post(groups::check_force_sub_target))
         .route(
             "/api/groups/:id/filters",
@@ -98,6 +106,7 @@ pub fn build_api_router(state: AppState) -> Router {
             "/api/lotteries",
             get(lotteries::list_lotteries).post(lotteries::create_lottery),
         )
+        .route("/api/lotteries/preview", post(lotteries::preview_lottery))
         .route(
             "/api/lotteries/:id/prizes",
             post(lotteries::add_prize),

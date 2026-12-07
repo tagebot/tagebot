@@ -22,7 +22,7 @@ test('lottery editor creates, edits and disables per-activity participation comm
   const records = [{ id: 'active', title: '周年庆', status: 'active', cost_points: 20, conditions: { join_command: '周年报名' } }, { id: 'finished', title: '历史活动', status: 'drawn', conditions: {} }]
   const writes = []
   globalThis.__botUiTestApi = async (url, options) => {
-    if (!options) return url === '/api/groups' ? { groups: [{ id: 'group', title: '测试群' }] } : { lotteries: records }
+    if (!options) return url === '/api/groups' ? { groups: [{ id: 'group', title: '测试群', chat_type: 'supergroup', is_active: true }] } : { lotteries: records }
     const body = JSON.parse(options.body)
     writes.push({ url, method: options.method, body })
     if (options.method === 'PUT') records[0].conditions.join_command = body.join_command
@@ -73,12 +73,22 @@ test('lottery editor creates, edits and disables per-activity participation comm
     button('+ 新建抽奖活动').click()
     await flush()
     input('例如：参加周年庆 或 /join_event', '参加新活动')
+    input('留空使用群组默认模板；支持 Telegram HTML 格式', '<b>{title}</b> {conditions}')
+    input('例如 123456789', '123456789')
+    await nextTick()
+    button('发送预览到管理员私聊').click()
+    await flush()
+    assert.equal(writes[2].url, '/api/lotteries/preview')
+    assert.equal(writes[2].body.group_id, 'group')
+    assert.equal(writes[2].body.admin_tg_user_id, '123456789')
+    assert.equal(writes[2].body.conditions.announcement_template, '<b>{title}</b> {conditions}')
     await nextTick()
     button('创建并发送到群组').click()
     await flush()
-    assert.equal(writes[2].url, '/api/lotteries')
-    assert.equal(writes[2].body.conditions.join_command, '参加新活动')
-    assert.equal(writes[2].body.conditions.recheck_on_draw, true)
+    assert.equal(writes[3].url, '/api/lotteries')
+    assert.equal(writes[3].body.conditions.join_command, '参加新活动')
+    assert.equal(writes[3].body.conditions.announcement_template, writes[2].body.conditions.announcement_template)
+    assert.equal(writes[3].body.conditions.recheck_on_draw, true)
   } finally {
     app?.unmount()
     await fs.unlink(tempUtil).catch(() => {})

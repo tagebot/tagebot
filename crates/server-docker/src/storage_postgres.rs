@@ -498,10 +498,17 @@ impl StorageRepo for PostgresStorage {
         offset: i64,
         limit: i64,
     ) -> AppResult<Vec<GroupRecord>> {
-        let rows = sqlx::query("SELECT * FROM groups WHERE bot_id=$1 AND is_active=1 ORDER BY id ASC LIMIT $2 OFFSET $3")
+        let rows = sqlx::query("SELECT * FROM groups WHERE bot_id=$1 AND is_active=1 AND COALESCE((settings_json::jsonb->>'removed_from_management')::boolean,false)=false ORDER BY id ASC LIMIT $2 OFFSET $3")
             .bind(bot_id).bind(limit.clamp(1, 21)).bind(offset.max(0))
             .fetch_all(&self.pool).await.map_err(map_err)?;
         Ok(rows.iter().map(row_to_group).collect())
+    }
+
+    async fn set_channel_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool> {
+        let result = sqlx::query("UPDATE groups SET settings_json=jsonb_set(settings_json::jsonb,'{removed_from_management}',$1::jsonb,true)::text, updated_at=$2 WHERE id=$3 AND bot_id=$4 AND chat_type='channel'")
+            .bind(if removed { "true" } else { "false" }).bind(chrono::Utc::now().timestamp())
+            .bind(group_id).bind(bot_id).execute(&self.pool).await.map_err(map_err)?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn update_group_settings(
@@ -510,13 +517,14 @@ impl StorageRepo for PostgresStorage {
         settings: &GroupSettings,
     ) -> AppResult<()> {
         let settings_json = serde_json::to_string(settings).unwrap_or_else(|_| "{}".into());
-        sqlx::query("UPDATE groups SET settings_json = $1, updated_at = $2 WHERE id = $3")
+        let result = sqlx::query("UPDATE groups SET settings_json = $1, updated_at = $2 WHERE id = $3 AND COALESCE((settings_json::jsonb->>'removed_from_management')::boolean,false)=false")
             .bind(settings_json)
             .bind(chrono::Utc::now().timestamp())
             .bind(group_id)
             .execute(&self.pool)
             .await
             .map_err(map_err)?;
+        if result.rows_affected() == 0 { return Err(AppError::Conflict("群组已移除或不存在".into())); }
         Ok(())
     }
 
@@ -2029,9 +2037,14 @@ impl StorageRepo for PostgresStorage {
 
     async fn create_lottery(&self, l: &Lottery) -> AppResult<()> {
         let cond_json = serde_json::to_string(&l.conditions).unwrap_or_else(|_| "{}".into());
-        sqlx::query(
+        let command = teleops_core::engine::lottery::normalize_join_command(&l.conditions.join_command)?;
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(format!("teleops-lottery-command:{}", l.group_id)).execute(&mut *tx).await.map_err(map_err)?;
+        let result = sqlx::query(
             "INSERT INTO lotteries (id, bot_id, group_id, tg_chat_id, tg_message_id, title, description, prize, winner_count, cost_points, min_points, draw_type, draw_at, max_participants, conditions_json, status, created_by, created_at, drawn_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
+             WHERE $16 <> 'active' OR $20 = '' OR NOT EXISTS (SELECT 1 FROM lotteries WHERE group_id=$3 AND status='active' AND CASE WHEN left(trim(COALESCE(conditions_json::jsonb->>'join_command','')),1)='/' THEN lower(trim(conditions_json::jsonb->>'join_command')) ELSE trim(COALESCE(conditions_json::jsonb->>'join_command','')) END = $20)",
         )
         .bind(&l.id)
         .bind(&l.bot_id)
@@ -2052,9 +2065,12 @@ impl StorageRepo for PostgresStorage {
         .bind(&l.created_by)
         .bind(l.created_at)
         .bind(l.drawn_at)
-        .execute(&self.pool)
+        .bind(&command)
+        .execute(&mut *tx)
         .await
         .map_err(map_err)?;
+        if result.rows_affected() == 0 { return Err(AppError::Conflict("本群已有进行中的抽奖使用该口令".into())); }
+        tx.commit().await.map_err(map_err)?;
         Ok(())
     }
 
@@ -2120,11 +2136,9 @@ impl StorageRepo for PostgresStorage {
     }
 
     async fn update_lottery(&self, l: &Lottery) -> AppResult<()> {
-        let cond_json = serde_json::to_string(&l.conditions).unwrap_or_else(|_| "{}".into());
-        sqlx::query("UPDATE lotteries SET tg_message_id=$1, winner_count=$2, conditions_json=$3, status=$4, drawn_at=$5 WHERE id=$6")
+        sqlx::query("UPDATE lotteries SET tg_message_id=$1, winner_count=$2, status=$3, drawn_at=$4 WHERE id=$5")
             .bind(l.tg_message_id)
             .bind(l.winner_count)
-            .bind(cond_json)
             .bind(&l.status)
             .bind(l.drawn_at)
             .bind(&l.id)
@@ -2215,7 +2229,17 @@ impl StorageRepo for PostgresStorage {
     }
 
     async fn set_lottery_join_command(&self, id: &str, command: &str) -> AppResult<bool> {
-        Ok(sqlx::query("UPDATE lotteries SET conditions_json=jsonb_set(conditions_json::jsonb,'{join_command}',to_jsonb($1::text))::text WHERE id=$2 AND status='active'").bind(command).bind(id).execute(&self.pool).await.map_err(map_err)?.rows_affected()>0)
+        let command = teleops_core::engine::lottery::normalize_join_command(command)?;
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        let group_id: Option<String> = sqlx::query_scalar("SELECT group_id FROM lotteries WHERE id=$1")
+            .bind(id).fetch_optional(&mut *tx).await.map_err(map_err)?;
+        let Some(group_id) = group_id else { return Ok(false); };
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(format!("teleops-lottery-command:{group_id}")).execute(&mut *tx).await.map_err(map_err)?;
+        let result = sqlx::query("UPDATE lotteries SET conditions_json=jsonb_set(conditions_json::jsonb,'{join_command}',to_jsonb($1::text))::text WHERE id=$2 AND status='active' AND ($1='' OR NOT EXISTS (SELECT 1 FROM lotteries other WHERE other.group_id=lotteries.group_id AND other.id<>lotteries.id AND other.status='active' AND CASE WHEN left(trim(COALESCE(other.conditions_json::jsonb->>'join_command','')),1)='/' THEN lower(trim(other.conditions_json::jsonb->>'join_command')) ELSE trim(COALESCE(other.conditions_json::jsonb->>'join_command','')) END=$1))")
+            .bind(&command).bind(id).execute(&mut *tx).await.map_err(map_err)?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(result.rows_affected()>0)
     }
 
     async fn add_lottery_entry(&self, e: &LotteryEntry) -> AppResult<bool> {

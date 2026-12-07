@@ -35,8 +35,8 @@ pub async fn sync_group(
         return Err(AppError::Conflict("机器人身份与保存的资料不一致，请检查 Token".into()));
     }
     let chat = tg.get_chat(chat_id).await?;
-    if chat.id != chat_id || !matches!(chat.chat_type.as_str(), "group" | "supergroup") {
-        return Err(AppError::BadRequest("该 ID 不是此机器人可访问的群组".into()));
+    if chat.id != chat_id || !matches!(chat.chat_type.as_str(), "group" | "supergroup" | "channel") {
+        return Err(AppError::BadRequest("该 ID 不是此机器人可访问的群组或频道".into()));
     }
     let membership = tg.get_chat_member(chat_id, me.id).await?;
     let present = matches!(membership.status.as_str(), "creator" | "administrator" | "member")
@@ -44,7 +44,13 @@ pub async fn sync_group(
     if membership.user.id != me.id || !present {
         return Err(AppError::Forbidden("机器人不在该群组中，无法同步".into()));
     }
-    let group = sync_group_membership(&state, &bot, &chat, true).await?
+    let mut group = sync_group_membership(&state, &bot, &chat, true).await?
         .ok_or_else(|| AppError::Storage("同步群组后无法读取记录".into()))?;
+    if group.chat_type == "channel" && group.settings.removed_from_management {
+        if !state.storage.set_channel_removed(&bot.id, &group.id, false).await? {
+            return Err(AppError::Conflict("频道状态已变化，请重试".into()));
+        }
+        group.settings.removed_from_management = false;
+    }
     Ok(Json(json!({"ok": true, "group": group})))
 }

@@ -31,6 +31,8 @@ mod lottery_join_tests;
 mod report_engine_tests;
 #[cfg(test)]
 mod force_sub_tests;
+#[cfg(test)]
+mod requested_features_tests;
 
 use crate::http_reqwest::ReqwestHttpClient;
 use crate::storage_sqlite::SqliteStorage;

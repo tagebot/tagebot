@@ -45,7 +45,7 @@ async function save() {
 
 <template>
   <div class="space-y-4">
-    <h1 class="text-2xl font-bold text-slate-900">🏅 群友积分等级</h1>
+    <h1 class="text-2xl font-bold text-slate-900">🏷️ 群友标签级别管理</h1>
     <NoGroupSelected v-if="!groupStore.currentGroup" />
     <template v-else>
       <NCard title="等级标签与积分门槛" class="rounded-xl shadow-sm">

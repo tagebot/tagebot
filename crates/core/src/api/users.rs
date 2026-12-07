@@ -17,7 +17,9 @@ pub async fn dashboard_stats(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> AppResult<Json<Value>> {
-    let stats = state.storage.get_dashboard_stats(auth.owner_scope()).await?;
+    let mut stats = state.storage.get_dashboard_stats(auth.owner_scope()).await?;
+    stats.total_groups = state.storage.list_groups(None, auth.owner_scope()).await?
+        .iter().filter(|g| !g.settings.removed_from_management).count() as i64;
     Ok(Json(json!({ "ok": true, "stats": stats })))
 }
 

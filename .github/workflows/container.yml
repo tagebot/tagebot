@@ -82,6 +82,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      # Workflow run 9 is the first versioned build (v0.1.1). GitHub's run
+      # number increments for each new run, and remains stable for a retry.
+      - name: Determine application version
+        id: version
+        env:
+          WORKFLOW_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          patch=$((WORKFLOW_RUN_NUMBER - 8))
+          if [ "$patch" -lt 1 ]; then echo 'Invalid version run number' >&2; exit 1; fi
+          echo "version=0.1.$patch" >> "$GITHUB_OUTPUT"
+          printf 'Application version: `v0.1.%s`\n' "$patch" >> "$GITHUB_STEP_SUMMARY"
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -107,7 +118,11 @@ jobs:
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            io.tagebot.application.version=${{ steps.version.outputs.version }}
+          build-args: |
+            TELEOPS_BUILD_VERSION=${{ steps.version.outputs.version }}
           cache-from: type=gha
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
       - name: Record published digest

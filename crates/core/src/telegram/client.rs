@@ -40,6 +40,18 @@ impl TelegramClient {
         self.call("getMe", json!({})).await
     }
 
+    pub async fn get_chat_full(&self, chat_id: i64) -> AppResult<ChatFullInfo> {
+        self.call("getChat", json!({"chat_id": chat_id})).await
+    }
+
+    pub async fn set_chat_title(&self, chat_id: i64, title: &str) -> AppResult<bool> {
+        self.call("setChatTitle", json!({"chat_id": chat_id, "title": title})).await
+    }
+
+    pub async fn set_chat_description(&self, chat_id: i64, description: &str) -> AppResult<bool> {
+        self.call("setChatDescription", json!({"chat_id": chat_id, "description": description})).await
+    }
+
     pub async fn set_chat_member_tag(&self, chat_id: i64, user_id: i64, tag: &str) -> AppResult<bool> {
         self.call("setChatMemberTag", json!({"chat_id":chat_id,"user_id":user_id,"tag":tag})).await
     }

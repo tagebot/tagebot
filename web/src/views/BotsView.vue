@@ -291,7 +291,7 @@ async function deleteBot(id: string) {
           <NButton size="small" secondary @click="syncProfile(bot.id)">同步机器人身份</NButton>
           <NButton size="small" secondary @click="checkReception(bot.id)">检查接收状态</NButton>
           <NButton size="small" secondary @click="groupSync = { show: true, botId: bot.id, chatId: '' }">
-            按群 ID 同步
+            按群/频道 ID 同步
           </NButton>
           <NButton size="small" type="error" quaternary @click="deleteBot(bot.id)">
             删除
@@ -383,7 +383,7 @@ async function deleteBot(id: string) {
         <NFormItem label="群组数字 ID">
           <NInput v-model:value="groupSync.chatId" placeholder="例如：-1001234567890" />
         </NFormItem>
-        <NButton type="primary" block @click="syncGroup">同步群组</NButton>
+        <NButton type="primary" block @click="syncGroup">同步群组或频道</NButton>
       </NForm>
     </NModal>
   </div>

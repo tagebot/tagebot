@@ -16,6 +16,26 @@ use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 static DRAW_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static COMMAND_CONFIG_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+pub struct CommandConfigGuard(String);
+impl Drop for CommandConfigGuard {
+    fn drop(&mut self) {
+        if let Some(locks) = COMMAND_CONFIG_LOCKS.get() {
+            locks.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+}
+
+/// Serialize command edits for this group within the running application.
+pub fn acquire_command_config_lock(group_id: &str) -> AppResult<CommandConfigGuard> {
+    let mut locks = COMMAND_CONFIG_LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if !locks.insert(group_id.to_string()) {
+        return Err(AppError::Conflict("该群指令配置正在修改，请稍后重试".into()));
+    }
+    Ok(CommandConfigGuard(group_id.to_string()))
+}
 
 struct DrawLockGuard(String);
 impl Drop for DrawLockGuard {
@@ -90,8 +110,9 @@ pub fn format_lottery_card(
     } else {
         cond_lines.push("• 参与费用：<b>免费</b>".to_string());
     }
-    if lottery.min_points > 0 {
-        cond_lines.push(format!("• 最低持有积分：<b>{}</b> 分", lottery.min_points));
+    let min_points = lottery.min_points.max(cfg.default_min_points);
+    if min_points > 0 {
+        cond_lines.push(format!("• 最低持有积分：<b>{}</b> 分", min_points));
     }
     if lottery.conditions.min_join_days > 0 {
         cond_lines.push(format!("• 入群时长：满 <b>{}</b> 天", lottery.conditions.min_join_days));
@@ -99,10 +120,11 @@ pub fn format_lottery_card(
     if lottery.conditions.min_messages > 0 {
         cond_lines.push(format!("• 群内发言：满 <b>{}</b> 条", lottery.conditions.min_messages));
     }
-    if lottery.conditions.min_continuous_speech > 0 {
+    let min_speech_days = lottery.conditions.min_continuous_speech.max(cfg.default_continuous_speech);
+    if min_speech_days > 0 {
         cond_lines.push(format!(
-            "• 连续群内发言：满 <b>{}</b> 次",
-            lottery.conditions.min_continuous_speech
+            "• 连续群内发言：满 <b>{}</b> 天",
+            min_speech_days
         ));
     }
     if lottery.conditions.min_checkins > 0 {
@@ -167,12 +189,16 @@ pub fn format_lottery_card(
         format!("\n📝 {}\n", escape_html(&lottery.description))
     };
 
-    let tpl = match lottery.conditions.lottery_mode.as_str() {
-        "task" => &cfg.task_lottery_template,
-        "lotto" => &cfg.lotto_lottery_template,
-        "points" => &cfg.points_lottery_template,
-        "speech" => &cfg.speech_lottery_template,
-        _ => &cfg.basic_lottery_template,
+    let tpl = if !lottery.conditions.announcement_template.trim().is_empty() {
+        &lottery.conditions.announcement_template
+    } else {
+        match lottery.conditions.lottery_mode.as_str() {
+            "task" => &cfg.task_lottery_template,
+            "lotto" => &cfg.lotto_lottery_template,
+            "points" => &cfg.points_lottery_template,
+            "speech" => &cfg.speech_lottery_template,
+            _ => &cfg.basic_lottery_template,
+        }
     };
 
     let mut text = tpl
@@ -204,12 +230,8 @@ pub async fn publish_lottery_to_group(
     bot: &BotRecord,
     lottery: &mut Lottery,
 ) -> AppResult<()> {
-    let cfg = state
-        .storage
-        .get_group(&lottery.group_id)
-        .await?
-        .map(|g| g.settings.lottery)
-        .unwrap_or_default();
+    let group = state.storage.get_group(&lottery.group_id).await?;
+    let cfg = group.as_ref().map(|g| g.settings.lottery.clone()).unwrap_or_default();
 
     let tg = state.tg_client(bot)?;
     let (text, kb) = format_lottery_card(lottery, &cfg, 0);
@@ -465,12 +487,8 @@ async fn handle_lottery_join_inner(
             .await;
         return Ok(());
     };
-    let cfg = state
-        .storage
-        .get_group(&lottery.group_id)
-        .await?
-        .map(|g| g.settings.lottery)
-        .unwrap_or_default();
+    let group = state.storage.get_group(&lottery.group_id).await?;
+    let cfg = group.as_ref().map(|g| g.settings.lottery.clone()).unwrap_or_default();
 
     if lottery.status != "active" || lottery.draw_at.is_some_and(|at| at<=Utc::now().timestamp()) {
         let msg = cfg
@@ -569,10 +587,7 @@ async fn handle_lottery_join_inner(
             .await;
         return Ok(());
     }
-    let req_msgs = lottery
-        .conditions
-        .min_messages
-        .max(lottery.conditions.min_continuous_speech);
+    let req_msgs = lottery.conditions.min_messages;
     if req_msgs > 0 && msg_count < req_msgs {
         let _ = response
             .answer_callback_query(
@@ -582,6 +597,19 @@ async fn handle_lottery_join_inner(
             )
             .await;
         return Ok(());
+    }
+    let required_days = lottery.conditions.min_continuous_speech.max(cfg.default_continuous_speech);
+    if required_days > 0 {
+        let offset = group.as_ref().map(|g| g.settings.timezone_offset_hours).unwrap_or(8);
+        let (today, yesterday) = super::points::group_today_date(offset);
+        let days = state.storage.get_user_streak(&lottery.group_id, from.id).await?
+            .filter(|s| s.last_active_date == today || s.last_active_date == yesterday)
+            .map_or(0, |s| s.current_streak);
+        if days < required_days {
+            let _ = response.answer_callback_query(callback_id,
+                Some(&fail(format!("连续发言需满 {required_days} 天（当前 {days} 天）"))), true).await;
+            return Ok(());
+        }
     }
     if lottery.conditions.min_checkins > 0 && checkin_count < lottery.conditions.min_checkins {
         let _ = response

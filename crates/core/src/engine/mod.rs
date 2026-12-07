@@ -15,6 +15,7 @@ use crate::error::AppResult;
 use crate::models::{BotRecord, GroupMember, GroupRecord, GroupSettings, ReferralLog};
 use crate::state::AppState;
 use crate::telegram::{BotCommand, Chat, Message, TelegramClient, Update, User as TgUser};
+use crate::telegram::{InlineKeyboardButton, InlineKeyboardMarkup};
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -42,7 +43,11 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
     // 1. Callback query (Verification button / Lottery join)
     if let Some(cb) = update.callback_query {
         if let Some(data) = cb.data.as_deref() {
-            if data.starts_with("adm:") {
+            if data == "lottery:preview" {
+                tg.answer_callback_query(&cb.id, Some("这是预览，不会报名或扣除积分。"), true).await?;
+            } else if data == "anonymous:checkin" {
+                handle_anonymous_checkin_callback(state, bot, &tg, &cb).await?;
+            } else if data.starts_with("adm:") {
                 admin_dm::handle_admin_callback(state, bot, &tg, &cb).await?;
             } else if let Some(rest) = data.strip_prefix("verify:") {
                 let parts: Vec<&str> = rest.splitn(2, ':').collect();
@@ -357,6 +362,9 @@ async fn handle_group_message(
         return Ok(());
     }
 
+    if msg.sender_chat.is_some() {
+        return handle_anonymous_group_message(state, bot, &group, tg, msg).await;
+    }
     let Some(sender) = &msg.from else {
         return Ok(());
     };
@@ -575,6 +583,75 @@ async fn handle_group_message(
         if ordinary_valid {
             let _ = engagement::maybe_trigger_random_drop(&group, tg, msg.message_thread_id).await;
         }
+    }
+    Ok(())
+}
+
+/// Anonymous supergroup administrators have no attributable `from` user.
+/// Only their own supergroup identity is accepted; linked channels and
+/// forwarded messages cannot issue privileged commands.
+async fn handle_anonymous_group_message(
+    state: &AppState, bot: &BotRecord, group: &GroupRecord, tg: &TelegramClient, msg: &Message,
+) -> AppResult<()> {
+    if !admin_group::is_anonymous_group_admin_message(msg) { return Ok(()); }
+    let text = msg.text.as_deref().unwrap_or("").trim();
+    let parsed = admin_group::parse_group_message_command(msg, &bot.username);
+    if matches!(parsed, admin_group::ParsedGroupCommand::OtherBot) { return Ok(()); }
+    if let admin_group::ParsedGroupCommand::Command { command, args } = &parsed {
+        if admin_group::handle_anonymous_points(state, bot, group, tg, msg, command, args).await? { return Ok(()); }
+    }
+    let is_checkin = (!group.settings.checkin_keyword.is_empty() && text == group.settings.checkin_keyword)
+        || matches!(&parsed, admin_group::ParsedGroupCommand::Command { command, .. } if command == "/checkin" || command == "/sign");
+    if is_checkin {
+        let (message, markup) = if group.settings.checkin_enabled {
+            ("你正在以匿名管理员身份发言，机器人无法从消息识别你的个人账号。点击下方按钮后，将以点击者的个人账号签到。",
+             Some(InlineKeyboardMarkup { inline_keyboard: vec![vec![InlineKeyboardButton {
+                 text: "以个人账号签到".into(), callback_data: Some("anonymous:checkin".into()), url: None,
+             }]] }))
+        } else { ("本群尚未开启签到，请联系群管理员。", None) };
+        if let Err(error) = tg.send_message(group.tg_chat_id, message, None, markup, Some(msg.message_id), msg.message_thread_id).await {
+            tracing::warn!(group_id=%group.id,error=%error,"Failed to deliver anonymous check-in prompt");
+        }
+        return Ok(());
+    }
+    if group.settings.checkin_enabled && text == group.settings.checkin_rank_command && !text.is_empty() {
+        return points::handle_checkin_rank(state, bot, group, tg, msg).await;
+    }
+    if matches!(&parsed, admin_group::ParsedGroupCommand::Command { command, .. } if matches!(command.as_str(), "/my" | "/me" | "/level"))
+        || (!group.settings.checkin_calendar_command.is_empty() && text == group.settings.checkin_calendar_command) {
+        let _ = tg.send_message(group.tg_chat_id, "匿名消息无法识别个人账号，请切换为个人身份后使用此功能。", None, None,
+            Some(msg.message_id), msg.message_thread_id).await;
+    }
+    Ok(())
+}
+
+async fn handle_anonymous_checkin_callback(
+    state: &AppState, bot: &BotRecord, tg: &TelegramClient, cb: &crate::telegram::CallbackQuery,
+) -> AppResult<()> {
+    let Some(msg) = cb.message.as_ref() else {
+        let _ = tg.answer_callback_query(&cb.id, Some("请在群内使用签到按钮"), true).await;
+        return Ok(());
+    };
+    let group = state.storage.get_group_by_chat(&bot.id, msg.chat.id).await?;
+    let Some(group) = group.filter(|g| g.is_active && g.bot_id == bot.id && g.chat_type == "supergroup") else {
+        let _ = tg.answer_callback_query(&cb.id, Some("该群未启用或不属于此机器人"), true).await;
+        return Ok(());
+    };
+    if cb.from.is_bot || cb.from.id <= 0 {
+        let _ = tg.answer_callback_query(&cb.id, Some("无法确认个人身份"), true).await;
+        return Ok(());
+    }
+    let admin = tg.get_chat_member(group.tg_chat_id, cb.from.id).await.ok().is_some_and(|role|
+        role.user.id == cb.from.id && !role.user.is_bot && matches!(role.status.as_str(), "creator" | "administrator"));
+    if !admin {
+        let _ = tg.answer_callback_query(&cb.id, Some("此按钮仅供群管理员以个人身份签到"), true).await;
+        return Ok(());
+    }
+    let _ = tg.answer_callback_query(&cb.id, Some("正在以你的个人账号签到"), false).await;
+    let mut member = ensure_member(state, &group.id, &cb.from).await?;
+    if let Err(error) = points::handle_checkin(state, bot, &group, tg, msg, &cb.from, &mut member).await {
+        let _ = tg.send_message(group.tg_chat_id, "签到暂时失败，请稍后重试。", None, None, Some(msg.message_id), msg.message_thread_id).await;
+        return Err(error);
     }
     Ok(())
 }

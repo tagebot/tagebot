@@ -113,6 +113,14 @@ pub struct Chat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatFullInfo {
+    #[serde(flatten)]
+    pub chat: Chat,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub message_id: i64,
     pub message_thread_id: Option<i64>,

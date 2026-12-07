@@ -3,7 +3,7 @@ use crate::engine::lottery::{
     cancel_lottery, draw_lottery, publish_lottery_to_group, refresh_lottery_card,
 };
 use crate::error::{AppError, AppResult};
-use crate::models::{Lottery, LotteryConditions, LotteryPrize};
+use crate::models::{BotRecord, GroupRecord, Lottery, LotteryConditions, LotteryPrize};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -78,7 +78,33 @@ pub async fn create_lottery(
     Json(mut req): Json<CreateLotteryReq>,
 ) -> AppResult<Json<Value>> {
     let (group, bot) = ensure_group_access(&state, &auth, &req.group_id).await?;
+    let command_lock = crate::engine::lottery::acquire_command_config_lock(&group.id)?;
     req.conditions.join_command = crate::engine::lottery::validate_join_command(&state,&group,&req.conditions.join_command,None).await?;
+    validate_announcement_template(&req.conditions)?;
+    let (mut lottery, initial_prizes) = prepare_lottery(req, &group, &bot, &auth.0.username);
+
+    state.storage.create_lottery(&lottery).await?;
+    drop(command_lock);
+    for p in &initial_prizes {
+        state.storage.add_lottery_prize(p).await?;
+    }
+
+    let warning=publish_lottery_to_group(&state,&bot,&mut lottery).await.err().map(|e| {
+        tracing::warn!(error=%e,"Failed to publish lottery message to Telegram group");
+        "活动已创建，但群内卡片发送失败，请检查机器人权限；可配置口令供群友报名，或取消后重新创建。"
+    });
+    Ok(Json(json!({ "ok": true, "lottery": lottery,"warning":warning })))
+}
+
+fn validate_announcement_template(conditions: &LotteryConditions) -> AppResult<()> {
+    if conditions.announcement_template.chars().count() > 3000 {
+        return Err(AppError::BadRequest("活动消息模板最多 3000 个字符".into()));
+    }
+    Ok(())
+}
+
+/// Both preview and publication use the same activity and card construction.
+fn prepare_lottery(req: CreateLotteryReq, group: &GroupRecord, bot: &BotRecord, username: &str) -> (Lottery, Vec<LotteryPrize>) {
     let now = Utc::now().timestamp();
     let lottery_id = Uuid::new_v4().to_string();
 
@@ -118,7 +144,7 @@ pub async fn create_lottery(
         .map(|p| p.name.clone())
         .unwrap_or_else(|| req.prize.trim().to_string());
 
-    let mut lottery = Lottery {
+    let lottery = Lottery {
         id: lottery_id,
         bot_id: bot.id.clone(),
         group_id: group.id.clone(),
@@ -136,22 +162,57 @@ pub async fn create_lottery(
         conditions: req.conditions,
         prizes: initial_prizes.clone(),
         status: "active".to_string(),
-        created_by: auth.0.username.clone(),
+        created_by: username.to_string(),
         created_at: now,
         drawn_at: None,
         participant_count: 0,
     };
 
-    state.storage.create_lottery(&lottery).await?;
-    for p in &initial_prizes {
-        state.storage.add_lottery_prize(p).await?;
-    }
+    (lottery, initial_prizes)
+}
 
-    let warning=publish_lottery_to_group(&state,&bot,&mut lottery).await.err().map(|e| {
-        tracing::warn!(error=%e,"Failed to publish lottery message to Telegram group");
-        "活动已创建，但群内卡片发送失败，请检查机器人权限；可配置口令供群友报名，或取消后重新创建。"
-    });
-    Ok(Json(json!({ "ok": true, "lottery": lottery,"warning":warning })))
+#[derive(Deserialize)]
+pub struct PreviewLotteryReq {
+    /// A string avoids losing precision in browser JavaScript.
+    pub admin_tg_user_id: String,
+    #[serde(flatten)]
+    pub lottery: CreateLotteryReq,
+}
+
+pub async fn preview_lottery(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(mut req): Json<PreviewLotteryReq>,
+) -> AppResult<Json<Value>> {
+    let (group, bot) = ensure_group_access(&state, &auth, &req.lottery.group_id).await?;
+    if !group.is_active || !matches!(group.chat_type.as_str(), "group" | "supergroup") {
+        return Err(AppError::BadRequest("请选择机器人仍在其中的群组".into()));
+    }
+    let admin_id = req.admin_tg_user_id.trim().parse::<i64>()
+        .ok().filter(|id| *id > 0)
+        .ok_or_else(|| AppError::BadRequest("请输入群管理员的 Telegram 数字用户 ID".into()))?;
+    req.lottery.conditions.join_command = crate::engine::lottery::validate_join_command(
+        &state, &group, &req.lottery.conditions.join_command, None,
+    ).await?;
+    validate_announcement_template(&req.lottery.conditions)?;
+    let tg = state.tg_client(&bot)?;
+    let admin = tg.get_chat_member(group.tg_chat_id, admin_id).await
+        .map_err(|_| AppError::Telegram("无法核实群管理员身份，请检查机器人权限及用户 ID".into()))?;
+    if admin.user.id != admin_id || admin.user.is_bot || !matches!(admin.status.as_str(), "creator" | "administrator") {
+        return Err(AppError::Forbidden("接收人必须是目标群的真人管理员".into()));
+    }
+    let (lottery, _) = prepare_lottery(req.lottery, &group, &bot, &auth.0.username);
+    let (card, mut keyboard) = crate::engine::lottery::format_lottery_card(&lottery, &group.settings.lottery, 0);
+    for row in &mut keyboard.inline_keyboard {
+        for button in row { button.callback_data = Some("lottery:preview".into()); }
+    }
+    let text = format!("<b>🔎 活动预览（不会创建活动或扣分）</b>\n\n{card}");
+    tg.send_message(admin_id, &text, Some("HTML"), Some(keyboard), None, None).await
+        .map_err(|error| {
+            tracing::warn!(error=%error, "Lottery preview could not be delivered");
+            AppError::Telegram("私聊预览发送失败：请先向该群机器人发送 /start，并检查消息模板格式".into())
+        })?;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
@@ -161,8 +222,10 @@ pub async fn update_join_command(State(state): State<AppState>, auth: AuthUser, 
     let lottery=ensure_lottery_access(&state,&auth,&id).await?;
     if lottery.status!="active" { return Err(AppError::BadRequest("只能修改进行中的抽奖报名口令".into())); }
     let (group,_)=ensure_group_access(&state,&auth,&lottery.group_id).await?;
+    let command_lock=crate::engine::lottery::acquire_command_config_lock(&group.id)?;
     let command=crate::engine::lottery::validate_join_command(&state,&group,&req.join_command,Some(&id)).await?;
     if !state.storage.set_lottery_join_command(&id,&command).await? { return Err(AppError::Conflict("抽奖状态已变更，请刷新后重试".into())); }
+    drop(command_lock);
     // Update the existing announcement only; never send a new announcement.
     let warning=if lottery.tg_message_id<=0 {
         Some("口令已保存；此活动尚无群内卡片，请向群友说明报名口令与积分费用。")

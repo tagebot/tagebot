@@ -25,10 +25,10 @@ pub async fn list_groups(
     if let Some(bot_id) = q.bot_id.as_deref() {
         let _ = ensure_bot_access(&state, &auth, bot_id).await?;
     }
-    let groups = state
+    let groups: Vec<_> = state
         .storage
         .list_groups(q.bot_id.as_deref(), auth.owner_scope())
-        .await?;
+        .await?.into_iter().filter(|group| !group.settings.removed_from_management).collect();
     Ok(Json(json!({ "ok": true, "groups": groups })))
 }
 
@@ -41,13 +41,82 @@ pub async fn get_group(
     Ok(Json(json!({ "ok": true, "group": group })))
 }
 
+fn require_channel(group: &crate::models::GroupRecord) -> AppResult<()> {
+    if group.chat_type != "channel" {
+        return Err(AppError::BadRequest("此操作仅适用于频道".into()));
+    }
+    Ok(())
+}
+
+async fn channel_role(tg: &crate::telegram::TelegramClient, group: &crate::models::GroupRecord, bot: &crate::models::BotRecord) -> AppResult<crate::telegram::ChatMember> {
+    let bot_id = if bot.tg_bot_id > 0 { bot.tg_bot_id } else { tg.get_me().await?.id };
+    let role = tg.get_chat_member(group.tg_chat_id, bot_id).await?;
+    if role.user.id != bot_id { return Err(AppError::Conflict("机器人身份不一致".into())); }
+    Ok(role)
+}
+
+fn can_edit_channel(role: &crate::telegram::ChatMember) -> bool {
+    role.status == "creator" || (role.status == "administrator" && role.can_change_info)
+}
+
+pub async fn get_channel(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>) -> AppResult<Json<Value>> {
+    let (group, bot) = ensure_group_access(&state, &auth, &id).await?;
+    require_channel(&group)?;
+    let tg = state.tg_client(&bot)?;
+    let info = tg.get_chat_full(group.tg_chat_id).await?;
+    if info.chat.id != group.tg_chat_id || info.chat.chat_type != "channel" {
+        return Err(AppError::Conflict("Telegram 返回的频道身份不一致".into()));
+    }
+    let role = channel_role(&tg, &group, &bot).await?;
+    Ok(Json(json!({"ok":true,"channel":info,"bot_role":role.status,"can_edit":can_edit_channel(&role)})))
+}
+
+pub async fn remove_channel(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>) -> AppResult<Json<Value>> {
+    let (group, bot) = ensure_group_access(&state, &auth, &id).await?;
+    require_channel(&group)?;
+    if !state.storage.set_channel_removed(&bot.id, &group.id, true).await? {
+        return Err(AppError::Conflict("频道状态已变化，请刷新后重试".into()));
+    }
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+pub struct ChannelTextReq { pub text: String }
+
+pub async fn update_channel_title(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>, Json(req): Json<ChannelTextReq>) -> AppResult<Json<Value>> {
+    let (mut group, bot) = ensure_group_access(&state, &auth, &id).await?;
+    require_channel(&group)?;
+    let title = req.text.trim();
+    if title.is_empty() || title.chars().count() > 128 { return Err(AppError::BadRequest("频道名称须为 1 至 128 个字符".into())); }
+    let tg = state.tg_client(&bot)?;
+    if !can_edit_channel(&channel_role(&tg, &group, &bot).await?) { return Err(AppError::Forbidden("机器人需要频道管理员的修改信息权限".into())); }
+    if !tg.set_chat_title(group.tg_chat_id, title).await? { return Err(AppError::Telegram("频道名称更新失败".into())); }
+    group.title = title.to_owned();
+    group.updated_at = Utc::now().timestamp();
+    state.storage.upsert_group(&group).await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+pub async fn update_channel_description(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>, Json(req): Json<ChannelTextReq>) -> AppResult<Json<Value>> {
+    let (group, bot) = ensure_group_access(&state, &auth, &id).await?;
+    require_channel(&group)?;
+    if req.text.chars().count() > 255 { return Err(AppError::BadRequest("频道简介最多 255 个字符".into())); }
+    let tg = state.tg_client(&bot)?;
+    if !can_edit_channel(&channel_role(&tg, &group, &bot).await?) { return Err(AppError::Forbidden("机器人需要频道管理员的修改信息权限".into())); }
+    if !tg.set_chat_description(group.tg_chat_id, &req.text).await? { return Err(AppError::Telegram("频道简介更新失败".into())); }
+    Ok(Json(json!({"ok":true})))
+}
+
 pub async fn update_group_settings(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    Json(settings): Json<GroupSettings>,
+    Json(mut settings): Json<GroupSettings>,
 ) -> AppResult<Json<Value>> {
     let _ = ensure_group_access(&state, &auth, &id).await?;
+    // The removal flag is controlled exclusively by channel management.
+    settings.removed_from_management = false;
+    let command_lock = crate::engine::lottery::acquire_command_config_lock(&id)?;
     settings.validate_points_levels().map_err(|message| AppError::BadRequest(message.into()))?;
     crate::engine::pipeline::validate_report_command(&settings)?;
     if settings.force_sub.enabled {
@@ -73,6 +142,7 @@ pub async fn update_group_settings(
         }
     }
     state.storage.update_group_settings(&id, &settings).await?;
+    drop(command_lock);
     let mut warning = None;
     if settings.telegram_level_tags_enabled {
         if let Err(error) = state.storage.save_level_sync_job(&id, 0, Utc::now().timestamp(), None).await {

@@ -27,6 +27,17 @@ async fn seed(repo: &dyn StorageRepo, group: &str, user: i64, amount: i64) {
 
 async fn atomic_enrollment_suite(repo: Arc<dyn StorageRepo>) -> String {
     let group=Uuid::new_v4().to_string();
+    // Storage enforces uniqueness even when two API workers validate at once.
+    let mut first=activity(&Uuid::new_v4().to_string(),&group,0);
+    let mut second=activity(&Uuid::new_v4().to_string(),&group,0);
+    first.conditions.join_command="/race".into(); second.conditions.join_command="/race".into();
+    let (a,b)=tokio::join!(repo.create_lottery(&first),repo.create_lottery(&second));
+    assert_eq!([a,b].iter().filter(|r|r.is_ok()).count(),1);
+    let x=activity(&Uuid::new_v4().to_string(),&group,0);
+    let y=activity(&Uuid::new_v4().to_string(),&group,0);
+    repo.create_lottery(&x).await.unwrap(); repo.create_lottery(&y).await.unwrap();
+    let (a,b)=tokio::join!(repo.set_lottery_join_command(&x.id,"同时报名"),repo.set_lottery_join_command(&y.id,"同时报名"));
+    assert_eq!([a,b].iter().filter(|r|matches!(r,Ok(true))).count(),1);
     for user in 42..=45 { seed(&*repo,&group,user,10).await; }
     let a=activity(&Uuid::new_v4().to_string(),&group,6);
     repo.create_lottery(&a).await.unwrap();
@@ -169,7 +180,11 @@ async fn custom_command_routes_exactly_replies_to_sender_and_protects_configurat
             2=>settings.checkin_calendar_command="幸运报名".into(),3=>settings.lottery.query_command="幸运报名".into(),_=>settings.report.command="幸运报名".into()};
         assert!(teleops_core::api::groups::update_group_settings(State(state.clone()),owner("owner"),Path("group".into()),Json(settings)).await.is_err());
     }
-    let mut duplicate=activity("duplicate","group",2); duplicate.conditions.join_command="幸运报名".into(); repo.create_lottery(&duplicate).await.unwrap();
+    // Simulate a legacy database containing duplicate commands; fail safely.
+    let mut duplicate=activity("duplicate","group",2); repo.create_lottery(&duplicate).await.unwrap();
+    let db=sqlx::SqlitePool::connect(&format!("sqlite://{}",path.display())).await.unwrap();
+    sqlx::query("UPDATE lotteries SET conditions_json=json_set(conditions_json,'$.join_command','幸运报名') WHERE id='duplicate'").execute(&db).await.unwrap();
+    db.close().await; duplicate.conditions.join_command="幸运报名".into();
     let msg=message("幸运报名",4); lottery::handle_join_command(&state,&bot,&group,&tg,&msg,msg.from.as_ref().unwrap()).await.unwrap();
     assert!(repo.list_lottery_entries(&duplicate.id).await.unwrap().is_empty());
     assert_eq!(repo.get_member("group",42).await.unwrap().unwrap().points,4);
@@ -184,6 +199,22 @@ async fn custom_command_routes_exactly_replies_to_sender_and_protects_configurat
     let msg=message("过期",5); lottery::handle_join_command(&state,&bot,&group,&tg,&msg,msg.from.as_ref().unwrap()).await.unwrap();
     assert!(repo.list_lottery_entries(&expired.id).await.unwrap().is_empty());
     assert_eq!(repo.get_member("group",42).await.unwrap().unwrap().points,4);
+
+    // A continuous-speech condition checks recorded consecutive days, not
+    // the unrelated lifetime message count; failed attempts never debit.
+    let mut streak_lottery=activity("streak","group",3);
+    streak_lottery.conditions.join_command="连续报名".into();
+    streak_lottery.conditions.min_continuous_speech=3;
+    repo.create_lottery(&streak_lottery).await.unwrap(); seed(&*repo,"group",49,10).await;
+    let mut streak_msg=message("连续报名",50); streak_msg.from.as_mut().unwrap().id=49;
+    lottery::handle_join_command(&state,&bot,&group,&tg,&streak_msg,streak_msg.from.as_ref().unwrap()).await.unwrap();
+    assert_eq!(repo.get_member("group",49).await.unwrap().unwrap().points,10);
+    assert!(repo.list_lottery_entries("streak").await.unwrap().is_empty());
+    let (today,_)=teleops_core::engine::points::group_today_date(group.settings.timezone_offset_hours);
+    repo.upsert_user_streak(&UserStreak{group_id:"group".into(),tg_user_id:49,current_streak:3,max_streak:3,last_active_date:today,updated_at:1}).await.unwrap();
+    lottery::handle_join_command(&state,&bot,&group,&tg,&streak_msg,streak_msg.from.as_ref().unwrap()).await.unwrap();
+    assert_eq!(repo.get_member("group",49).await.unwrap().unwrap().points,7);
+    assert_eq!(repo.list_lottery_entries("streak").await.unwrap().len(),1);
 
     // A paused draw has already snapshotted participants. Concurrent enrollment
     // and cancellation must not add a paid entry outside that snapshot.
