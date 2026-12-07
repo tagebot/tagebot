@@ -179,7 +179,12 @@ async fn preview_only_reaches_group_admin_and_never_creates_or_enrolls() {
 #[tokio::test]
 async fn lottery_publication_uses_selected_group_and_rejects_mismatched_targets() {
     use teleops_core::engine::lottery::publish_lottery_to_group;
-    let (state, repo, http, bot, group, path) = fixture().await;
+    let (state, repo, http, bot, mut group, path) = fixture().await;
+    // The command lock is process-wide; independent SQLite fixtures need
+    // different group IDs when cargo runs tests concurrently.
+    group.id=format!("publication-{}",Uuid::new_v4()); group.tg_chat_id=-101;
+    repo.upsert_group(&group).await.unwrap();
+    repo.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let mut other = group.clone();
     other.id = "other".into(); other.title = "Other".into(); other.tg_chat_id = -200;
     repo.upsert_group(&other).await.unwrap();
@@ -288,10 +293,13 @@ async fn lottery_list_is_bound_to_internal_group_and_bot_for_admins_and_operator
     use teleops_core::api::lotteries::{list_lotteries, LotteryQuery};
     use teleops_core::models::{GroupAccessGrant, Lottery};
     use axum::extract::Query;
-    let (state, repo, _http, bot, group, path) = fixture().await;
+    let (state, repo, _http, bot, mut group, path) = fixture().await;
+    group.id=format!("lottery-scope-{}",Uuid::new_v4()); group.tg_chat_id=-101;
+    repo.upsert_group(&group).await.unwrap();
+    repo.grant_group_access(&GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let mut second_bot = bot.clone(); second_bot.id="bot-b".into(); second_bot.tg_bot_id=901;
     repo.create_bot(&second_bot).await.unwrap();
-    let mut other=group.clone(); other.id="group-b".into(); other.bot_id=second_bot.id.clone();
+    let mut other=group.clone(); other.id=format!("{}-other",group.id); other.bot_id=second_bot.id.clone();
     repo.upsert_group(&other).await.unwrap();
     repo.grant_group_access(&GroupAccessGrant{group_id:other.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let req = |gid: &str, title: &str| -> CreateLotteryReq { serde_json::from_value(json!({"group_id":gid,"title":title,"prize":"礼物"})).unwrap() };
