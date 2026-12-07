@@ -55,7 +55,7 @@ test('level editor saves validated group settings and never applies an old save 
     label.value = '🔥'
     label.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
-    const saveButton = [...document.querySelectorAll('button')].find(button => button.textContent === '保存等级规则')
+    const saveButton = [...document.querySelectorAll('button')].find(button => button.textContent.includes('保存等级'))
     assert.equal(saveButton.disabled, true)
     assert.equal(globalThis.__botUiTestGroupStore.currentGroup.settings.points_levels[0].label, '新人')
     label.value = '见习'
