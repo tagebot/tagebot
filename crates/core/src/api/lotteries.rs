@@ -97,6 +97,7 @@ pub async fn create_lottery(
         tracing::warn!(error=%error, group_id=%group.id, lottery_id=%lottery.id,"Failed to publish lottery message to Telegram group");
         match error {
             AppError::Telegram(reason) => format!("群内活动卡片发布失败：{reason}"),
+            AppError::Conflict(reason) | AppError::BadRequest(reason) | AppError::NotFound(reason) => reason,
             _ => "活动已创建，但发送状态或开奖任务更新失败，请查看服务端日志。".to_string(),
         }
     });

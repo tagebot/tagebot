@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use teleops_core::{
     api::{bot_group_sync::{sync_group, SyncGroupReq}, groups::{get_channel, remove_group, update_channel_title, ChannelTextReq},
-        lotteries::{preview_lottery, PreviewLotteryReq}, middleware::AuthUser},
+        lotteries::{create_lottery, preview_lottery, CreateLotteryReq, PreviewLotteryReq}, middleware::AuthUser},
     crypto::{encrypt_aes_gcm, JwtClaims}, engine::process_update,
     error::{AppError, AppResult}, models::{BotRecord, GroupRecord, GroupSettings},
     state::AppState, telegram::Update, traits::{HttpClient, StorageRepo},
@@ -107,6 +107,31 @@ async fn preview_only_reaches_group_admin_and_never_creates_or_enrolls() {
     process_update(&state,&bot,click).await.unwrap();
     assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="answerCallbackQuery" && body["text"].as_str().unwrap().contains("不会报名")));
     assert!(repo.list_lotteries(Some(&group.id),None).await.unwrap().is_empty());
+    drop(state); drop(repo); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn lottery_publication_uses_selected_group_and_rejects_mismatched_targets() {
+    use teleops_core::engine::lottery::publish_lottery_to_group;
+    let (state, repo, http, bot, group, path) = fixture().await;
+    let mut other = group.clone();
+    other.id = "other".into(); other.title = "Other".into(); other.tg_chat_id = -200;
+    repo.upsert_group(&other).await.unwrap();
+    let req: CreateLotteryReq = serde_json::from_value(json!({"group_id":group.id,"title":"测试活动","prize":"礼品"})).unwrap();
+    let Json(result) = create_lottery(State(state.clone()),auth("owner"),Json(req)).await.unwrap();
+    assert!(result["warning"].is_null());
+    let mut saved = repo.get_lottery(result["lottery"]["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(saved.group_id, group.id);
+    assert_eq!(saved.tg_chat_id, group.tg_chat_id);
+    assert_eq!(http.calls.lock().unwrap().iter().find(|(method,_)|method=="sendMessage").unwrap().1["chat_id"],group.tg_chat_id);
+    http.calls.lock().unwrap().clear();
+    saved.tg_chat_id = other.tg_chat_id;
+    assert!(matches!(publish_lottery_to_group(&state,&bot,&mut saved).await,Err(AppError::Conflict(_))));
+    assert!(http.calls.lock().unwrap().is_empty());
+    saved.tg_chat_id = group.tg_chat_id;
+    saved.bot_id = "other-bot".into();
+    assert!(matches!(publish_lottery_to_group(&state,&bot,&mut saved).await,Err(AppError::Conflict(_))));
+    assert!(http.calls.lock().unwrap().is_empty());
     drop(state); drop(repo); let _ = std::fs::remove_file(path);
 }
 

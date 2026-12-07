@@ -231,8 +231,15 @@ pub async fn publish_lottery_to_group(
     bot: &BotRecord,
     lottery: &mut Lottery,
 ) -> AppResult<()> {
-    let group = state.storage.get_group(&lottery.group_id).await?;
-    let cfg = group.as_ref().map(|g| g.settings.lottery.clone()).unwrap_or_default();
+    let group = state.storage.get_group(&lottery.group_id).await?
+        .ok_or_else(|| AppError::NotFound("抽奖目标群组不存在".into()))?;
+    if group.bot_id != bot.id || lottery.bot_id != bot.id || group.tg_chat_id != lottery.tg_chat_id {
+        return Err(AppError::Conflict("抽奖的机器人或群号与当前群组记录不一致，请核对群组后重新创建活动".into()));
+    }
+    if !group.is_active || !bot.is_active || !matches!(group.chat_type.as_str(), "group" | "supergroup") {
+        return Err(AppError::BadRequest("目标群组或机器人不可用，无法发布抽奖".into()));
+    }
+    let cfg = group.settings.lottery;
 
     let tg = state.tg_client(bot)?;
     let (text, kb) = format_lottery_card(lottery, &cfg, 0);

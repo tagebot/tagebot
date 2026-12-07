@@ -20,9 +20,11 @@ test('lottery editor creates, edits and disables per-activity participation comm
   const dom = new JSDOM('<div id="app"></div>', { url: 'https://admin.example.test/lotteries/list' })
   for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'Event']) globalThis[key] = dom.window[key]
   const records = [{ id: 'active', title: '周年庆', status: 'active', cost_points: 20, conditions: { join_command: '周年报名' } }, { id: 'finished', title: '历史活动', status: 'drawn', conditions: {} }]
+  const { reactive } = await import('vue')
+  globalThis.__botUiTestGroupStore = reactive({ currentGroupId: 'group' })
   const writes = []
   globalThis.__botUiTestApi = async (url, options) => {
-    if (!options) return url === '/api/groups' ? { groups: [{ id: 'group', title: '测试群', chat_type: 'supergroup', is_active: true }] } : { lotteries: records }
+    if (!options) return url === '/api/groups' ? { groups: [{ id: 'other', title: '其他群', tg_chat_id: -200, chat_type: 'supergroup', is_active: true }, { id: 'group', title: '测试群', tg_chat_id: -100, chat_type: 'supergroup', is_active: true }] } : { lotteries: records }
     const body = JSON.parse(options.body)
     writes.push({ url, method: options.method, body })
     if (options.method === 'PUT') records[0].conditions.join_command = body.join_command
@@ -37,6 +39,7 @@ test('lottery editor creates, edits and disables per-activity participation comm
     .replace("import TelegramEditor from '../components/TelegramEditor.vue'", "import { NInput as TelegramEditor } from './fixtures/bot-ui-stubs.mjs'")
     .replace("from 'naive-ui'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../api/client'", "from './fixtures/bot-ui-stubs.mjs'")
+    .replace("from '../stores/group'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../utils/lotteryCommand'", `from './.lottery-util-${key}.mjs'`)
   await fs.writeFile(tempView, (await transform(script, { loader: 'ts', format: 'esm' })).code)
   let app
@@ -73,6 +76,7 @@ test('lottery editor creates, edits and disables per-activity participation comm
     assert.equal(writes[1].body.join_command, '')
     button('+ 新建抽奖活动').click()
     await flush()
+    assert.match(document.querySelector('[role="dialog"]').textContent, /发布目标：测试群（-100）/)
     input('例如：参加周年庆 或 /join_event', '参加新活动')
     input('留空使用群组默认模板；支持 Telegram HTML 格式', '<b>{title}</b> {conditions}')
     input('例如 123456789', '123456789')
@@ -90,11 +94,17 @@ test('lottery editor creates, edits and disables per-activity participation comm
     assert.equal(writes[3].body.conditions.join_command, '参加新活动')
     assert.equal(writes[3].body.conditions.announcement_template, writes[2].body.conditions.announcement_template)
     assert.equal(writes[3].body.conditions.recheck_on_draw, true)
+    assert.equal(writes[3].body.group_id, 'group')
+    globalThis.__botUiTestGroupStore.currentGroupId = 'other'
+    button('+ 新建抽奖活动').click()
+    await flush()
+    assert.match(document.querySelector('[role="dialog"]').textContent, /发布目标：其他群（-200）/)
   } finally {
     app?.unmount()
     await fs.unlink(tempUtil).catch(() => {})
     await fs.unlink(tempView).catch(() => {})
     delete globalThis.__botUiTestApi
+    delete globalThis.__botUiTestGroupStore
     dom.window.close()
   }
 })

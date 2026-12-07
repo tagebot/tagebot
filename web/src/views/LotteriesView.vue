@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import TelegramEditor from '../components/TelegramEditor.vue'
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import {
   NCard, NButton, NModal, NForm, NFormItem, NInput, NInputNumber, NSelect,
   NTag, NSpace, NEmpty, NTable, NDivider, NSwitch, useMessage
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
+import { useGroupStore } from '../stores/group'
 import { lotteryCommandError, normalizeLotteryCommand } from '../utils/lotteryCommand'
 
 const message = useMessage()
+const groupStore = useGroupStore()
 const groups = ref<any[]>([])
 const lotteries = ref<any[]>([])
 const showCreate = ref(false)
@@ -56,15 +58,27 @@ const form = ref({
     required_chats: [] as Array<{ chat_id: number | null; title: string; invite_link: string }>,
   },
 })
+const selectedTarget = computed(() => groups.value.find(g => g.id === form.value.group_id))
+
+function openCreate() {
+  form.value.group_id = groups.value.some(g => g.id === groupStore.currentGroupId)
+    ? groupStore.currentGroupId : ''
+  showCreate.value = true
+}
+
+function validTarget() {
+  if (!selectedTarget.value) {
+    message.error('请选择有效的目标群组后再继续')
+    return false
+  }
+  return true
+}
 
 async function loadAll() {
   try {
     const [gRes, lRes] = await Promise.all([apiFetch('/api/groups'), apiFetch('/api/lotteries')])
     groups.value = (gRes.groups || []).filter((g: any) => g.chat_type !== 'channel' && g.is_active)
     lotteries.value = lRes.lotteries || []
-    if (groups.value.length > 0 && !form.value.group_id) {
-      form.value.group_id = groups.value[0].id
-    }
     if (prizeModal.value.show && prizeModal.value.lottery) {
       const updated = lotteries.value.find((l) => l.id === prizeModal.value.lottery.id)
       if (updated) prizeModal.value.lottery = updated
@@ -139,6 +153,7 @@ function lotteryPayload() {
 
 async function previewLottery() {
   if (previewing.value) return
+  if (!validTarget()) return
   const commandError = lotteryCommandError(form.value.conditions.join_command)
   if (commandError) { message.error(commandError); return }
   if (!/^\d+$/.test(previewAdminId.value.trim())) { message.error('请输入群管理员的 Telegram 数字用户 ID'); return }
@@ -154,6 +169,7 @@ async function previewLottery() {
 
 async function createLottery() {
   if (creating.value) return
+  if (!validTarget()) return
   const commandError = lotteryCommandError(form.value.conditions.join_command)
   if (commandError) { message.error(commandError); return }
   creating.value = true
@@ -284,7 +300,7 @@ async function viewEntries(id: string) {
   <div class="space-y-4">
     <div class="flex items-center justify-between">
       <h1 class="text-2xl font-bold text-slate-900">🎁 抽奖活动中心（多奖品 &amp; 条件风控）</h1>
-      <NButton type="primary" @click="showCreate = true">+ 新建抽奖活动</NButton>
+      <NButton type="primary" @click="openCreate">+ 新建抽奖活动</NButton>
     </div>
 
     <div v-if="lotteries.length === 0" class="bg-white rounded-xl p-12 shadow-sm">
@@ -296,6 +312,7 @@ async function viewEntries(id: string) {
         <div class="flex items-start justify-between mb-2">
           <div>
             <div class="text-lg font-bold text-slate-900">{{ l.title }}</div>
+            <div class="text-xs text-slate-500">目标群组：{{ groups.find(g => g.id === l.group_id)?.title || '群组不可用' }} · 群号：{{ l.tg_chat_id }}</div>
             <div class="text-xs text-slate-500 mt-0.5">
               总名额：{{ l.winner_count }} 人 · 已参与：{{ l.participant_count }} 人
               <span v-if="l.draw_type === 'count'"> / 满 {{ l.max_participants }} 人开奖</span>
@@ -364,13 +381,15 @@ async function viewEntries(id: string) {
           <NFormItem label="目标群组">
             <NSelect
               v-model:value="form.group_id"
-              :options="groups.map(g => ({ label: g.title, value: g.id }))"
+              :options="groups.map(g => ({ label: `${g.title} (${g.tg_chat_id})`, value: g.id }))"
+              placeholder="请选择目标群组"
             />
           </NFormItem>
           <NFormItem label="活动标题">
             <NInput v-model:value="form.title" placeholder="例如：周年庆多轮大抽奖" />
           </NFormItem>
         </div>
+        <p class="mb-4 text-sm text-slate-600">发布目标：{{ selectedTarget ? `${selectedTarget.title}（${selectedTarget.tg_chat_id}）` : '请选择目标群组' }}</p>
 
         <NFormItem label="活动说明（可选）">
           <NInput v-model:value="form.description" type="textarea" :rows="2" />
