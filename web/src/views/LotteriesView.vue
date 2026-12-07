@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TelegramEditor from '../components/TelegramEditor.vue'
 import { ref, onMounted } from 'vue'
 import {
   NCard, NButton, NModal, NForm, NFormItem, NInput, NInputNumber, NSelect,
@@ -484,7 +485,7 @@ async function viewEntries(id: string) {
 
         <NDivider title-placement="left">📝 活动消息与私聊预览</NDivider>
         <NFormItem label="本活动消息模板（可选）">
-          <NInput v-model:value="form.conditions.announcement_template" type="textarea" :rows="5" maxlength="3000" show-count placeholder="留空使用群组默认模板；支持 Telegram HTML 格式" />
+          <TelegramEditor v-model:value="form.conditions.announcement_template" :rows="5" :maxlength="3000" placeholder="留空使用群组默认模板；支持 Telegram HTML 格式" />
         </NFormItem>
         <p class="mb-4 text-xs text-slate-500">可用变量：{title}、{desc}、{prizeList}、{conditions}、{drawRule}、{participants}、{sponsor}。报名指令说明会自动附加。</p>
         <NFormItem label="接收预览的群管理员 Telegram 数字 ID">

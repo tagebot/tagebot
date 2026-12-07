@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TelegramEditor from '../components/TelegramEditor.vue'
 import { ref, onMounted, watch } from 'vue'
 import { NCard, NInput, NSelect, NInputNumber, NSwitch, NButton, NTag, NSpace, NEmpty, useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
@@ -66,7 +67,7 @@ async function removeRule(id: string) {
             { label: '正则表达式', value: 'regex' },
           ]"
         />
-        <NInput v-model:value="form.reply_text" placeholder="回复内容（支持 HTML 与 {user} / {group}）" class="md:col-span-4" />
+        <TelegramEditor v-model:value="form.reply_text" placeholder="回复内容（支持 HTML 与 {user} / {group}）" class="md:col-span-4" />
         <NInputNumber v-model:value="form.delete_after_secs" :min="0" placeholder="自毁秒" class="md:col-span-1" />
         <NSpace align="center" class="md:col-span-2">
           <NSwitch v-model:value="form.delete_trigger"><template #checked>删原词</template><template #unchecked>留原词</template></NSwitch>

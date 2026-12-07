@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TelegramEditor from '../components/TelegramEditor.vue'
 import { NCard, NForm, NFormItem, NSwitch, NSelect, NInputNumber, NInput, NButton, NAlert, useMessage } from 'naive-ui'
 import { useGroupStore } from '../stores/group'
 import NoGroupSelected from '../components/NoGroupSelected.vue'
@@ -52,7 +53,7 @@ async function save() {
           <NInputNumber v-model:value="groupStore.currentGroup.settings.anti_raid_threshold" :min="0" class="w-full" />
         </NFormItem>
         <NFormItem label="入群欢迎词模板 (HTML)">
-          <NInput v-model:value="groupStore.currentGroup.settings.welcome_text" type="textarea" :rows="4" />
+          <TelegramEditor v-model:value="groupStore.currentGroup.settings.welcome_text" :rows="4" />
         </NFormItem>
         <NFormItem label="欢迎消息自动删除(秒,0不删)">
           <NInputNumber v-model:value="groupStore.currentGroup.settings.welcome_delete_secs" :min="0" class="w-full" />

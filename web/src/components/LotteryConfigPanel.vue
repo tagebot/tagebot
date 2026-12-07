@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TelegramEditor from './TelegramEditor.vue'
 import { computed } from 'vue'
 import { sanitizePreviewHtml } from '../utils/previewHtml'
 import {
@@ -104,13 +105,13 @@ const templateCards: Array<{ key: string; label: string; hint: string }> = [
             <NInput v-model:value="cfg.cancel_refund_text" placeholder="活动取消退还积分说明文本" />
           </NFormItem>
           <NFormItem label="参与用户模板">
-            <NInput v-model:value="cfg.participant_template" placeholder="{participateUserNickNameLink} {participateTime}" />
+            <TelegramEditor v-model:value="cfg.participant_template" placeholder="{participateUserNickNameLink} {participateTime}" />
           </NFormItem>
           <NFormItem label="奖品列表模版">
-            <NInput v-model:value="cfg.prize_list_template" placeholder="<b>{prizeName}</b> X <b>{prizeCount}</b>" />
+            <TelegramEditor v-model:value="cfg.prize_list_template" placeholder="<b>{prizeName}</b> X <b>{prizeCount}</b>" />
           </NFormItem>
           <NFormItem label="开奖奖品模版">
-            <NInput v-model:value="cfg.draw_prize_template" placeholder="🎉 {nickNameLink} 获得 {prizeName}" />
+            <TelegramEditor v-model:value="cfg.draw_prize_template" placeholder="🎉 {nickNameLink} 获得 {prizeName}" />
           </NFormItem>
         </div>
 
@@ -136,7 +137,9 @@ const templateCards: Array<{ key: string; label: string; hint: string }> = [
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div class="space-y-1.5">
               <div class="text-xs text-slate-500">{{ item.hint }}</div>
-              <NInput v-model:value="cfg[item.key]" type="textarea" :rows="4" />
+              <NInput v-if="['join_success_template', 'already_joined_template', 'join_failed_template', 'lotto_join_template'].includes(item.key)" v-model:value="cfg[item.key]" type="textarea" :rows="4" />
+              <TelegramEditor v-else v-model:value="cfg[item.key]" :rows="4" />
+              <p v-if="['join_success_template', 'already_joined_template', 'join_failed_template', 'lotto_join_template'].includes(item.key)" class="text-xs text-slate-500">Telegram 按钮弹窗只支持纯文本。</p>
             </div>
             <div class="bg-slate-900 text-slate-100 rounded-lg p-3 text-xs whitespace-pre-wrap">
               <div class="text-sky-400 font-semibold mb-1">👁 {{ item.label }} · 实时预览</div>

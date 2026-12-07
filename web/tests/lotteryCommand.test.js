@@ -34,6 +34,7 @@ test('lottery editor creates, edits and disables per-activity participation comm
   await fs.writeFile(tempUtil, utilCode)
   const view = await fs.readFile(new URL('../src/views/LotteriesView.vue', import.meta.url), 'utf8')
   const script = compileScript(parse(view).descriptor, { id: 'lottery-command-test', inlineTemplate: true }).content
+    .replace("import TelegramEditor from '../components/TelegramEditor.vue'", "import { NInput as TelegramEditor } from './fixtures/bot-ui-stubs.mjs'")
     .replace("from 'naive-ui'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../api/client'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../utils/lotteryCommand'", `from './.lottery-util-${key}.mjs'`)

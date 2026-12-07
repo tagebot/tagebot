@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TelegramEditor from './TelegramEditor.vue'
 import { ref, onMounted, watch } from 'vue'
 import {
   NCard, NForm, NFormItem, NSwitch, NInput, NInputNumber, NSelect,
@@ -223,7 +224,7 @@ async function deleteAutoReply(id: string) {
             { label: '正则', value: 'regex' },
           ]"
         />
-        <NInput v-model:value="newReply.reply_text" placeholder="回复内容（支持 HTML 与 {user}/{group}）" class="md:col-span-4" size="small" />
+        <TelegramEditor v-model:value="newReply.reply_text" placeholder="回复内容（支持 HTML 与 {user}/{group}）" class="md:col-span-4" />
         <NInputNumber v-model:value="newReply.delete_after_secs" placeholder="自毁秒" :min="0" class="md:col-span-2" size="small" />
         <NButton type="primary" size="small" class="md:col-span-1" @click="addAutoReply">添加</NButton>
       </div>

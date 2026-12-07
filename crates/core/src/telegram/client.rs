@@ -5,6 +5,53 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+// Telegram's message HTML supports newlines, but not HTML <br> tags.
+fn telegram_message_text(text: &str, parse_mode: Option<&str>) -> String {
+    if parse_mode != Some("HTML") {
+        return text.to_owned();
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut remaining = text;
+    while let Some(start) = remaining.find('<') {
+        result.push_str(&remaining[..start]);
+        remaining = &remaining[start..];
+        let mut quote = None;
+        let mut end = None;
+        for (idx, ch) in remaining.char_indices().skip(1) {
+            match (quote, ch) {
+                (Some(q), c) if q == c => quote = None,
+                (None, '\'' | '"') => quote = Some(ch),
+                (None, '>') => { end = Some(idx); break; },
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let tag = &remaining[1..end];
+        let name = tag.trim().trim_end_matches('/').trim_end();
+        if name.eq_ignore_ascii_case("br") {
+            result.push('\n');
+        } else {
+            result.push_str(&remaining[..=end]);
+        }
+        remaining = &remaining[end + 1..];
+    }
+    result.push_str(remaining);
+    result
+}
+
+#[cfg(test)]
+mod html_break_tests {
+    use super::telegram_message_text;
+
+    #[test]
+    fn converts_html_breaks_without_changing_plain_or_escaped_text() {
+        let input = "你好<br>world<BR />x<br/>&lt;br&gt;<a href=\"https://example.test/?q=<br>\">link</a>";
+        assert_eq!(telegram_message_text(input, Some("HTML")), "你好\nworld\nx\n&lt;br&gt;<a href=\"https://example.test/?q=<br>\">link</a>");
+        assert_eq!(telegram_message_text(input, None), input);
+        assert_eq!(telegram_message_text(input, Some("MarkdownV2")), input);
+    }
+}
+
 pub struct TelegramClient {
     http: Arc<dyn HttpClient>,
     token: String,
@@ -105,7 +152,7 @@ impl TelegramClient {
     ) -> AppResult<Message> {
         let mut body = json!({
             "chat_id": chat_id,
-            "text": text,
+            "text": telegram_message_text(text, parse_mode),
             "disable_web_page_preview": true,
         });
         if let Some(pm) = parse_mode {
@@ -134,7 +181,7 @@ impl TelegramClient {
         let mut body = json!({
             "chat_id": chat_id,
             "message_id": message_id,
-            "text": text,
+            "text": telegram_message_text(text, parse_mode),
             "disable_web_page_preview": true,
         });
         if let Some(pm) = parse_mode {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TelegramEditor from './TelegramEditor.vue'
 import { computed } from 'vue'
 import {
   NForm, NFormItem, NSwitch, NInput, NInputNumber, NButton, NDivider, NCard, NTag, NSpace
@@ -153,7 +154,7 @@ const previewMakeupSuccess = computed(() => {
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div class="space-y-3">
           <div class="font-semibold text-sm text-slate-700">签到成功提示消息</div>
-          <NInput v-model:value="settings.checkin_success_template" type="textarea" :rows="4" />
+          <TelegramEditor v-model:value="settings.checkin_success_template" :rows="4" />
           <ButtonListEditor v-model="settings.checkin_success_buttons" />
           <div class="bg-slate-900 text-slate-100 rounded-lg p-3 text-xs whitespace-pre-wrap">
             <div class="text-emerald-400 font-semibold mb-1">👁 签到成功预览</div>
@@ -168,7 +169,7 @@ const previewMakeupSuccess = computed(() => {
 
         <div class="space-y-3">
           <div class="font-semibold text-sm text-slate-700">重复签到提示消息</div>
-          <NInput v-model:value="settings.checkin_duplicate_template" type="textarea" :rows="4" />
+          <TelegramEditor v-model:value="settings.checkin_duplicate_template" :rows="4" />
           <ButtonListEditor v-model="settings.checkin_duplicate_buttons" />
           <div class="bg-slate-900 text-slate-100 rounded-lg p-3 text-xs whitespace-pre-wrap">
             <div class="text-amber-400 font-semibold mb-1">👁 重复签到预览</div>
@@ -197,15 +198,14 @@ const previewMakeupSuccess = computed(() => {
             <NInput v-model:value="settings.checkin_rank_unknown_user" placeholder="默认：未知成员" />
           </NFormItem>
           <NFormItem label="连续签到排行榜消息">
-            <NInput
+            <TelegramEditor
               v-model:value="settings.checkin_rank_header"
               placeholder="🔥 连续签到排行榜{rank}，第 {pageNumber}/{totalPage} 页"
             />
           </NFormItem>
           <NFormItem label="排行榜行模板">
-            <NInput
+            <TelegramEditor
               v-model:value="settings.checkin_rank_row_template"
-              type="textarea"
               :rows="2"
               placeholder="变量：{index} {medal} {user} {streak} {total} {points}"
             />
@@ -214,7 +214,7 @@ const previewMakeupSuccess = computed(() => {
             <ButtonListEditor v-model="settings.checkin_rank_buttons" />
           </NFormItem>
           <NFormItem label="排行榜空状态文案">
-            <NInput v-model:value="settings.checkin_rank_empty_text" type="textarea" :rows="2" />
+            <TelegramEditor v-model:value="settings.checkin_rank_empty_text" :rows="2" />
           </NFormItem>
           <NFormItem label="空状态附加按钮">
             <ButtonListEditor v-model="settings.checkin_rank_empty_buttons" />
@@ -248,7 +248,7 @@ const previewMakeupSuccess = computed(() => {
             <NInputNumber v-model:value="settings.checkin_calendar_delete_secs" :min="0" class="w-full" />
           </NFormItem>
           <NFormItem label="日历无记录提示">
-            <NInput v-model:value="settings.checkin_calendar_empty_text" />
+            <TelegramEditor v-model:value="settings.checkin_calendar_empty_text" :rows="2" />
           </NFormItem>
         </NForm>
         <NForm label-placement="left" label-width="150">
@@ -267,7 +267,7 @@ const previewMakeupSuccess = computed(() => {
         <!-- 日历消息 -->
         <div class="space-y-2">
           <div class="font-semibold text-sm text-slate-700">签到日历消息</div>
-          <NInput v-model:value="settings.checkin_calendar_template" type="textarea" :rows="4" />
+          <TelegramEditor v-model:value="settings.checkin_calendar_template" :rows="4" />
           <ButtonListEditor v-model="settings.checkin_calendar_buttons" />
           <div class="bg-slate-900 text-slate-100 rounded-lg p-3 text-xs whitespace-pre-wrap">
             <div class="text-sky-400 font-semibold mb-1">👁 签到日历预览</div>
@@ -284,7 +284,7 @@ const previewMakeupSuccess = computed(() => {
         <!-- 补签日期选择 -->
         <div class="space-y-2">
           <div class="font-semibold text-sm text-slate-700">补签日期选择消息</div>
-          <NInput v-model:value="settings.checkin_makeup_select_template" type="textarea" :rows="4" />
+          <TelegramEditor v-model:value="settings.checkin_makeup_select_template" :rows="4" />
           <ButtonListEditor v-model="settings.checkin_makeup_select_buttons" />
           <div class="bg-slate-900 text-slate-100 rounded-lg p-3 text-xs whitespace-pre-wrap">
             <div class="text-indigo-400 font-semibold mb-1">👁 补签日期选择预览</div>
@@ -302,7 +302,7 @@ const previewMakeupSuccess = computed(() => {
         <!-- 补签成功 -->
         <div class="space-y-2">
           <div class="font-semibold text-sm text-slate-700">补签成功消息</div>
-          <NInput v-model:value="settings.checkin_makeup_success_template" type="textarea" :rows="4" />
+          <TelegramEditor v-model:value="settings.checkin_makeup_success_template" :rows="4" />
           <ButtonListEditor v-model="settings.checkin_makeup_success_buttons" />
           <div class="bg-slate-900 text-slate-100 rounded-lg p-3 text-xs whitespace-pre-wrap">
             <div class="text-emerald-400 font-semibold mb-1">👁 补签成功预览</div>

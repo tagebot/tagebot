@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TelegramEditor from '../components/TelegramEditor.vue'
 import { computed, ref, onMounted, watch } from 'vue'
 import {
   NAlert, NCard, NSelect, NTabs, NTabPane, NForm, NFormItem, NSwitch, NInput,
@@ -28,6 +29,7 @@ const newFilter = ref({
 const broadcast = ref({
   bot_id: '',
   content: '',
+  parse_mode: 'HTML',
   target_group_ids: [] as string[],
   topic_id: null as number | null,
 })
@@ -229,9 +231,8 @@ async function testBroadcast() {
               <NSwitch v-model:value="currentGroup.settings.delete_join_service_msg" />
             </NFormItem>
             <NFormItem label="欢迎语模板 (HTML)">
-              <NInput
+              <TelegramEditor
                 v-model:value="currentGroup.settings.welcome_text"
-                type="textarea"
                 :rows="3"
                 placeholder="支持变量：{user}、{group}"
               />
@@ -389,7 +390,7 @@ async function testBroadcast() {
               <NInputNumber v-model:value="broadcast.topic_id" clearable :min="1" :precision="0" />
             </NFormItem>
             <NFormItem label="广播内容（支持 HTML 标签）">
-              <NInput v-model:value="broadcast.content" type="textarea" :rows="4" placeholder="输入广播公告内容..." />
+              <TelegramEditor v-model:value="broadcast.content" :rows="4" placeholder="输入广播公告内容..." />
             </NFormItem>
             <p class="mb-3 text-xs text-slate-500">测试发送会向所选列表中的第一个群组发送一条实际消息，不写入广播记录。Topic ID 仅用于 Forum 群；普通群和频道会发送到主聊天。</p>
             <NSpace vertical class="w-full">

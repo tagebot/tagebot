@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TelegramEditor from '../components/TelegramEditor.vue'
 import { computed, ref, onMounted, watch } from 'vue'
 import { NAlert, NCard, NForm, NFormItem, NSelect, NInputNumber, NInput, NButton, NTable, NTag, NEmpty, NSpace, useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
@@ -17,6 +18,7 @@ const form = ref({
   target_group_ids: [] as string[],
   topic_id: null as number | null,
   content: '',
+  parse_mode: 'HTML',
 })
 const availableGroups = computed(() => groupStore.groups.filter(g => g.bot_id === form.value.bot_id))
 watch(() => form.value.bot_id, () => {
@@ -111,7 +113,7 @@ async function testSend() {
             <NInputNumber v-model:value="form.topic_id" clearable :show-button="false" :min="1" :precision="0" class="w-full" />
           </NFormItem>
           <NFormItem label="广播正文（支持 HTML 富文本标签）">
-            <NInput v-model:value="form.content" type="textarea" :rows="5" placeholder="<b>重要通知</b>：..." />
+            <TelegramEditor v-model:value="form.content" :rows="5" placeholder="<b>重要通知</b>：..." />
           </NFormItem>
           <p class="mb-3 text-xs text-slate-500">测试发送会向所选列表中的第一个群组发送一条实际消息，不写入广播记录。Topic ID 仅用于 Forum 群；普通群和频道会发送到主聊天。</p>
           <NSpace vertical class="w-full">

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TelegramEditor from '../components/TelegramEditor.vue'
 import { ref, onMounted, watch } from 'vue'
 import { NCard, NForm, NFormItem, NInputNumber, NInput, NSelect, NSwitch, NButton, NSpace, NTag, NEmpty, useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
@@ -89,7 +90,7 @@ async function removeFilter(id: string) {
               { label: '删除并封禁', value: 'ban' },
             ]"
           />
-          <NInput v-model:value="newFilter.reply_text" placeholder="提示文案（可选，支持 {user}）" class="md:col-span-2" />
+          <TelegramEditor v-model:value="newFilter.reply_text" placeholder="提示文案（可选，支持 {user}）" class="md:col-span-2" />
           <NSpace align="center" class="md:col-span-2">
             <NSwitch v-model:value="newFilter.is_regex"><template #checked>正则</template><template #unchecked>词组</template></NSwitch>
             <NButton type="primary" @click="addFilter">新增</NButton>
