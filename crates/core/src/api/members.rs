@@ -77,7 +77,7 @@ pub async fn set_member_custom_tags(
         return Err(AppError::BadRequest("Telegram 用户 ID 无效".into()));
     }
     let _lock = crate::engine::lottery::acquire_command_config_lock(&group_id)?;
-    let (group, _) = ensure_group_access(&state, &auth, &group_id).await?;
+    let (group, bot) = ensure_group_access(&state, &auth, &group_id).await?;
     let Some(_member) = state.storage.get_member(&group_id, tg_user_id).await? else {
         return Err(AppError::NotFound("群成员档案不存在，请先同步或让成员在群内发言".into()));
     };
@@ -92,7 +92,17 @@ pub async fn set_member_custom_tags(
     state.storage.set_member_custom_tag_ids(&group_id, tg_user_id, &tag_ids).await?;
     let labels: Vec<&str> = group.settings.custom_user_tags.iter()
         .filter(|tag| selected.contains(tag.id.as_str())).map(|tag| tag.label.as_str()).collect();
-    Ok(Json(json!({ "ok": true, "custom_tags": labels, "tag_ids": tag_ids })))
+    let warning=if group.settings.telegram_level_tags_enabled {
+        match crate::engine::levels::sync_member(&state,&group,&bot,tg_user_id).await {
+            Ok(result) if result["status"]=="skipped" => Some(result["reason"].as_str().unwrap_or("Telegram 标签同步已跳过").to_string()),
+            Ok(_) => None,
+            Err(error) => {
+                let _=state.storage.save_level_sync_job(&group_id,0,Utc::now().timestamp()+30,Some(&error.to_string())).await;
+                Some(format!("自定义标签已保存，但 Telegram 标签同步失败：{error}"))
+            }
+        }
+    } else { None };
+    Ok(Json(json!({ "ok": true, "custom_tags": labels, "tag_ids": tag_ids, "warning":warning })))
 }
 
 #[derive(Deserialize)]

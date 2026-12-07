@@ -16,6 +16,44 @@ use uuid::Uuid;
 
 #[derive(Default)]
 struct FakeTelegram { calls: Mutex<Vec<(String, Value)>> }
+
+struct CurfewTelegram { permissions:Mutex<Value> }
+#[async_trait]
+impl HttpClient for CurfewTelegram {
+    async fn post_json(&self,url:&str,body:&Value)->AppResult<Value> {
+        match url.rsplit('/').next().unwrap_or("") {
+            "getChat"=>Ok(json!({"ok":true,"result":{"id":body["chat_id"],"type":"supergroup","permissions":self.permissions.lock().unwrap().clone()}})),
+            "setChatPermissions"=>{*self.permissions.lock().unwrap()=body["permissions"].clone();Ok(json!({"ok":true,"result":true}))},
+            _=>Err(AppError::Telegram("unexpected".into())),
+        }
+    }
+    async fn get_json(&self,_:&str)->AppResult<Value>{Err(AppError::Telegram("unexpected".into()))}
+}
+
+#[tokio::test]
+async fn curfew_restores_send_permissions_without_overwriting_other_changes_and_excludes_other_bots() {
+    let (mut state,repo,_http,bot,mut group,path)=fixture().await;
+    group.settings.curfew.commands_enabled=true;
+    let http=Arc::new(CurfewTelegram{permissions:Mutex::new(json!({"can_send_messages":true,"can_send_photos":false,"can_send_videos":true,"can_invite_users":true}))});
+    state.http=http.clone();
+    assert!(teleops_core::engine::curfew::reconcile(&state,&group,Some(true)).await.unwrap());
+    assert_eq!(http.permissions.lock().unwrap()["can_send_messages"],false);
+    let mut other_bot=bot.clone();other_bot.id="other-bot".into();other_bot.tg_bot_id+=1;repo.create_bot(&other_bot).await.unwrap();
+    let mut other=group.clone();other.id="other-group".into();other.bot_id=other_bot.id.clone();repo.upsert_group(&other).await.unwrap();
+    assert!(matches!(teleops_core::engine::curfew::reconcile(&state,&other,Some(false)).await,Err(AppError::Conflict(_))));
+    http.permissions.lock().unwrap()["can_invite_users"]=json!(false);
+    assert!(!teleops_core::engine::curfew::reconcile(&state,&group,Some(false)).await.unwrap());
+    let permissions=http.permissions.lock().unwrap().clone();
+    assert_eq!(permissions["can_send_messages"],true);assert_eq!(permissions["can_send_photos"],false);assert_eq!(permissions["can_send_videos"],true);assert_eq!(permissions["can_invite_users"],false);
+    assert!(teleops_core::engine::curfew::reconcile(&state,&group,Some(true)).await.unwrap());
+    http.permissions.lock().unwrap()["can_send_photos"]=json!(true);
+    assert!(matches!(teleops_core::engine::curfew::reconcile(&state,&group,Some(false)).await,Err(AppError::Conflict(_))));
+    assert_eq!(http.permissions.lock().unwrap()["can_send_photos"],true);
+    assert_eq!(repo.get_curfew_state(group.tg_chat_id).await.unwrap().unwrap().phase,"on");
+    http.permissions.lock().unwrap()["can_send_photos"]=json!(false);
+    assert!(!teleops_core::engine::curfew::reconcile(&state,&group,Some(false)).await.unwrap());
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
 #[async_trait]
 impl HttpClient for FakeTelegram {
     async fn post_json(&self, url: &str, body: &Value) -> AppResult<Value> {
@@ -55,6 +93,32 @@ async fn fixture() -> (AppState, Arc<SqliteStorage>, Arc<FakeTelegram>, BotRecor
     repo.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let state = AppState{storage:repo.clone(),http:http.clone(),app_secret:"secret".into(),public_url:String::new()};
     (state, repo, http, bot, group, path)
+}
+
+#[tokio::test]
+async fn administrator_queries_replied_members_points_with_private_feedback() {
+    let (state,repo,http,bot,group,path)=fixture().await;
+    repo.atomic_adjust_points(&teleops_core::models::PointsLedger{id:"seed-query".into(),group_id:group.id.clone(),tg_user_id:2,delta:77,balance_after:77,source:"test".into(),remark:String::new(),created_at:1}).await.unwrap();
+    let update:Update=serde_json::from_value(json!({"update_id":25,"message":{"message_id":25,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":1,"first_name":"Admin"},"text":"查积分","reply_to_message":{"message_id":8,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"first_name":"Member"}}}})).unwrap();
+    process_update(&state,&bot,update).await.unwrap();
+    let calls=http.calls.lock().unwrap();
+    let sent=&calls.iter().find(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("77 分")).unwrap().1;
+    assert_eq!(sent["ephemeral_message_parameters"]["receiver_user_id"],1);
+    assert!(sent.get("reply_to_message_id").is_none());
+    drop(calls);drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn ephemeral_admin_adjustments_use_update_id_for_safe_retries() {
+    let (state,repo,http,bot,group,path)=fixture().await;
+    let make=|update_id|->Update {serde_json::from_value(json!({"update_id":update_id,"message":{"message_id":0,"ephemeral_message_id":7,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":1,"first_name":"Admin"},"text":"/addpoints 10","reply_to_message":{"message_id":8,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"first_name":"Member"}}}})).unwrap()};
+    process_update(&state,&bot,make(31)).await.unwrap();
+    process_update(&state,&bot,make(32)).await.unwrap();
+    process_update(&state,&bot,make(32)).await.unwrap();
+    assert_eq!(repo.get_member(&group.id,2).await.unwrap().unwrap().points,20);
+    let calls=http.calls.lock().unwrap();
+    assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().is_some_and(|s|s.contains("用户 User 的积分")) && body["ephemeral_message_parameters"]["receiver_user_id"]==1));
+    drop(calls);drop(state);drop(repo);let _=std::fs::remove_file(path);
 }
 
 #[tokio::test]
@@ -217,6 +281,52 @@ async fn same_telegram_group_can_use_multiple_bots_with_separate_permissions_and
     let (first, second) = (ensure_group_access(&state,&auth("owner"),&group.id).await.unwrap(),ensure_group_access(&state,&auth("owner"),&other.id).await.unwrap());
     assert_ne!(first.1.id,second.1.id);
     drop(state); drop(repo); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn lottery_list_is_bound_to_internal_group_and_bot_for_admins_and_operators() {
+    use teleops_core::api::lotteries::{list_lotteries, LotteryQuery};
+    use teleops_core::models::{GroupAccessGrant, Lottery};
+    use axum::extract::Query;
+    let (state, repo, _http, bot, group, path) = fixture().await;
+    let mut second_bot = bot.clone(); second_bot.id="bot-b".into(); second_bot.tg_bot_id=901;
+    repo.create_bot(&second_bot).await.unwrap();
+    let mut other=group.clone(); other.id="group-b".into(); other.bot_id=second_bot.id.clone();
+    repo.upsert_group(&other).await.unwrap();
+    repo.grant_group_access(&GroupAccessGrant{group_id:other.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    let req = |gid: &str, title: &str| -> CreateLotteryReq { serde_json::from_value(json!({"group_id":gid,"title":title,"prize":"礼物"})).unwrap() };
+    let Json(first)=create_lottery(State(state.clone()),auth("owner"),Json(req(&group.id,"A活动"))).await.unwrap();
+    let _=create_lottery(State(state.clone()),auth("owner"),Json(req(&other.id,"B活动"))).await.unwrap();
+    let mut bad: Lottery=serde_json::from_value(first["lottery"].clone()).unwrap();
+    bad.id="broken-cross-bot".into(); bad.bot_id=second_bot.id.clone(); bad.title="错误归属".into();
+    repo.create_lottery(&bad).await.unwrap();
+    let root=AuthUser(JwtClaims{sub:"root".into(),username:"root".into(),role:"super_admin".into(),exp:i64::MAX,iat:1,account_version:Some(1)});
+    for who in [root,auth("owner")] {
+        let Json(a)=list_lotteries(State(state.clone()),who.clone(),Query(LotteryQuery{group_id:Some(group.id.clone())})).await.unwrap();
+        let Json(b)=list_lotteries(State(state.clone()),who,Query(LotteryQuery{group_id:Some(other.id.clone())})).await.unwrap();
+        assert_eq!(a["lotteries"].as_array().unwrap().len(),1);
+        assert_eq!(a["lotteries"][0]["title"],"A活动");
+        assert_eq!(b["lotteries"].as_array().unwrap().len(),1);
+        assert_eq!(b["lotteries"][0]["title"],"B活动");
+    }
+    drop(state); drop(repo); let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn redemption_cannot_be_redeemed_from_a_different_selected_group() {
+    use teleops_core::api::mall::{use_redemption_code, UseCodeReq};
+    use teleops_core::models::{GroupAccessGrant, MallRedemption};
+    let (state, repo, _http, _bot, group, path) = fixture().await;
+    let mut other=group.clone();other.id="group-b".into();other.tg_chat_id=-200;repo.upsert_group(&other).await.unwrap();
+    repo.grant_group_access(&GroupAccessGrant{group_id:other.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    let redemption=MallRedemption{id:"redemption".into(),item_id:"item".into(),item_title:"gift".into(),group_id:group.id.clone(),tg_user_id:7,display_name:"user".into(),cost_points:1,redeem_code:"CODE-123".into(),status:"pending".into(),used_by:String::new(),used_at:None,created_at:1};
+    repo.create_redemption(&redemption).await.unwrap();
+    let req = |group_id: &str| UseCodeReq{code:"CODE-123".into(),group_id:Some(group_id.into())};
+    assert!(matches!(use_redemption_code(State(state.clone()),auth("owner"),Json(req(&other.id))).await,Err(AppError::BadRequest(_))));
+    assert_eq!(repo.get_redemption_by_code("CODE-123").await.unwrap().unwrap().status,"pending");
+    let _=use_redemption_code(State(state.clone()),auth("owner"),Json(req(&group.id))).await.unwrap();
+    assert_eq!(repo.get_redemption_by_code("CODE-123").await.unwrap().unwrap().status,"used");
+    drop(state); drop(repo); let _=std::fs::remove_file(path);
 }
 
 #[tokio::test]

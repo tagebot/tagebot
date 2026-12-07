@@ -29,7 +29,7 @@ test('level editor saves validated group settings and never applies an old save 
   const dom = new JSDOM('<div id="app"></div>', { url: 'https://admin.example.test/points/levels' })
   for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'Event']) globalThis[key] = dom.window[key]
   const { reactive, createApp, nextTick } = await import('vue')
-  const initial = { points_levels: [{ label: '新人', min_points: 0 }, { label: '骨干', min_points: 100 }], telegram_level_tags_enabled: true, checkin_enabled: true }
+  const initial = { points_levels: [{ label: '新人', min_points: 0 }, { label: '骨干', min_points: 100 }], telegram_level_tags_enabled: true, checkin_enabled: true, level_content_permissions:{enabled:true, rules:[{min_points:0,photos:false}], notices:{},whitelist_add_command:'加入白名单',whitelist_remove_command:'移出白名单'} }
   globalThis.__botUiTestGroupStore = reactive({ currentGroupId: 'one', currentGroup: { id: 'one', settings: initial } })
   const calls = []
   let finishSave
@@ -60,6 +60,9 @@ test('level editor saves validated group settings and never applies an old save 
     assert.equal(globalThis.__botUiTestGroupStore.currentGroup.settings.points_levels[0].label, '新人')
     label.value = '见习'
     label.dispatchEvent(new Event('input', { bubbles: true }))
+    const photoNotice = document.querySelector('input[placeholder="图片提示词"]')
+    photoNotice.value = '达到{required_level}才能发图'
+    photoNotice.dispatchEvent(new Event('input', { bubbles:true }))
     await nextTick()
     saveButton.click()
     await nextTick()
@@ -68,6 +71,9 @@ test('level editor saves validated group settings and never applies an old save 
     assert.equal(calls[0].body.points_levels[0].label, '见习')
     assert.equal(calls[0].body.checkin_enabled, true)
     assert.equal(calls[0].body.telegram_level_tags_enabled, true)
+    assert.equal(calls[0].body.level_content_permissions.rules[0].photos, false)
+    assert.equal(calls[0].body.level_content_permissions.notices.photos, '达到{required_level}才能发图')
+    assert.equal(calls[0].body.level_content_permissions.whitelist_add_command, '加入白名单')
     globalThis.__botUiTestGroupStore.currentGroupId = 'two'
     globalThis.__botUiTestGroupStore.currentGroup = { id: 'two', settings: { points_levels: [{ label: '新群等级', min_points: 0 }], telegram_level_tags_enabled: false } }
     finishSave({ ok: true })

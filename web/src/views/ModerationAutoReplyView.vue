@@ -9,6 +9,7 @@ import NoGroupSelected from '../components/NoGroupSelected.vue'
 const groupStore = useGroupStore()
 const message = useMessage()
 const rules = ref<any[]>([])
+let rulesRequest = 0
 const form = ref({
   keyword: '',
   match_type: 'contains',
@@ -19,12 +20,22 @@ const form = ref({
 })
 
 async function loadRules() {
-  if (!groupStore.currentGroupId) return
-  const res = await apiFetch(`/api/groups/${groupStore.currentGroupId}/auto-replies`)
-  rules.value = res.rules || []
+  const request = ++rulesRequest
+  const groupId = groupStore.currentGroupId
+  rules.value = []
+  if (!groupId) return
+  try {
+    const res = await apiFetch(`/api/groups/${groupId}/auto-replies`)
+    if (request === rulesRequest && groupStore.currentGroupId === groupId) rules.value = res.rules || []
+  } catch (e: any) {
+    if (request === rulesRequest && groupStore.currentGroupId === groupId) message.error(e.message || '加载自动回复失败')
+  }
 }
 
-watch(() => groupStore.currentGroupId, loadRules)
+watch(() => groupStore.currentGroupId, () => {
+  form.value = { keyword: '', match_type: 'contains', reply_text: '', delete_trigger: false, delete_after_secs: 0, priority: 0 }
+  void loadRules()
+}, { flush: 'sync' })
 onMounted(loadRules)
 
 async function addRule() {

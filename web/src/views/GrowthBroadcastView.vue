@@ -20,6 +20,8 @@ const form = ref({
   content: '',
   parse_mode: 'HTML',
 })
+const currentHistory = computed(() => history.value.filter(task =>
+  groupStore.currentGroupId && Array.isArray(task.target_group_ids) && task.target_group_ids.includes(groupStore.currentGroupId)))
 const availableGroups = computed(() => groupStore.groups.filter(g => g.bot_id === form.value.bot_id))
 watch(() => form.value.bot_id, () => {
   const allowed = new Set(availableGroups.value.map(g => g.id))
@@ -30,8 +32,12 @@ async function loadData() {
   const [bRes, hRes] = await Promise.all([apiFetch('/api/bots'), apiFetch('/api/broadcasts')])
   bots.value = bRes.bots || []
   history.value = hRes.broadcasts || []
-  if (bots.value.length > 0 && !form.value.bot_id) {
-    form.value.bot_id = bots.value[0].id
+  if (!form.value.bot_id) {
+    const current = groupStore.groups.find(g => g.id === groupStore.currentGroupId)
+    if (current && bots.value.some(bot => bot.id === current.bot_id)) {
+      form.value.bot_id = current.bot_id
+      form.value.target_group_ids = [current.id]
+    }
   }
 }
 
@@ -130,8 +136,8 @@ async function testSend() {
         </div>
       </NAlert>
 
-      <NCard title="📜 最近广播发送记录" class="rounded-xl shadow-sm">
-        <NEmpty v-if="history.length === 0" description="暂无广播记录" />
+      <NCard title="📜 最近 50 条广播中的当前群记录" class="rounded-xl shadow-sm">
+        <NEmpty v-if="currentHistory.length === 0" :description="groupStore.currentGroupId ? '最近 50 条广播中没有当前群的记录' : '请先选择管理群组'" />
         <NTable v-else size="small" :bordered="false">
           <thead>
             <tr>
@@ -142,7 +148,7 @@ async function testSend() {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="h in history" :key="h.id">
+            <tr v-for="h in currentHistory" :key="h.id">
               <td>{{ h.created_by }}</td>
               <td class="text-xs text-slate-600 max-w-xs truncate">{{ h.content }}</td>
               <td>{{ h.sent_count }} / {{ h.failed_count }}</td>

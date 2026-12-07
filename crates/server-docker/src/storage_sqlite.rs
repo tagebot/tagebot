@@ -4,7 +4,7 @@ use std::str::FromStr;
 use teleops_core::error::{AppError, AppResult};
 use teleops_core::models::*;
 use teleops_core::traits::StorageRepo;
-use teleops_core::{ENHANCEMENTS_SQL, INIT_SQL, PHASE1_SQL, PHASE2_SQL, PHASE3_SQL, MALL_ACCOUNTING_SQL, POINTS_MESSAGE_EVENTS_SQL, POINTS_TRANSFERS_SQL, CUSTOM_MEMBER_TAGS_SQL, GROUP_ACCESS_GRANTS_SQL};
+use teleops_core::{ENHANCEMENTS_SQL, INIT_SQL, PHASE1_SQL, PHASE2_SQL, PHASE3_SQL, MALL_ACCOUNTING_SQL, POINTS_MESSAGE_EVENTS_SQL, POINTS_TRANSFERS_SQL, CUSTOM_MEMBER_TAGS_SQL, GROUP_ACCESS_GRANTS_SQL, LEVEL_PERMISSION_WHITELIST_SQL, GROUP_CURFEW_SQL};
 use uuid::Uuid;
 
 pub struct SqliteStorage {
@@ -69,6 +69,10 @@ impl SqliteStorage {
         }
         sqlx::raw_sql(GROUP_ACCESS_GRANTS_SQL).execute(&pool).await
             .map_err(|e| AppError::Storage(format!("migration 0010 failed: {e}")))?;
+        sqlx::raw_sql(LEVEL_PERMISSION_WHITELIST_SQL).execute(&pool).await
+            .map_err(|e| AppError::Storage(format!("migration 0011 failed: {e}")))?;
+        sqlx::raw_sql(GROUP_CURFEW_SQL).execute(&pool).await
+            .map_err(|e| AppError::Storage(format!("migration 0012 failed: {e}")))?;
 
         // Safe additive column migrations for existing DBs
         let _ = sqlx::query("ALTER TABLE lotteries ADD COLUMN conditions_json TEXT NOT NULL DEFAULT '{}'")
@@ -312,6 +316,29 @@ fn row_to_redemption(r: &sqlx::sqlite::SqliteRow) -> MallRedemption {
 
 #[async_trait]
 impl StorageRepo for SqliteStorage {
+    async fn get_curfew_state(&self, tg_chat_id: i64) -> AppResult<Option<CurfewState>> {
+        let row=sqlx::query("SELECT * FROM group_curfew_state WHERE tg_chat_id=?").bind(tg_chat_id).fetch_optional(&self.pool).await.map_err(map_err)?;
+        Ok(row.map(|r| CurfewState{tg_chat_id:r.get("tg_chat_id"),group_id:r.get("group_id"),bot_id:r.get("bot_id"),phase:r.get("phase"),original_json:r.get("original_json"),applied_json:r.get("applied_json"),override_value:r.get("override_value"),override_until:r.get("override_until"),lease_token:r.get("lease_token"),lease_until:r.get("lease_until"),last_error:r.get("last_error")}))
+    }
+    async fn claim_curfew(&self, group_id:&str, bot_id:&str, chat:i64, token:&str, now:i64)->AppResult<bool> {
+        sqlx::query("INSERT INTO group_curfew_state(tg_chat_id,group_id,bot_id,lease_token,lease_until) VALUES(?,?,?,?,?) ON CONFLICT(tg_chat_id) DO UPDATE SET original_json=CASE WHEN group_id=excluded.group_id THEN original_json ELSE '' END, applied_json=CASE WHEN group_id=excluded.group_id THEN applied_json ELSE '' END, override_value=CASE WHEN group_id=excluded.group_id THEN override_value ELSE NULL END, override_until=CASE WHEN group_id=excluded.group_id THEN override_until ELSE NULL END, group_id=excluded.group_id, bot_id=excluded.bot_id, lease_token=excluded.lease_token,lease_until=excluded.lease_until WHERE lease_until<=? AND (phase='off' OR (group_id=excluded.group_id AND bot_id=excluded.bot_id))")
+            .bind(chat).bind(group_id).bind(bot_id).bind(token).bind(now+300).bind(now).execute(&self.pool).await.map_err(map_err)?;
+        Ok(self.get_curfew_state(chat).await?.is_some_and(|s| s.lease_token==token))
+    }
+    async fn save_curfew_state(&self, s:&CurfewState)->AppResult<()> {
+        let n=sqlx::query("UPDATE group_curfew_state SET phase=?,original_json=?,applied_json=?,override_value=?,override_until=?,last_error=? WHERE tg_chat_id=? AND lease_token=?").bind(&s.phase).bind(&s.original_json).bind(&s.applied_json).bind(s.override_value).bind(s.override_until).bind(&s.last_error).bind(s.tg_chat_id).bind(&s.lease_token).execute(&self.pool).await.map_err(map_err)?.rows_affected();
+        if n!=1 { return Err(AppError::Conflict("宵禁操作锁已失效，请重试".into())); } Ok(())
+    }
+    async fn release_curfew(&self, chat:i64, token:&str)->AppResult<()> { sqlx::query("UPDATE group_curfew_state SET lease_token='',lease_until=0 WHERE tg_chat_id=? AND lease_token=?").bind(chat).bind(token).execute(&self.pool).await.map_err(map_err)?; Ok(()) }
+    async fn has_level_permission_whitelist(&self, group_id: &str, tg_user_id: i64) -> AppResult<bool> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM level_permission_whitelist WHERE group_id=? AND tg_user_id=?").bind(group_id).bind(tg_user_id).fetch_one(&self.pool).await.map_err(map_err)?;
+        Ok(count > 0)
+    }
+    async fn set_level_permission_whitelist(&self, group_id: &str, tg_user_id: i64, enabled: bool, now: i64) -> AppResult<()> {
+        if enabled { sqlx::query("INSERT INTO level_permission_whitelist(group_id,tg_user_id,created_at) VALUES(?,?,?) ON CONFLICT(group_id,tg_user_id) DO NOTHING").bind(group_id).bind(tg_user_id).bind(now).execute(&self.pool).await.map_err(map_err)?; }
+        else { sqlx::query("DELETE FROM level_permission_whitelist WHERE group_id=? AND tg_user_id=?").bind(group_id).bind(tg_user_id).execute(&self.pool).await.map_err(map_err)?; }
+        Ok(())
+    }
     async fn get_system_settings(&self) -> AppResult<SystemSettings> {
         let row = sqlx::query("SELECT value_json FROM system_settings WHERE key = 'global'")
             .fetch_optional(&self.pool)

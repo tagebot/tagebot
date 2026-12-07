@@ -47,7 +47,7 @@ function exportCsv() {
   URL.revokeObjectURL(url)
 }
 
-watch(() => groupStore.currentGroupId, loadLedger)
+watch(() => groupStore.currentGroupId, () => { filterUid.value = ''; void loadLedger() }, { flush: 'sync' })
 onMounted(loadLedger)
 </script>
 

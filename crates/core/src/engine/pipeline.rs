@@ -722,6 +722,7 @@ mod tests {
             sender_chat: None,
             is_automatic_forward: false,
             entities: None,
+            extra: Default::default(),
         }
     }
 

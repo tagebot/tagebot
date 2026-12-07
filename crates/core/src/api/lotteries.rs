@@ -24,13 +24,16 @@ pub async fn list_lotteries(
     auth: AuthUser,
     Query(q): Query<LotteryQuery>,
 ) -> AppResult<Json<Value>> {
-    if let Some(gid) = q.group_id.as_deref() {
-        let _ = ensure_group_access(&state, &auth, gid).await?;
-    }
+    let target = if let Some(gid) = q.group_id.as_deref() {
+        Some(ensure_group_access(&state, &auth, gid).await?.0)
+    } else { None };
     let mut lotteries = state
         .storage
         .list_lotteries(q.group_id.as_deref(), auth.owner_scope())
         .await?;
+    if let Some(group) = target {
+        lotteries.retain(|lottery| lottery.group_id == group.id && lottery.bot_id == group.bot_id);
+    }
     if !auth.is_super_admin() {
         let groups = state.storage.list_groups(None, auth.owner_scope()).await?;
         let visible: std::collections::HashSet<String> = groups.into_iter().filter(|g| !g.settings.removed_from_management).map(|g| g.id).collect();

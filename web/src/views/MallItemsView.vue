@@ -11,14 +11,27 @@ const items = ref<any[]>([])
 const showCreate = ref(false)
 const cdkeyModal = ref({ show: false, itemId: '', itemTitle: '', text: '' })
 const form = ref({ title: '', description: '', cost_points: 100, stock: -1 })
+let itemsRequest = 0
 
 async function loadItems() {
-  if (!groupStore.currentGroupId) return
-  const res = await apiFetch(`/api/groups/${groupStore.currentGroupId}/mall/items`)
-  items.value = res.items || []
+  const request = ++itemsRequest
+  const groupId = groupStore.currentGroupId
+  items.value = []
+  if (!groupId) return
+  try {
+    const res = await apiFetch(`/api/groups/${groupId}/mall/items`)
+    if (request === itemsRequest && groupStore.currentGroupId === groupId) items.value = res.items || []
+  } catch (e: any) {
+    if (request === itemsRequest && groupStore.currentGroupId === groupId) message.error(e.message || '加载商品失败')
+  }
 }
 
-watch(() => groupStore.currentGroupId, loadItems)
+watch(() => groupStore.currentGroupId, () => {
+  showCreate.value = false
+  cdkeyModal.value = { show: false, itemId: '', itemTitle: '', text: '' }
+  form.value = { title: '', description: '', cost_points: 100, stock: -1 }
+  void loadItems()
+}, { flush: 'sync' })
 onMounted(loadItems)
 
 async function createItem() {

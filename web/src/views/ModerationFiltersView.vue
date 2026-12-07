@@ -9,6 +9,7 @@ import NoGroupSelected from '../components/NoGroupSelected.vue'
 const groupStore = useGroupStore()
 const message = useMessage()
 const filters = ref<any[]>([])
+let filtersRequest = 0
 const newFilter = ref({
   name: '',
   pattern: '',
@@ -19,12 +20,22 @@ const newFilter = ref({
 })
 
 async function loadFilters() {
-  if (!groupStore.currentGroupId) return
-  const res = await apiFetch(`/api/groups/${groupStore.currentGroupId}/filters`)
-  filters.value = res.rules || []
+  const request = ++filtersRequest
+  const groupId = groupStore.currentGroupId
+  filters.value = []
+  if (!groupId) return
+  try {
+    const res = await apiFetch(`/api/groups/${groupId}/filters`)
+    if (request === filtersRequest && groupStore.currentGroupId === groupId) filters.value = res.rules || []
+  } catch (e: any) {
+    if (request === filtersRequest && groupStore.currentGroupId === groupId) message.error(e.message || '加载过滤规则失败')
+  }
 }
 
-watch(() => groupStore.currentGroupId, loadFilters)
+watch(() => groupStore.currentGroupId, () => {
+  newFilter.value = { name: '', pattern: '', is_regex: false, action: 'delete', mute_seconds: 3600, reply_text: '' }
+  void loadFilters()
+}, { flush: 'sync' })
 onMounted(loadFilters)
 
 async function saveLadder() {

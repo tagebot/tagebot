@@ -342,10 +342,17 @@ pub async fn handle_admin_command(
         admin_feedback(tg, group, msg, "ℹ️ 删除并封禁需回复目标用户的消息。").await;
         return Ok(true);
     }
-    let Some((target_id, target_mention, action_args)) = resolve_admin_target(msg, args) else {
+    let Some((target_id, mut target_mention, action_args)) = resolve_admin_target(msg, args) else {
         admin_feedback(tg, group, msg, "ℹ️ 请回复本群的实名用户消息，或附上正数用户 ID；匿名/频道消息不能作为目标。").await;
         return Ok(true);
     };
+
+    if msg.reply_to_message.is_none() {
+        target_mention = match tg.get_chat_member(group.tg_chat_id,target_id).await {
+            Ok(member) if member.user.id==target_id && member.user.display_name()!=target_id.to_string() => member.user.mention_html(),
+            _ => "该成员".to_string(),
+        };
+    }
 
     let now = Utc::now().timestamp();
     match cmd {
@@ -486,9 +493,8 @@ pub async fn handle_admin_command(
         "/info" => {
             if let Some(m) = state.storage.get_member(&group.id, target_id).await? {
                 let info = format!(
-                    "📋 <b>群成员档案</b>\n\n用户：{} (<code>{}</code>)\n段位：{}\n💰 积分：<b>{}</b>\n📅 签到：{} 次（连签 {} 天）\n💬 有效发言：{} 条\n⚠️ 警告：{} 次 | 白名单：{}",
+                    "📋 <b>群成员档案</b>\n\n用户：{}\n段位：{}\n💰 积分：<b>{}</b>\n📅 签到：{} 次（连签 {} 天）\n💬 有效发言：{} 条\n⚠️ 警告：{} 次 | 白名单：{}",
                     target_mention,
-                    m.tg_user_id,
                     escape_html(&group.settings.point_level(m.points).label),
                     m.points,
                     m.total_checkins,

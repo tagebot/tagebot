@@ -50,6 +50,7 @@ fn with_level_summary(text: &str, settings: &crate::models::GroupSettings, point
         escape_html(&level_summary(settings, points)))
 }
 
+
 #[cfg(test)]
 mod level_render_tests {
     use super::*;
@@ -171,7 +172,8 @@ async fn send_checkin_response(
         }
     };
     match result {
-        Ok(sent) => schedule_auto_delete(state, &bot.id, group.tg_chat_id, sent.message_id, delete_secs).await,
+        Ok(sent) if sent.message_id > 0 => schedule_auto_delete(state, &bot.id, group.tg_chat_id, sent.message_id, delete_secs).await,
+        Ok(_) => {},
         Err(error) => tracing::warn!(bot_id = %bot.id, group_id = %group.id, operation, error = %error,
             "Telegram failed to deliver check-in fallback"),
     }
@@ -412,7 +414,7 @@ pub async fn handle_checkin_rank_page_callback(
     let (text, kb) = render_checkin_rank_page(state, &group, page).await?;
     if let Some(m) = msg {
         let _ = tg
-            .edit_message_text(m.chat.id, m.message_id, &text, Some("HTML"), kb)
+            .edit_response(m, &text, Some("HTML"), kb)
             .await;
     }
     let _ = tg.answer_callback_query(callback_id, None, false).await;
@@ -640,7 +642,7 @@ pub async fn handle_makeup_list_callback(
 
     if let Some(m) = msg {
         let _ = tg
-            .edit_message_text(m.chat.id, m.message_id, &text, Some("HTML"), kb)
+            .edit_response(m, &text, Some("HTML"), kb)
             .await;
     }
     let _ = tg.answer_callback_query(callback_id, None, false).await;
@@ -732,7 +734,7 @@ pub async fn handle_makeup_do_callback(
 
     if let Some(m) = msg {
         let _ = tg
-            .edit_message_text(m.chat.id, m.message_id, &text, Some("HTML"), kb)
+            .edit_response(m, &text, Some("HTML"), kb)
             .await;
     }
     let _ = tg

@@ -59,9 +59,10 @@ pub async fn handle_create_red_packet(
     _member: &GroupMember,
     args: &str,
 ) -> AppResult<()> {
+    let feedback = tg.with_ephemeral_target(group.tg_chat_id,sender.id);
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.len() < 2 {
-        let _ = tg
+        let _ = feedback
             .send_message(
                 group.tg_chat_id,
                 "🧧 <b>发积分红包用法</b>：\n• 拼手气红包：<code>/hb 100 5</code>（100积分分5份）\n• 等额红包：<code>/hb 100 5 equal</code>\n• 口令红包：<code>/hb 100 5 新年快乐</code>",
@@ -77,7 +78,7 @@ pub async fn handle_create_red_packet(
     let total_points: i64 = parts[0].parse().unwrap_or(0);
     let total_count: i64 = parts[1].parse().unwrap_or(0);
     if total_points < 1 || total_count < 1 || total_count > 100 || total_points < total_count {
-        let _ = tg
+        let _ = feedback
             .send_message(
                 group.tg_chat_id,
                 "❌ 参数错误：总积分必须 ≥ 份数，且份数范围为 1~100。",
@@ -102,7 +103,10 @@ pub async fn handle_create_red_packet(
 
     let now = Utc::now().timestamp();
     let expires_at = now + 86400; // 24h expiry
-    let packet_id = red_packet_id(&bot.id, &group.id, msg.message_id);
+    let packet_id = if msg.message_id>0 { red_packet_id(&bot.id,&group.id,msg.message_id) } else {
+        let update_id=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0).ok_or_else(||AppError::BadRequest("无法确认红包指令的唯一标识".into()))?;
+        red_packet_update_id(&bot.id,&group.id,update_id)
+    };
 
     let packet = RedPacket {
         id: packet_id.clone(),
@@ -127,7 +131,7 @@ pub async fn handle_create_red_packet(
         Ok(true) => {}
         Ok(false) => return Ok(()), // Telegram retried an already-created message.
         Err(AppError::BadRequest(reason)) => {
-            let _ = tg.send_message(group.tg_chat_id, &format!("❌ {reason}"), None, None,
+            let _ = feedback.send_message(group.tg_chat_id, &format!("❌ {reason}"), None, None,
                 Some(msg.message_id), msg.message_thread_id).await;
             return Ok(());
         }
@@ -155,7 +159,7 @@ pub async fn handle_create_red_packet(
         }
         Err(_) => {
             if let Some((_, refunded)) = state.storage.cancel_unpublished_packet(&packet.id, Utc::now().timestamp()).await? {
-                let _ = tg.send_message(group.tg_chat_id,
+                let _ = feedback.send_message(group.tg_chat_id,
                     &format!("❌ 红包发送失败，已退回 {refunded} 积分。"), None, None,
                     Some(msg.message_id), msg.message_thread_id).await;
             }
@@ -175,6 +179,12 @@ fn red_packet_id(bot_id: &str, group_id: &str, message_id: i64) -> String {
     hasher.update(b"\0");
     hasher.update(message_id.to_be_bytes());
     hex::encode(&hasher.finalize()[..16])
+}
+
+/// Ephemeral message IDs can be reused; webhook update IDs are stable across
+/// retries. Keep a separate hash namespace from legacy public message IDs.
+fn red_packet_update_id(bot_id:&str,group_id:&str,update_id:i64)->String {
+    let mut hasher=Sha256::new();hasher.update(b"red-packet-update-v1\0");hasher.update(bot_id.as_bytes());hasher.update(b"\0");hasher.update(group_id.as_bytes());hasher.update(b"\0");hasher.update(update_id.to_be_bytes());hex::encode(&hasher.finalize()[..16])
 }
 
 fn format_red_packet_card(
@@ -619,6 +629,9 @@ mod tests {
         assert_ne!(id, red_packet_id("bot-b", "group-a", 42));
         assert_ne!(id, red_packet_id("bot-a", "group-b", 42));
         assert_ne!(id, red_packet_id("bot-a", "group-a", 43));
+        assert_ne!(id, red_packet_update_id("bot-a", "group-a", 42));
+        assert_eq!(red_packet_update_id("bot-a", "group-a", 42),red_packet_update_id("bot-a", "group-a", 42));
+        assert_ne!(red_packet_update_id("bot-a", "group-a", 42),red_packet_update_id("bot-a", "group-a", 43));
         assert!(format!("hb:claim:{id}").len() <= 64);
     }
 

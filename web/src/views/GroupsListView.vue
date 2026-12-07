@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { NCard, NTable, NTag, NButton, NSpace, NEmpty, NModal, NInput, NFormItem, NPopconfirm, useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
@@ -9,6 +9,8 @@ const groupStore = useGroupStore()
 const router = useRouter()
 const message = useMessage()
 const channel = ref({ show: false, id: '', title: '', description: '', role: '', canEdit: false, loading: false })
+let channelRequest = 0
+watch(() => groupStore.currentGroupId, () => { channelRequest++; channel.value.show = false }, { flush: 'sync' })
 
 onMounted(() => {
   groupStore.loadGroups()
@@ -21,28 +23,33 @@ async function switchAndGo(gid: string, path: string) {
 }
 
 async function openChannel(g: any) {
+  const request = ++channelRequest
   channel.value = { show: true, id: g.id, title: g.title, description: '', role: '', canEdit: false, loading: true }
   try {
     const data = await apiFetch(`/api/groups/${g.id}/channel`)
+    if (request !== channelRequest) return
     channel.value.title = data.channel?.title || g.title
     channel.value.description = data.channel?.description || ''
     channel.value.role = data.bot_role
     channel.value.canEdit = data.can_edit
-  } catch (e: any) { message.error(`读取频道失败：${e.message}`) }
-  finally { channel.value.loading = false }
+  } catch (e: any) { if (request === channelRequest) message.error(`读取频道失败：${e.message}`) }
+  finally { if (request === channelRequest) channel.value.loading = false }
 }
 
 async function saveChannelField(field: 'title' | 'description') {
   if (channel.value.loading) return
+  const request = channelRequest
+  const id = channel.value.id
   channel.value.loading = true
   try {
-    await apiFetch(`/api/groups/${channel.value.id}/channel/${field}`, {
+    await apiFetch(`/api/groups/${id}/channel/${field}`, {
       method: 'PUT', body: JSON.stringify({ text: channel.value[field] }),
     })
+    if (request !== channelRequest) return
     message.success(field === 'title' ? '频道名称已更新' : '频道简介已更新')
     await groupStore.loadGroups()
-  } catch (e: any) { message.error(e.message) }
-  finally { channel.value.loading = false }
+  } catch (e: any) { if (request === channelRequest) message.error(e.message) }
+  finally { if (request === channelRequest) channel.value.loading = false }
 }
 
 async function removeGroup(g: any) {

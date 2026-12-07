@@ -9,6 +9,7 @@ export const useGroupStore = defineStore('group', {
     loading: false,
     saving: false,
     loadVersion: 0,
+    selectVersion: 0,
   }),
   actions: {
     async loadGroups() {
@@ -28,6 +29,7 @@ export const useGroupStore = defineStore('group', {
             await this.selectGroup(this.currentGroupId)
           }
         } else {
+          ++this.selectVersion
           this.currentGroupId = ''
           this.currentGroup = null
           localStorage.removeItem('teleops_current_group_id')
@@ -37,6 +39,7 @@ export const useGroupStore = defineStore('group', {
       }
     },
     async selectGroup(groupId: string) {
+      const version = ++this.selectVersion
       this.currentGroupId = groupId
       this.currentGroup = null
       if (!groupId) {
@@ -47,10 +50,11 @@ export const useGroupStore = defineStore('group', {
       try {
         const res = await apiFetch(`/api/groups/${groupId}`)
         // Ignore responses for a selection that has since been cleared or changed.
-        if (this.currentGroupId !== groupId) return
+        if (version !== this.selectVersion || this.currentGroupId !== groupId) return
         this.currentGroup = res.group
         this.ensureNestedDefaults()
       } catch (error) {
+        if (version !== this.selectVersion || this.currentGroupId !== groupId) return
         if (this.currentGroupId === groupId) {
           this.currentGroupId = ''
           this.currentGroup = null

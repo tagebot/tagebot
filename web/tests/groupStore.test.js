@@ -76,3 +76,21 @@ test('older group requests cannot restore a removed group', async () => {
   assert.deepEqual(store.groups, [])
   assert.equal(localStorage.getItem('teleops_current_group_id'), null)
 })
+
+test('returning to the same group ignores its earlier unfinished request', async () => {
+  globalThis.localStorage = storage()
+  const pending = []
+  globalThis.__groupTestFetch = path => new Promise((resolve, reject) => pending.push({ path, resolve, reject }))
+  const store = useGroupStore()
+  const oldA = store.selectGroup('a')
+  const b = store.selectGroup('b')
+  const newA = store.selectGroup('a')
+  pending[2].resolve({ group: { id: 'a', title: 'new', settings: {} } })
+  await newA
+  pending[0].reject(new Error('stale'))
+  pending[1].resolve({ group: { id: 'b', settings: {} } })
+  await Promise.all([oldA, b])
+  assert.equal(store.currentGroupId, 'a')
+  assert.equal(store.currentGroup.title, 'new')
+  assert.equal(localStorage.getItem('teleops_current_group_id'), 'a')
+})

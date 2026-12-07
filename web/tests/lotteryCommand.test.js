@@ -19,12 +19,12 @@ test('lottery command validation supports literal Chinese text and normalizes sl
 test('lottery editor creates, edits and disables per-activity participation commands', async () => {
   const dom = new JSDOM('<div id="app"></div>', { url: 'https://admin.example.test/lotteries/list' })
   for (const key of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'SVGElement', 'Event']) globalThis[key] = dom.window[key]
-  const records = [{ id: 'active', title: '周年庆', status: 'active', cost_points: 20, conditions: { join_command: '周年报名' } }, { id: 'finished', title: '历史活动', status: 'drawn', conditions: {} }]
+  const records = [{ id: 'active', group_id: 'group', bot_id: 'bot-a', title: '周年庆', status: 'active', cost_points: 20, conditions: { join_command: '周年报名' } }, { id: 'finished', group_id: 'group', bot_id: 'bot-a', title: '历史活动', status: 'drawn', conditions: {} }]
   const { reactive } = await import('vue')
   globalThis.__botUiTestGroupStore = reactive({ currentGroupId: 'group' })
   const writes = []
   globalThis.__botUiTestApi = async (url, options) => {
-    if (!options) return url === '/api/groups' ? { groups: [{ id: 'other', title: '其他群', tg_chat_id: -200, chat_type: 'supergroup', is_active: true }, { id: 'group', title: '测试群', tg_chat_id: -100, chat_type: 'supergroup', is_active: true }] } : { lotteries: records }
+    if (!options) return url === '/api/groups' ? { groups: [{ id: 'other', bot_id: 'bot-b', title: '其他群', tg_chat_id: -200, chat_type: 'supergroup', is_active: true }, { id: 'group', bot_id: 'bot-a', title: '测试群', tg_chat_id: -100, chat_type: 'supergroup', is_active: true }] } : { lotteries: records }
     const body = JSON.parse(options.body)
     writes.push({ url, method: options.method, body })
     if (options.method === 'PUT') records[0].conditions.join_command = body.join_command

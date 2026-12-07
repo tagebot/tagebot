@@ -66,6 +66,53 @@ fn sender() -> User {
 }
 
 struct CostTelegram { status: &'static str, fail_member_lookup: bool, calls: Mutex<Vec<String>> }
+
+struct LevelTelegram { status: &'static str, calls: Mutex<Vec<(String, Value)>> }
+#[async_trait]
+impl HttpClient for LevelTelegram {
+    async fn post_json(&self, url: &str, body: &Value) -> AppResult<Value> {
+        let method=url.rsplit('/').next().unwrap().to_string(); self.calls.lock().unwrap().push((method.clone(),body.clone()));
+        match method.as_str() {
+            "getChatMember" => Ok(json!({"ok":true,"result":{"status":self.status,"user":{"id":body["user_id"],"first_name":"User"}}})),
+            "deleteMessage" => Ok(json!({"ok":true,"result":true})),
+            "sendMessage" => Ok(json!({"ok":true,"result":{"message_id":9,"date":1,"chat":{"id":body["chat_id"],"type":"supergroup"}}})),
+            _ => Err(AppError::Telegram("unexpected".into())),
+        }
+    }
+    async fn get_json(&self,_:&str)->AppResult<Value>{Err(AppError::Telegram("unexpected".into()))}
+}
+
+#[tokio::test]
+async fn level_whitelist_is_group_scoped_and_does_not_change_moderation_whitelist() {
+    use teleops_core::engine::level_content::{enforce,handle_whitelist};
+    use teleops_core::models::{BotRecord, LevelContentRule};
+    let path=std::env::temp_dir().join(format!("teleops-level-permissions-{}.sqlite",Uuid::new_v4()));
+    let storage=Arc::new(SqliteStorage::connect(&format!("sqlite://{}",path.display())).await.unwrap());
+    storage.atomic_adjust_points(&PointsLedger{id:"seed".into(),group_id:"group".into(),tg_user_id:101,delta:1,balance_after:1,source:"seed".into(),remark:String::new(),created_at:1}).await.unwrap();
+    let http=Arc::new(LevelTelegram{status:"member",calls:Mutex::new(vec![])});
+    let state=AppState{storage:storage.clone(),http:http.clone(),app_secret:"fixture".into(),public_url:String::new()};
+    let tg=TelegramClient::new(http.clone(),"token".into());
+    let mut g=group(); g.settings.level_content_permissions.enabled=true;
+    g.settings.level_content_permissions.rules=vec![LevelContentRule{min_points:0,photos:false,..Default::default()}];
+    g.settings.level_content_permissions.notices.insert("photos".into(),"{user} 需要 {required_level} 发图".into());
+    let member=storage.get_member("group",101).await.unwrap().unwrap();
+    let photo:Message=serde_json::from_value(json!({"message_id":10,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":101,"first_name":"User"},"photo":[{"file_id":"x"}]})).unwrap();
+    assert!(enforce(&state,&g,&tg,&photo,&sender(),&member).await.unwrap());
+    assert!(http.calls.lock().unwrap().iter().any(|(m,b)|m=="sendMessage" && b["text"].as_str().unwrap().contains("需要 青铜成员 发图")));
+    let admin_http=Arc::new(LevelTelegram{status:"administrator",calls:Mutex::new(vec![])});
+    let admin_tg=TelegramClient::new(admin_http.clone(),"token".into());
+    let command:Message=serde_json::from_value(json!({"message_id":11,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":7,"first_name":"Admin"},"text":"加入白名单","reply_to_message":photo})).unwrap();
+    let admin=command.from.as_ref().unwrap();
+    let bot:BotRecord=serde_json::from_value(json!({"id":"bot","owner_user_id":"owner","name":"bot","username":"samplebot","tg_bot_id":1,"token_encrypted":"x","webhook_secret":"x","webhook_url":"","mode":"webhook","is_active":true,"created_at":1,"updated_at":1})).unwrap();
+    assert!(handle_whitelist(&state,&bot,&g,&admin_tg,&command,Some(admin),false).await.unwrap());
+    assert!(storage.has_level_permission_whitelist("group",101).await.unwrap());
+    assert!(!storage.has_level_permission_whitelist("other",101).await.unwrap());
+    assert!(!storage.get_member("group",101).await.unwrap().unwrap().is_whitelisted);
+    assert!(!enforce(&state,&g,&tg,&photo,&sender(),&member).await.unwrap());
+    storage.set_level_permission_whitelist("group",101,false,1).await.unwrap();
+    assert!(!storage.has_level_permission_whitelist("group",101).await.unwrap());
+    drop(state); drop(storage); let _=std::fs::remove_file(path);
+}
 #[async_trait]
 impl HttpClient for CostTelegram {
     async fn post_json(&self, url: &str, _: &Value) -> AppResult<Value> {

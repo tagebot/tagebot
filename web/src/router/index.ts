@@ -10,6 +10,7 @@ import ModerationAntiSpamView from '../views/ModerationAntiSpamView.vue'
 import ModerationFiltersView from '../views/ModerationFiltersView.vue'
 import ModerationAutoReplyView from '../views/ModerationAutoReplyView.vue'
 import ModerationReportsView from '../views/ModerationReportsView.vue'
+import CurfewView from '../views/CurfewView.vue'
 import MembersView from '../views/MembersView.vue'
 import EngagementCheckinView from '../views/EngagementCheckinView.vue'
 import EngagementInteractiveView from '../views/EngagementInteractiveView.vue'
@@ -51,6 +52,7 @@ const router = createRouter({
         { path: 'moderation/filters', name: 'mod-filters', component: ModerationFiltersView },
         { path: 'moderation/auto-reply', name: 'mod-autoreply', component: ModerationAutoReplyView },
         { path: 'moderation/reports', name: 'mod-reports', component: ModerationReportsView },
+        { path: 'moderation/curfew', name: 'mod-curfew', component: CurfewView },
 
         // 3. 群友与活跃治理
         { path: 'members/list', name: 'members-list', component: MembersView },

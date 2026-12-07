@@ -4,6 +4,28 @@ use super::*;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn curfew_and_level_whitelist_are_scoped_and_curfew_claims_are_exclusive() {
+    let (repo,prefix)=fixture().await;
+    let group=format!("{prefix}-group");let bot=format!("{prefix}-bot");
+    let chat=-((Uuid::new_v4().as_u128() % 1_000_000_000_000_u128) as i64)-1;
+    repo.set_level_permission_whitelist(&group,77,true,1).await.unwrap();
+    assert!(repo.has_level_permission_whitelist(&group,77).await.unwrap());
+    assert!(!repo.has_level_permission_whitelist("unrelated",77).await.unwrap());
+    assert!(repo.claim_curfew(&group,&bot,chat,"first",100).await.unwrap());
+    assert!(!repo.claim_curfew("other","bot2",chat,"second",100).await.unwrap());
+    let mut state=repo.get_curfew_state(chat).await.unwrap().unwrap();state.phase="on".into();repo.save_curfew_state(&state).await.unwrap();
+    repo.release_curfew(chat,"first").await.unwrap();
+    assert!(!repo.claim_curfew("other","bot2",chat,"second",101).await.unwrap());
+    assert!(repo.claim_curfew(&group,&bot,chat,"third",101).await.unwrap());
+    let mut state=repo.get_curfew_state(chat).await.unwrap().unwrap();state.phase="off".into();repo.save_curfew_state(&state).await.unwrap();repo.release_curfew(chat,"third").await.unwrap();
+    assert!(repo.claim_curfew("other","bot2",chat,"fourth",102).await.unwrap());
+    repo.set_level_permission_whitelist(&group,77,false,1).await.unwrap();
+    assert!(!repo.has_level_permission_whitelist(&group,77).await.unwrap());
+    sqlx::query("DELETE FROM group_curfew_state WHERE tg_chat_id=$1").bind(chat).execute(&repo.pool).await.unwrap();
+}
+
 async fn fixture() -> (Arc<PostgresStorage>, String) {
     let url = std::env::var("TELEOPS_TEST_POSTGRES_URL")
         .expect("TELEOPS_TEST_POSTGRES_URL must point to a disposable test database");

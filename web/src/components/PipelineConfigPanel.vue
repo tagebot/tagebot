@@ -19,6 +19,7 @@ const emit = defineEmits<{
 
 const message = useMessage()
 const autoReplies = ref<any[]>([])
+let autoRepliesRequest = 0
 const newReply = ref({
   keyword: '',
   match_type: 'contains',
@@ -41,17 +42,23 @@ function ensureObjects() {
 ensureObjects()
 
 async function loadAutoReplies() {
-  if (!props.groupId) return
+  const request = ++autoRepliesRequest
+  const groupId = props.groupId
+  autoReplies.value = []
+  if (!groupId) return
   try {
-    const res = await apiFetch(`/api/groups/${props.groupId}/auto-replies`)
-    autoReplies.value = res.rules || []
-  } catch {}
+    const res = await apiFetch(`/api/groups/${groupId}/auto-replies`)
+    if (request === autoRepliesRequest && props.groupId === groupId) autoReplies.value = res.rules || []
+  } catch (e: any) {
+    if (request === autoRepliesRequest && props.groupId === groupId) message.error(e.message || '加载自动回复失败')
+  }
 }
 
 watch(() => props.groupId, () => {
   ensureObjects()
-  loadAutoReplies()
-})
+  newReply.value = { keyword: '', match_type: 'contains', reply_text: '', delete_trigger: false, delete_after_secs: 0, priority: 0 }
+  void loadAutoReplies()
+}, { flush: 'sync' })
 onMounted(loadAutoReplies)
 
 async function addAutoReply() {

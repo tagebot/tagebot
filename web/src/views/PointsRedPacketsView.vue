@@ -8,18 +8,22 @@ import NoGroupSelected from '../components/NoGroupSelected.vue'
 const groupStore = useGroupStore()
 const message = useMessage()
 const packets = ref<any[]>([])
+let packetsRequest = 0
 
 async function loadPackets() {
-  if (!groupStore.currentGroupId) return
+  const request = ++packetsRequest
+  const groupId = groupStore.currentGroupId
+  packets.value = []
+  if (!groupId) return
   try {
-    const res = await apiFetch(`/api/groups/${groupStore.currentGroupId}/red-packets`)
-    packets.value = res.red_packets || []
+    const res = await apiFetch(`/api/groups/${groupId}/red-packets`)
+    if (request === packetsRequest && groupStore.currentGroupId === groupId) packets.value = res.red_packets || []
   } catch (e: any) {
-    message.error(e.message)
+    if (request === packetsRequest && groupStore.currentGroupId === groupId) message.error(e.message)
   }
 }
 
-watch(() => groupStore.currentGroupId, loadPackets)
+watch(() => groupStore.currentGroupId, loadPackets, { flush: 'sync' })
 onMounted(loadPackets)
 </script>
 

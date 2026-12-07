@@ -188,6 +188,29 @@ fn row_to_redemption(r: &sqlx::postgres::PgRow) -> MallRedemption {
 
 #[async_trait]
 impl StorageRepo for PostgresStorage {
+    async fn get_curfew_state(&self, tg_chat_id: i64) -> AppResult<Option<CurfewState>> {
+        let row=sqlx::query("SELECT * FROM group_curfew_state WHERE tg_chat_id=$1").bind(tg_chat_id).fetch_optional(&self.pool).await.map_err(map_err)?;
+        Ok(row.map(|r| CurfewState{tg_chat_id:r.get("tg_chat_id"),group_id:r.get("group_id"),bot_id:r.get("bot_id"),phase:r.get("phase"),original_json:r.get("original_json"),applied_json:r.get("applied_json"),override_value:r.get("override_value"),override_until:r.get("override_until"),lease_token:r.get("lease_token"),lease_until:r.get("lease_until"),last_error:r.get("last_error")}))
+    }
+    async fn claim_curfew(&self, group_id:&str, bot_id:&str, chat:i64, token:&str, now:i64)->AppResult<bool> {
+        sqlx::query("INSERT INTO group_curfew_state(tg_chat_id,group_id,bot_id,lease_token,lease_until) VALUES($1,$2,$3,$4,$5) ON CONFLICT(tg_chat_id) DO UPDATE SET original_json=CASE WHEN group_curfew_state.group_id=excluded.group_id THEN group_curfew_state.original_json ELSE '' END, applied_json=CASE WHEN group_curfew_state.group_id=excluded.group_id THEN group_curfew_state.applied_json ELSE '' END, override_value=CASE WHEN group_curfew_state.group_id=excluded.group_id THEN group_curfew_state.override_value ELSE NULL END, override_until=CASE WHEN group_curfew_state.group_id=excluded.group_id THEN group_curfew_state.override_until ELSE NULL END, group_id=excluded.group_id, bot_id=excluded.bot_id, lease_token=excluded.lease_token,lease_until=excluded.lease_until WHERE group_curfew_state.lease_until<=$6 AND (group_curfew_state.phase='off' OR (group_curfew_state.group_id=excluded.group_id AND group_curfew_state.bot_id=excluded.bot_id))")
+            .bind(chat).bind(group_id).bind(bot_id).bind(token).bind(now+300).bind(now).execute(&self.pool).await.map_err(map_err)?;
+        Ok(self.get_curfew_state(chat).await?.is_some_and(|s| s.lease_token==token))
+    }
+    async fn save_curfew_state(&self, s:&CurfewState)->AppResult<()> {
+        let n=sqlx::query("UPDATE group_curfew_state SET phase=$1,original_json=$2,applied_json=$3,override_value=$4,override_until=$5,last_error=$6 WHERE tg_chat_id=$7 AND lease_token=$8").bind(&s.phase).bind(&s.original_json).bind(&s.applied_json).bind(s.override_value).bind(s.override_until).bind(&s.last_error).bind(s.tg_chat_id).bind(&s.lease_token).execute(&self.pool).await.map_err(map_err)?.rows_affected();
+        if n!=1 { return Err(AppError::Conflict("宵禁操作锁已失效，请重试".into())); } Ok(())
+    }
+    async fn release_curfew(&self, chat:i64, token:&str)->AppResult<()> { sqlx::query("UPDATE group_curfew_state SET lease_token='',lease_until=0 WHERE tg_chat_id=$1 AND lease_token=$2").bind(chat).bind(token).execute(&self.pool).await.map_err(map_err)?; Ok(()) }
+    async fn has_level_permission_whitelist(&self, group_id: &str, tg_user_id: i64) -> AppResult<bool> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM level_permission_whitelist WHERE group_id=$1 AND tg_user_id=$2").bind(group_id).bind(tg_user_id).fetch_one(&self.pool).await.map_err(map_err)?;
+        Ok(count > 0)
+    }
+    async fn set_level_permission_whitelist(&self, group_id: &str, tg_user_id: i64, enabled: bool, now: i64) -> AppResult<()> {
+        if enabled { sqlx::query("INSERT INTO level_permission_whitelist(group_id,tg_user_id,created_at) VALUES($1,$2,$3) ON CONFLICT(group_id,tg_user_id) DO NOTHING").bind(group_id).bind(tg_user_id).bind(now).execute(&self.pool).await.map_err(map_err)?; }
+        else { sqlx::query("DELETE FROM level_permission_whitelist WHERE group_id=$1 AND tg_user_id=$2").bind(group_id).bind(tg_user_id).execute(&self.pool).await.map_err(map_err)?; }
+        Ok(())
+    }
     async fn get_system_settings(&self) -> AppResult<SystemSettings> {
         let row = sqlx::query("SELECT value_json FROM system_settings WHERE key = 'global'")
             .fetch_optional(&self.pool)

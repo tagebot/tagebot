@@ -17,3 +17,5 @@ pub const POINTS_MESSAGE_EVENTS_SQL: &str = include_str!("../../../migrations/00
 pub const POINTS_TRANSFERS_SQL: &str = include_str!("../../../migrations/0008_points_transfers.sql");
 pub const CUSTOM_MEMBER_TAGS_SQL: &str = include_str!("../../../migrations/0009_custom_user_member_tags.sql");
 pub const GROUP_ACCESS_GRANTS_SQL: &str = include_str!("../../../migrations/0010_group_access_grants.sql");
+pub const LEVEL_PERMISSION_WHITELIST_SQL: &str = include_str!("../../../migrations/0011_level_permission_whitelist.sql");
+pub const GROUP_CURFEW_SQL: &str = include_str!("../../../migrations/0012_group_curfew.sql");

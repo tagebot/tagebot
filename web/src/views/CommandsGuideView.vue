@@ -20,6 +20,7 @@ const memberCmds = [
 
 const adminCmds = [
   { cmd: '/warn [原因]', desc: '（回复或带ID）警告成员，满阈值自动触发禁言/封禁' },
+  { cmd: '查积分', desc: '管理员回复群友消息，查询该成员在当前群的积分' },
   { cmd: '/unwarn / /resetwarn', desc: '撤销一次警告 / 清零该成员全部警告记录' },
   { cmd: '/mute [10m|2h|7d]', desc: '按指定时长禁言成员（默认 60 分钟）' },
   { cmd: '/unmute', desc: '立即解除成员禁言状态' },

@@ -32,7 +32,15 @@ async fn sync_member_with_client(state: &AppState, group: &GroupRecord, tg: &Tel
         return Ok(json!({"status":"skipped","reason":"同步已关闭或群组已变更"}));
     }
     let member = state.storage.get_member(&group.id, uid).await?.ok_or_else(||AppError::NotFound("成员不存在".into()))?;
-    let tag = current_group.settings.point_level(member.points).label;
+    // Telegram has one member-tag slot. An assigned custom tag takes
+    // precedence; configuration order is the deterministic tie-breaker.
+    let custom=current_group.settings.custom_user_tags.iter().find(|tag|member.custom_tag_ids.contains(&tag.id));
+    let tag=if let Some(custom)=custom {
+        if custom.label.chars().count()>16 || custom.label.chars().any(|c|matches!(c as u32,0x1f000..=0x1faff | 0x2600..=0x27bf | 0xfe0f | 0x200d)) {
+            return Err(AppError::BadRequest("优先自定义标签不符合 Telegram 要求：最多 16 字且不能含表情，请修改标签后重试".into()));
+        }
+        custom.label.clone()
+    } else {current_group.settings.point_level(member.points).label};
     if role.tag.as_deref() == Some(&tag) { return Ok(json!({"status":"unchanged","tag":tag})); }
     if !tg.set_chat_member_tag(group.tg_chat_id, uid, &tag).await? {
         return Err(AppError::Telegram("Telegram 未确认成员标签更新".into()));

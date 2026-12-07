@@ -259,11 +259,10 @@ pub async fn handle_use_code_command(
         .send_message(
             msg.chat.id,
             &format!(
-                "✅ <b>核销成功！</b>\n\n🔑 核销码：<code>{}</code>\n🎁 商品：<b>{}</b>\n👤 兑换人：{} (<code>{}</code>)\n👮 核销人：{}",
+                "✅ <b>核销成功！</b>\n\n🔑 核销码：<code>{}</code>\n🎁 商品：<b>{}</b>\n👤 兑换人：{}\n👮 核销人：{}",
                 escape_html(&code),
                 escape_html(&redemption.item_title),
-                escape_html(&redemption.display_name),
-                redemption.tg_user_id,
+                escape_html(if redemption.display_name.trim().is_empty() || redemption.display_name.trim().parse::<i64>().is_ok() { "未知用户" } else { &redemption.display_name }),
                 escape_html(&sender.display_name())
             ),
             Some("HTML"),

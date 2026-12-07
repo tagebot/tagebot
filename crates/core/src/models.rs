@@ -568,6 +568,10 @@ pub struct GroupSettings {
     pub anti_flood: AntiFloodConfig, // M2-12 刷屏处理
     #[serde(default)]
     pub report: ReportConfig, // M2-02 群聊举报
+    #[serde(default)]
+    pub level_content_permissions: LevelContentConfig,
+    #[serde(default)]
+    pub curfew: CurfewConfig,
 
     // Moderation
     #[serde(default = "default_warn_mute_limit")]
@@ -764,6 +768,8 @@ impl Default for GroupSettings {
             lang_whitelist: LangWhitelistConfig::default(),
             anti_flood: AntiFloodConfig::default(),
             report: ReportConfig::default(),
+            level_content_permissions: LevelContentConfig::default(),
+            curfew: CurfewConfig::default(),
             warn_mute_threshold: default_warn_mute_limit(),
             warn_ban_threshold: default_warn_ban_limit(),
             warn_mute_seconds: default_mute_secs(),
@@ -821,6 +827,80 @@ impl Default for GroupSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurfewConfig {
+    #[serde(default)] pub schedule_enabled: bool,
+    #[serde(default)] pub commands_enabled: bool,
+    #[serde(default)] pub windows: Vec<CurfewWindow>,
+    #[serde(default = "default_curfew_start_command")] pub start_command: String,
+    #[serde(default = "default_curfew_end_command")] pub end_command: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurfewWindow { pub weekdays: Vec<u8>, pub start_minute: u16, pub end_minute: u16 }
+fn default_curfew_start_command() -> String { "上课".into() }
+fn default_curfew_end_command() -> String { "下课".into() }
+impl Default for CurfewConfig {
+    fn default() -> Self { Self { schedule_enabled:false, commands_enabled:false, windows:Vec::new(), start_command:default_curfew_start_command(), end_command:default_curfew_end_command() } }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurfewState {
+    pub tg_chat_id: i64, pub group_id: String, pub bot_id: String, pub phase: String,
+    pub original_json: String, pub applied_json: String, pub override_value: Option<i64>, pub override_until: Option<i64>,
+    pub lease_token: String, pub lease_until: i64, pub last_error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LevelContentConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub rules: Vec<LevelContentRule>,
+    #[serde(default = "default_level_content_notice")]
+    pub notice: String,
+    #[serde(default)]
+    pub notices: std::collections::HashMap<String, String>,
+    #[serde(default = "default_level_allow_command")]
+    pub whitelist_add_command: String,
+    #[serde(default = "default_level_remove_command")]
+    pub whitelist_remove_command: String,
+    #[serde(default = "default_level_added_notice")]
+    pub whitelist_added_notice: String,
+    #[serde(default = "default_level_removed_notice")]
+    pub whitelist_removed_notice: String,
+}
+
+fn default_level_allow_command() -> String { "加入白名单".into() }
+fn default_level_remove_command() -> String { "移出白名单".into() }
+fn default_level_added_notice() -> String { "已将 {user} 加入等级权限白名单。".into() }
+fn default_level_removed_notice() -> String { "已将 {user} 移出等级权限白名单。".into() }
+
+fn default_level_content_notice() -> String {
+    "{user}，当前等级为「{level}」，需要达到「{required_level}」才可以发送{type}。请继续提升等级！".into()
+}
+
+impl Default for LevelContentConfig {
+    fn default() -> Self { Self { enabled: false, rules: Vec::new(), notice: default_level_content_notice(), notices: Default::default(), whitelist_add_command:default_level_allow_command(), whitelist_remove_command:default_level_remove_command(), whitelist_added_notice:default_level_added_notice(), whitelist_removed_notice:default_level_removed_notice() } }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LevelContentRule {
+    pub min_points: i64,
+    #[serde(default = "default_true")] pub text: bool,
+    #[serde(default = "default_true")] pub stickers: bool,
+    #[serde(default = "default_true")] pub photos: bool,
+    #[serde(default = "default_true")] pub videos: bool,
+    #[serde(default = "default_true")] pub links: bool,
+    #[serde(default = "default_true")] pub documents: bool,
+    #[serde(default = "default_true")] pub audio: bool,
+    #[serde(default = "default_true")] pub voice: bool,
+    #[serde(default = "default_true")] pub polls: bool,
+}
+
+impl Default for LevelContentRule {
+    fn default() -> Self { Self { min_points: 0, text: true, stickers: true, photos: true, videos: true, links: true, documents:true, audio:true, voice:true, polls:true } }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PointsLevel {
     pub label: String,
@@ -848,6 +928,19 @@ pub fn default_points_levels() -> Vec<PointsLevel> {
 }
 
 impl GroupSettings {
+    pub fn validate_level_content_permissions(&self) -> Result<(), &'static str> {
+        let cfg = &self.level_content_permissions;
+        if cfg.notice.chars().count() > 500 { return Err("等级权限提示词最多 500 字"); }
+        if cfg.notices.len() > 9 || cfg.notices.iter().any(|(kind, text)| !["text", "stickers", "photos", "videos", "links", "documents", "audio", "voice", "polls"].contains(&kind.as_str()) || text.chars().count() > 500) { return Err("等级权限分类提示词无效或超过 500 字"); }
+        if cfg.whitelist_added_notice.chars().count() > 500 || cfg.whitelist_removed_notice.chars().count() > 500 { return Err("白名单提示词最多 500 字"); }
+        let mut thresholds = std::collections::HashSet::new();
+        for rule in &cfg.rules {
+            if !self.points_levels.iter().any(|level| level.min_points == rule.min_points) || !thresholds.insert(rule.min_points) {
+                return Err("等级权限必须对应不重复的等级积分门槛");
+            }
+        }
+        Ok(())
+    }
     pub fn validate_custom_user_tags(&self) -> Result<(), &'static str> {
         if self.custom_user_tags.len() > 30 {
             return Err("自定义用户标签最多 30 个");

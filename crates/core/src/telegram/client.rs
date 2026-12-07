@@ -56,6 +56,7 @@ pub struct TelegramClient {
     http: Arc<dyn HttpClient>,
     token: String,
     api_base: String,
+    ephemeral_target: Option<(i64, i64)>,
 }
 
 impl TelegramClient {
@@ -64,6 +65,7 @@ impl TelegramClient {
             http,
             token,
             api_base: "https://api.telegram.org".to_string(),
+            ephemeral_target: None,
         }
     }
 
@@ -89,6 +91,10 @@ impl TelegramClient {
 
     pub async fn get_chat_full(&self, chat_id: i64) -> AppResult<ChatFullInfo> {
         self.call("getChat", json!({"chat_id": chat_id})).await
+    }
+
+    pub async fn set_chat_permissions(&self, chat_id: i64, permissions: &Value) -> AppResult<bool> {
+        self.call("setChatPermissions", json!({"chat_id":chat_id,"permissions":permissions,"use_independent_chat_permissions":true})).await
     }
 
     pub async fn set_chat_title(&self, chat_id: i64, title: &str) -> AppResult<bool> {
@@ -137,8 +143,14 @@ impl TelegramClient {
     }
 
     pub async fn set_my_commands(&self, commands: &[BotCommand]) -> AppResult<bool> {
+        let commands:Vec<Value>=commands.iter().map(|command|json!({"command":command.command,"description":command.description,"is_ephemeral":true})).collect();
         self.call("setMyCommands", json!({ "commands": commands }))
             .await
+    }
+
+    /// Keep bot feedback visible only to a real user in the originating group.
+    pub fn with_ephemeral_target(&self, chat_id:i64, user_id:i64)->Self {
+        Self {http:self.http.clone(),token:self.token.clone(),api_base:self.api_base.clone(),ephemeral_target:Some((chat_id,user_id))}
     }
 
     pub async fn send_message(
@@ -161,7 +173,9 @@ impl TelegramClient {
         if let Some(rm) = reply_markup {
             body["reply_markup"] = serde_json::to_value(rm).unwrap_or(Value::Null);
         }
-        if let Some(rid) = reply_to_message_id {
+        let ephemeral=self.ephemeral_target.filter(|(group,_)|*group==chat_id);
+        if let Some((_,user_id))=ephemeral { body["ephemeral_message_parameters"]=json!({"receiver_user_id":user_id}); }
+        if let Some(rid) = reply_to_message_id.filter(|_|ephemeral.is_none()) {
             body["reply_to_message_id"] = json!(rid);
         }
         if let Some(tid) = message_thread_id {
@@ -193,6 +207,16 @@ impl TelegramClient {
         self.call("editMessageText", body).await
     }
 
+    pub async fn edit_response(&self, message:&Message, text:&str, parse_mode:Option<&str>, reply_markup:Option<InlineKeyboardMarkup>)->AppResult<Value> {
+        if let (Some(id),Some(user))=(message.extra.get("ephemeral_message_id").and_then(Value::as_i64),message.extra.get("receiver_user").and_then(|v|v.get("id")).and_then(Value::as_i64)) {
+            let mut body=json!({"chat_id":message.chat.id,"receiver_user_id":user,"ephemeral_message_id":id,"text":telegram_message_text(text,parse_mode)});
+            if let Some(mode)=parse_mode {body["parse_mode"]=json!(mode)}
+            if let Some(markup)=reply_markup {body["reply_markup"]=serde_json::to_value(markup).unwrap_or(Value::Null)}
+            return self.call("editEphemeralMessageText",body).await;
+        }
+        self.edit_message_text(message.chat.id,message.message_id,text,parse_mode,reply_markup).await
+    }
+
     pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> AppResult<bool> {
         self.call(
             "deleteMessage",
@@ -202,6 +226,12 @@ impl TelegramClient {
             }),
         )
         .await
+    }
+
+    pub async fn delete_incoming(&self, message:&Message, sender_id:i64)->AppResult<bool> {
+        if message.message_id>0 {return self.delete_message(message.chat.id,message.message_id).await;}
+        let id=message.extra.get("ephemeral_message_id").and_then(Value::as_i64).filter(|id|*id>0).ok_or_else(||AppError::BadRequest("无法识别临时消息".into()))?;
+        self.call("deleteEphemeralMessage",json!({"chat_id":message.chat.id,"receiver_user_id":sender_id,"ephemeral_message_id":id})).await
     }
 
     pub async fn pin_chat_message(

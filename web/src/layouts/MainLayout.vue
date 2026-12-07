@@ -13,6 +13,13 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const groupStore = useGroupStore()
+// Recreate group-specific pages when the selected group changes. This closes
+// dialogs and clears unsent forms that were opened for the previous group.
+const groupScopedPrefixes = ['/onboarding/', '/moderation/', '/members/', '/engagement/', '/points/', '/mall/', '/lotteries/']
+const pageKey = computed(() => {
+  const scoped = groupScopedPrefixes.some(prefix => route.path.startsWith(prefix)) || route.path === '/growth/invites' || route.path === '/growth/broadcast'
+  return scoped ? `${route.fullPath}:${groupStore.currentGroupId || 'none'}` : route.fullPath
+})
 const message = useMessage()
 const appVersion = ref('')
 
@@ -77,6 +84,7 @@ const menuOptions = computed(() => {
         { label: '⚔️ 敏感词与处罚阶梯', key: '/moderation/filters' },
         { label: '💬 关键词自动回复', key: '/moderation/auto-reply' },
         { label: '🚨 群聊举报配置', key: '/moderation/reports' },
+        { label: '🔇 群宵禁管理', key: '/moderation/curfew' },
       ],
     },
     {
@@ -233,7 +241,7 @@ watch(
       </NLayoutHeader>
 
       <NLayoutContent class="p-6 bg-slate-50 min-h-[calc(100vh-60px)]">
-        <router-view />
+        <router-view v-slot="{ Component }"><component :is="Component" :key="pageKey" /></router-view>
       </NLayoutContent>
     </NLayout>
   </NLayout>

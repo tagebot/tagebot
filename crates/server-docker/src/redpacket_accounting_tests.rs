@@ -529,6 +529,24 @@ async fn engine_refunds_when_telegram_send_fails_and_retry_does_not_debit_again(
 }
 
 #[tokio::test]
+async fn ephemeral_redpacket_commands_use_update_ids_and_publish_once() {
+    let (pool,path)=fixture().await;
+    let (state,http,bot,group,mut msg,sender)=engine_fixture(&path,false,false).await;
+    let member=state.storage.get_member("group",1).await.unwrap().unwrap();
+    let tg=state.tg_client_with_token("dummy-token".into());
+    msg.message_id=0;msg.extra.insert("ephemeral_message_id".into(),serde_json::json!(7));
+    msg.extra.insert("__teleops_update_id".into(),serde_json::json!(501));
+    handle_create_red_packet(&state,&bot,&group,&tg,&msg,&sender,&member,"100 2").await.unwrap();
+    handle_create_red_packet(&state,&bot,&group,&tg,&msg,&sender,&member,"100 2").await.unwrap();
+    msg.extra.insert("__teleops_update_id".into(),serde_json::json!(502));
+    handle_create_red_packet(&state,&bot,&group,&tg,&msg,&sender,&member,"100 2").await.unwrap();
+    assert_eq!(scalar(&pool,"SELECT points FROM group_members WHERE id='creator'").await,800);
+    assert_eq!(scalar(&pool,"SELECT COUNT(*) FROM red_packets").await,2);
+    assert_eq!(http.packet_sends.load(Ordering::SeqCst),2);
+    drop(state);pool.close().await;let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn engine_message_id_update_does_not_undo_claim_during_send() {
     let (pool, path) = fixture().await;
     let (state, http, bot, group, msg, sender) = engine_fixture(&path, false, true).await;

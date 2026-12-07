@@ -536,6 +536,27 @@ macro_rules! d1_all {
 
 #[async_trait]
 impl StorageRepo for D1Storage {
+    async fn get_curfew_state(&self, chat:i64)->AppResult<Option<CurfewState>> {
+        d1_first!(self,"SELECT * FROM group_curfew_state WHERE tg_chat_id=?",vec![Self::jv_i64(chat)],CurfewState)
+    }
+    async fn claim_curfew(&self, group:&str, bot:&str, chat:i64, token:&str, now:i64)->AppResult<bool> {
+        d1_exec!(self,"INSERT INTO group_curfew_state(tg_chat_id,group_id,bot_id,lease_token,lease_until) VALUES(?,?,?,?,?) ON CONFLICT(tg_chat_id) DO UPDATE SET original_json=CASE WHEN group_id=excluded.group_id THEN original_json ELSE '' END, applied_json=CASE WHEN group_id=excluded.group_id THEN applied_json ELSE '' END, override_value=CASE WHEN group_id=excluded.group_id THEN override_value ELSE NULL END, override_until=CASE WHEN group_id=excluded.group_id THEN override_until ELSE NULL END, group_id=excluded.group_id, bot_id=excluded.bot_id, lease_token=excluded.lease_token,lease_until=excluded.lease_until WHERE lease_until<=? AND (phase='off' OR (group_id=excluded.group_id AND bot_id=excluded.bot_id))",vec![Self::jv_i64(chat),Self::jv_str(group),Self::jv_str(bot),Self::jv_str(token),Self::jv_i64(now+300),Self::jv_i64(now)])?;
+        Ok(self.get_curfew_state(chat).await?.is_some_and(|s|s.lease_token==token))
+    }
+    async fn save_curfew_state(&self,s:&CurfewState)->AppResult<()> {
+        d1_exec!(self,"UPDATE group_curfew_state SET phase=?,original_json=?,applied_json=?,override_value=?,override_until=?,last_error=? WHERE tg_chat_id=? AND lease_token=?",vec![Self::jv_str(&s.phase),Self::jv_str(&s.original_json),Self::jv_str(&s.applied_json),Self::jv_opt_i64(s.override_value),Self::jv_opt_i64(s.override_until),Self::jv_str(&s.last_error),Self::jv_i64(s.tg_chat_id),Self::jv_str(&s.lease_token)])?;
+        if !self.get_curfew_state(s.tg_chat_id).await?.is_some_and(|v|v.lease_token==s.lease_token) { return Err(AppError::Conflict("宵禁操作锁已失效，请重试".into())); } Ok(())
+    }
+    async fn release_curfew(&self,chat:i64,token:&str)->AppResult<()> { d1_exec!(self,"UPDATE group_curfew_state SET lease_token='',lease_until=0 WHERE tg_chat_id=? AND lease_token=?",vec![Self::jv_i64(chat),Self::jv_str(token)])?; Ok(()) }
+    async fn has_level_permission_whitelist(&self, group_id: &str, tg_user_id: i64) -> AppResult<bool> {
+        let row = d1_first!(self, "SELECT COUNT(*) AS cnt FROM level_permission_whitelist WHERE group_id=? AND tg_user_id=?", vec![Self::jv_str(group_id),Self::jv_i64(tg_user_id)], CountRow)?;
+        Ok(row.is_some_and(|r|r.cnt > 0))
+    }
+    async fn set_level_permission_whitelist(&self, group_id: &str, tg_user_id: i64, enabled: bool, now: i64) -> AppResult<()> {
+        if enabled { d1_exec!(self, "INSERT INTO level_permission_whitelist(group_id,tg_user_id,created_at) VALUES(?,?,?) ON CONFLICT(group_id,tg_user_id) DO NOTHING", vec![Self::jv_str(group_id),Self::jv_i64(tg_user_id),Self::jv_i64(now)])?; }
+        else { d1_exec!(self, "DELETE FROM level_permission_whitelist WHERE group_id=? AND tg_user_id=?", vec![Self::jv_str(group_id),Self::jv_i64(tg_user_id)])?; }
+        Ok(())
+    }
     async fn get_system_settings(&self) -> AppResult<SystemSettings> {
         let row = d1_first!(self, "SELECT value_json FROM system_settings WHERE key = 'global'", vec![], SettingsRow)?;
         Ok(row

@@ -9,29 +9,39 @@ const groupStore = useGroupStore()
 const message = useMessage()
 const verifyCode = ref('')
 const redemptions = ref<any[]>([])
+let redemptionsRequest = 0
 
 async function loadRedemptions() {
-  if (!groupStore.currentGroupId) return
-  const res = await apiFetch(`/api/groups/${groupStore.currentGroupId}/mall/redemptions`)
-  redemptions.value = res.redemptions || []
+  const request = ++redemptionsRequest
+  const groupId = groupStore.currentGroupId
+  redemptions.value = []
+  if (!groupId) return
+  try {
+    const res = await apiFetch(`/api/groups/${groupId}/mall/redemptions`)
+    if (request === redemptionsRequest && groupStore.currentGroupId === groupId) redemptions.value = res.redemptions || []
+  } catch (e: any) {
+    if (request === redemptionsRequest && groupStore.currentGroupId === groupId) message.error(e.message || '加载兑换记录失败')
+  }
 }
 
-watch(() => groupStore.currentGroupId, loadRedemptions)
+watch(() => groupStore.currentGroupId, () => { verifyCode.value = ''; void loadRedemptions() }, { flush: 'sync' })
 onMounted(loadRedemptions)
 
 async function redeemByCode(code?: string) {
   const c = (code || verifyCode.value).trim()
-  if (!c) return
+  const groupId = groupStore.currentGroupId
+  if (!c || !groupId) return
   try {
     await apiFetch('/api/mall/redeem-code', {
       method: 'POST',
-      body: JSON.stringify({ code: c }),
+      body: JSON.stringify({ code: c, group_id: groupId }),
     })
+    if (groupStore.currentGroupId !== groupId) return
     message.success(`核销码 ${c} 核销成功！`)
     verifyCode.value = ''
     await loadRedemptions()
   } catch (e: any) {
-    message.error(e.message)
+    if (groupStore.currentGroupId === groupId) message.error(e.message)
   }
 }
 </script>

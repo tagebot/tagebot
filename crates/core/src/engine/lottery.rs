@@ -434,8 +434,8 @@ pub async fn validate_join_command(state: &AppState, group: &GroupRecord, comman
     let reserved=["/start","/checkin","/sign","/my","/me","/level","/top","/rank","/help","/shop","/mall","/use","/invite","/invitelink","/invitetop","/settings","/panel","/hb","/redpacket","/report","/admin","/manage","/addpoints","/removepoints","/ban","/dban","/unban","/kick","/mute","/unmute","/warn","/unwarn","/resetwarn","/wl","/unwl","/info","/myredemptions","/mywins","/prize","/verifywin"];
     let lower=normalized.to_ascii_lowercase();
     let built_in=reserved.iter().any(|name|*name==lower || name.trim_start_matches('/')==lower)
-        || ["加分","加积分","增加积分","减分","扣分","扣积分","减少积分","封禁","解封","禁言","解除禁言","踢出","警告","查询信息","管理"].contains(&normalized.as_str());
-    if built_in || [&group.settings.checkin_keyword,&group.settings.checkin_rank_command,
+        || ["加分","加积分","增加积分","减分","扣分","扣积分","减少积分","查积分","封禁","解封","禁言","解除禁言","踢出","警告","查询信息","管理"].contains(&normalized.as_str());
+    if built_in || (group.settings.curfew.commands_enabled && [&group.settings.curfew.start_command,&group.settings.curfew.end_command].iter().any(|s|normalize_join_command(s).ok().as_deref()==Some(normalized.as_str()))) || (group.settings.level_content_permissions.enabled && [&group.settings.level_content_permissions.whitelist_add_command, &group.settings.level_content_permissions.whitelist_remove_command].iter().any(|s|normalize_join_command(s).ok().as_deref()==Some(normalized.as_str()))) || [&group.settings.checkin_keyword,&group.settings.checkin_rank_command,
         &group.settings.checkin_calendar_command,&group.settings.lottery.query_command,&group.settings.report.command].iter().any(|s|normalize_join_command(s).ok().as_deref()==Some(normalized.as_str())) {
         return Err(AppError::BadRequest("报名口令不能与签到或机器人已有指令重复".into()));
     }

@@ -33,6 +33,7 @@ fn points_alias(name: &str) -> Option<&'static str> {
     match name {
         "加分" | "加积分" | "增加积分" => Some("addpoints"),
         "减分" | "扣分" | "扣积分" | "减少积分" => Some("removepoints"),
+        "查积分" => Some("checkpoints"),
         _ => None,
     }
 }
@@ -145,6 +146,7 @@ pub fn parse_group_command(text: &str, username: &str) -> ParsedGroupCommand {
         "警告" => "warn".to_string(),
         "查询信息" => "info".to_string(),
         "管理" => "admin".to_string(),
+        "查积分" => "checkpoints".to_string(),
         _ if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
             name.to_ascii_lowercase()
         }
@@ -218,6 +220,8 @@ fn parse_adjustment(msg: &Message, command: &str, args: &str) -> Result<Adjustme
 }
 
 async fn reply(tg: &TelegramClient, group: &GroupRecord, msg: &Message, text: &str) {
+    // Anonymous admin messages do not reveal a recipient for private replies.
+    if msg.sender_chat.is_some() { return; }
     if let Err(error) = tg
         .send_message(
             group.tg_chat_id,
@@ -304,6 +308,23 @@ pub fn is_anonymous_group_admin_message(msg: &Message) -> bool {
         && msg.forward_origin.is_none() && msg.forward_from.is_none() && msg.forward_from_chat.is_none()
 }
 
+/// Read a replied-to member's points without changing that member's balance.
+pub async fn handle_query_points(state: &AppState, bot: &BotRecord, group: &GroupRecord, tg: &TelegramClient, msg: &Message, sender: Option<&TgUser>, command: &str, args: &str) -> AppResult<bool> {
+    if command != "/checkpoints" { return Ok(false); }
+    if !args.is_empty() || group.bot_id != bot.id || msg.chat.id != group.tg_chat_id || !group.is_active { reply(tg,group,msg,"请回复本群用户消息并发送「查积分」。").await; return Ok(true); }
+    let authorized = if msg.sender_chat.is_some() { is_anonymous_group_admin_message(msg) } else if let Some(user)=sender.filter(|u| !u.is_bot && u.id > 0) {
+        tg.get_chat_member(group.tg_chat_id,user.id).await.is_ok_and(|role|role.user.id==user.id && matches!(role.status.as_str(),"creator"|"administrator"))
+    } else { false };
+    if !authorized { reply(tg,group,msg,"仅本群管理员可以查询其他成员积分。").await; return Ok(true); }
+    let target=msg.reply_to_message.as_ref().filter(|reply|reply.chat.id==msg.chat.id && reply.sender_chat.is_none()).and_then(|reply|reply.from.as_ref()).filter(|user|!user.is_bot && user.id>0);
+    let Some(target)=target else { reply(tg,group,msg,"请回复本群真实用户的消息后发送「查积分」。").await; return Ok(true); };
+    match state.storage.get_member(&group.id,target.id).await? {
+        Some(member) => reply(tg,group,msg,&format!("{} 的当前积分：{} 分。",target.display_name(),member.points)).await,
+        None => reply(tg,group,msg,"该成员暂无本群积分档案。").await,
+    }
+    Ok(true)
+}
+
 async fn execute_points_adjustment(
     state: &AppState, bot: &BotRecord, group: &GroupRecord, tg: &TelegramClient,
     msg: &Message, command: &str, args: &str, actor: &str,
@@ -315,7 +336,7 @@ async fn execute_points_adjustment(
             return Ok(true);
         }
     };
-    match tg
+    let target_name = match tg
         .get_chat_member(group.tg_chat_id, adjustment.target_id)
         .await
     {
@@ -325,7 +346,10 @@ async fn execute_points_adjustment(
                 && (matches!(
                     member.status.as_str(),
                     "creator" | "administrator" | "member"
-                ) || (member.status == "restricted" && member.is_member == Some(true))) => {}
+                ) || (member.status == "restricted" && member.is_member == Some(true))) => {
+                    let name=member.user.display_name();
+                    if name == adjustment.target_id.to_string() { "该成员".to_string() } else { name }
+                }
         Ok(_) => {
             reply(
                 tg,
@@ -346,11 +370,14 @@ async fn execute_points_adjustment(
             .await;
             return Ok(true);
         }
-    }
+    };
+    let event_key=if msg.message_id>0 { msg.message_id.to_string() } else if let Some(id)=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) { format!("update:{}",id) } else {
+        reply(tg,group,msg,"❌ 无法确认该指令的唯一标识，请重试。").await;return Ok(true);
+    };
     let ledger = PointsLedger {
         // Telegram message IDs are unique within a chat; namespace by bot and
         // internal group as well so retries cannot apply the same change twice.
-        id: format!("group-adjust:{}:{}:{}", bot.id, group.id, msg.message_id),
+        id: format!("group-adjust:{}:{}:{}", bot.id, group.id, event_key),
         group_id: group.id.clone(),
         tg_user_id: adjustment.target_id,
         delta: adjustment.delta,
@@ -367,7 +394,7 @@ async fn execute_points_adjustment(
                 msg,
                 &format!(
                     "✅ 已调整用户 {} 的积分：{:+}，该次操作后余额：{}。",
-                    adjustment.target_id, adjustment.delta, balance
+                    target_name, adjustment.delta, balance
                 ),
             )
             .await;

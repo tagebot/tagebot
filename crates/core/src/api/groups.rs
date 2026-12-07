@@ -47,6 +47,22 @@ pub async fn get_group(
     Ok(Json(json!({ "ok": true, "group": group })))
 }
 
+pub async fn get_curfew(State(state):State<AppState>,auth:AuthUser,Path(id):Path<String>)->AppResult<Json<Value>> {
+    let (group,_)=ensure_group_access(&state,&auth,&id).await?;
+    let record=state.storage.get_curfew_state(group.tg_chat_id).await?;
+    let result=match record {Some(s) if s.group_id==id => json!({"phase":s.phase,"last_error":s.last_error,"override_until":s.override_until}),Some(s) if s.phase!="off" => json!({"phase":"other_bot","last_error":"该 Telegram 群由其他 Bot 管理宵禁"}),_=>json!({"phase":"off","last_error":""})};
+    Ok(Json(json!({"ok":true,"curfew":result})))
+}
+
+#[derive(Deserialize)]
+pub struct CurfewAction { pub enabled:bool }
+pub async fn set_curfew(State(state):State<AppState>,auth:AuthUser,Path(id):Path<String>,Json(action):Json<CurfewAction>)->AppResult<Json<Value>> {
+    let (group,_)=ensure_group_access(&state,&auth,&id).await?;
+    if action.enabled && !group.settings.curfew.commands_enabled && !group.settings.curfew.schedule_enabled {return Err(AppError::BadRequest("请先启用并保存宵禁配置".into()));}
+    let active=crate::engine::curfew::reconcile(&state,&group,Some(action.enabled)).await?;
+    Ok(Json(json!({"ok":true,"active":active})))
+}
+
 fn require_channel(group: &crate::models::GroupRecord) -> AppResult<()> {
     if group.chat_type != "channel" {
         return Err(AppError::BadRequest("此操作仅适用于频道".into()));
@@ -121,11 +137,31 @@ pub async fn update_group_settings(
     Path(id): Path<String>,
     Json(mut settings): Json<GroupSettings>,
 ) -> AppResult<Json<Value>> {
-    let _ = ensure_group_access(&state, &auth, &id).await?;
+    let (existing_group, _) = ensure_group_access(&state, &auth, &id).await?;
     // The removal flag is controlled exclusively by channel management.
     settings.removed_from_management = false;
     let command_lock = crate::engine::lottery::acquire_command_config_lock(&id)?;
     settings.validate_points_levels().map_err(|message| AppError::BadRequest(message.into()))?;
+    settings.validate_level_content_permissions().map_err(|message| AppError::BadRequest(message.into()))?;
+    let curfew=&settings.curfew;
+    if curfew.windows.len()>20 || curfew.windows.iter().any(|w| w.weekdays.is_empty() || w.weekdays.iter().any(|d| !(1..=7).contains(d)) || w.start_minute>=1440 || w.end_minute>=1440 || w.start_minute==w.end_minute) || (curfew.schedule_enabled && (curfew.windows.is_empty() || !(-12..=14).contains(&settings.timezone_offset_hours))) { return Err(AppError::BadRequest("宵禁时段、星期或群组时区无效".into())); }
+    if !curfew.schedule_enabled && !curfew.commands_enabled && state.storage.get_curfew_state(existing_group.tg_chat_id).await?.is_some_and(|s|s.group_id==id && s.phase!="off") { return Err(AppError::Conflict("请先解除当前宵禁，再停用宵禁功能".into())); }
+    if curfew.commands_enabled {
+        let mut validation_group=existing_group.clone(); validation_group.settings=settings.clone(); validation_group.settings.curfew.commands_enabled=false;
+        let start=crate::engine::lottery::validate_join_command(&state,&validation_group,&curfew.start_command,None).await?;
+        let end=crate::engine::lottery::validate_join_command(&state,&validation_group,&curfew.end_command,None).await?;
+        if start.is_empty() || end.is_empty() || start.eq_ignore_ascii_case(&end) {return Err(AppError::BadRequest("宵禁开启和解除指令必须非空且不同".into()));}
+    }
+    if settings.level_content_permissions.enabled {
+        let mut validation_group = existing_group.clone();
+        validation_group.settings = settings.clone();
+        validation_group.settings.level_content_permissions.enabled = false;
+        let add = crate::engine::lottery::validate_join_command(&state, &validation_group, &settings.level_content_permissions.whitelist_add_command, None).await?;
+        let remove = crate::engine::lottery::validate_join_command(&state, &validation_group, &settings.level_content_permissions.whitelist_remove_command, None).await?;
+        if add.is_empty() || remove.is_empty() || add.eq_ignore_ascii_case(&remove) { return Err(AppError::BadRequest("白名单添加和移除指令必须非空且不同".into())); }
+        let commands = [&settings.checkin_keyword, &settings.checkin_rank_command, &settings.checkin_calendar_command, &settings.lottery.query_command, &settings.report.command];
+        if commands.iter().any(|cmd| crate::engine::lottery::normalize_join_command(cmd).ok().is_some_and(|c| c.eq_ignore_ascii_case(&add) || c.eq_ignore_ascii_case(&remove))) { return Err(AppError::BadRequest("白名单指令不能与签到、举报或抽奖查询指令重复".into())); }
+    }
     settings.validate_custom_user_tags().map_err(|message| AppError::BadRequest(message.into()))?;
     crate::engine::pipeline::validate_report_command(&settings)?;
     let private_invite_aliases = ["邀请", "邀请链接", "专属邀请", "invite", "/invite", "/invitelink", "/invitetop"];

@@ -175,6 +175,9 @@ async fn telegram_false_never_reports_webhook_or_commands_as_success() {
     let _ = set_webhook(State(state.clone()), auth(), Path("bot".into()), Json(SetWebhookReq { public_base_url:Some("https://new.example.invalid".into()) })).await.unwrap();
     assert_eq!(state.storage.get_bot("bot").await.unwrap().unwrap().webhook_url, "https://new.example.invalid/api/webhook/bot");
     let calls = http.calls.lock().unwrap();
+    let commands=&calls.iter().find(|(method,_)|method=="setMyCommands").unwrap().1["commands"];
+    assert!(commands.as_array().unwrap().iter().all(|command|command["is_ephemeral"]==true));
+    assert!(commands.as_array().unwrap().iter().any(|command|command["command"]=="hb"));
     let payload = &calls.iter().find(|(method,_)| method == "setWebhook").unwrap().1;
     for wanted in ["message", "callback_query", "chat_member", "my_chat_member", "chat_join_request"] {
         assert!(payload["allowed_updates"].as_array().unwrap().iter().any(|item| item == wanted));

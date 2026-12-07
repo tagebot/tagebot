@@ -41,7 +41,12 @@ async function loadMembers() {
   }
 }
 
-watch(() => groupStore.currentGroupId, loadMembers)
+watch(() => groupStore.currentGroupId, () => {
+  pointsModal.value.show = false
+  customTagModal.value.show = false
+  search.value = ''
+  void loadMembers()
+}, { flush: 'sync' })
 onMounted(loadMembers)
 
 async function syncLevelTag(tgUserId: number) {
@@ -110,7 +115,8 @@ async function saveCustomTags() {
       member.custom_tags = result.custom_tags || []
       member.custom_tag_ids = result.tag_ids || []
     }
-    message.success('成员标签已更新')
+    if (result.warning) message.warning(result.warning)
+    else message.success('成员标签已更新')
     customTagModal.value.show = false
   } catch (error: any) {
     message.error(error.message || '成员标签保存失败')

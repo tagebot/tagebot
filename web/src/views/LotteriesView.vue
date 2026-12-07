@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import TelegramEditor from '../components/TelegramEditor.vue'
-import { computed, ref, onMounted } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   NCard, NButton, NModal, NForm, NFormItem, NInput, NInputNumber, NSelect,
   NTag, NSpace, NEmpty, NTable, NDivider, NSwitch, useMessage
@@ -13,6 +13,9 @@ const message = useMessage()
 const groupStore = useGroupStore()
 const groups = ref<any[]>([])
 const lotteries = ref<any[]>([])
+const loadingLotteries = ref(false)
+let lotteryRequest = 0
+let entriesRequest = 0
 const showCreate = ref(false)
 const creating = ref(false)
 const republishing = ref<string | null>(null)
@@ -20,6 +23,7 @@ const previewing = ref(false)
 const previewAdminId = ref('')
 const showEntries = ref(false)
 const entries = ref<any[]>([])
+const entriesTitle = ref('')
 const commandModal = ref({ show: false, id: '', title: '', command: '', cost_points: 0 })
 const savingCommand = ref(false)
 
@@ -58,10 +62,10 @@ const form = ref({
     required_chats: [] as Array<{ chat_id: number | null; title: string; invite_link: string }>,
   },
 })
-const selectedTarget = computed(() => groups.value.find(g => g.id === form.value.group_id))
+const selectedTarget = computed(() => groups.value.find(g => g.id === form.value.group_id && g.is_active))
 
 function openCreate() {
-  form.value.group_id = groups.value.some(g => g.id === groupStore.currentGroupId)
+  form.value.group_id = groups.value.some(g => g.id === groupStore.currentGroupId && g.is_active)
     ? groupStore.currentGroupId : ''
   showCreate.value = true
 }
@@ -75,20 +79,38 @@ function validTarget() {
 }
 
 async function loadAll() {
+  const request = ++lotteryRequest
+  const groupId = groupStore.currentGroupId
+  if (!groupId) { groups.value = []; lotteries.value = []; loadingLotteries.value = false; return }
+  loadingLotteries.value = true
   try {
-    const [gRes, lRes] = await Promise.all([apiFetch('/api/groups'), apiFetch('/api/lotteries')])
-    groups.value = (gRes.groups || []).filter((g: any) => g.chat_type !== 'channel' && g.is_active)
-    lotteries.value = lRes.lotteries || []
+    const [gRes, lRes] = await Promise.all([apiFetch('/api/groups'), apiFetch(`/api/lotteries?group_id=${encodeURIComponent(groupId)}`)])
+    if (request !== lotteryRequest || groupStore.currentGroupId !== groupId) return
+    groups.value = (gRes.groups || []).filter((g: any) => g.chat_type !== 'channel')
+    const group = groups.value.find((g: any) => g.id === groupId)
+    lotteries.value = (lRes.lotteries || []).filter((l: any) => l.group_id === groupId && group && l.bot_id === group.bot_id)
     if (prizeModal.value.show && prizeModal.value.lottery) {
       const updated = lotteries.value.find((l) => l.id === prizeModal.value.lottery.id)
       if (updated) prizeModal.value.lottery = updated
     }
   } catch (e: any) {
-    message.error(e.message)
+    if (request === lotteryRequest && groupStore.currentGroupId === groupId) message.error(e.message)
+  } finally {
+    if (request === lotteryRequest) loadingLotteries.value = false
   }
 }
 
-onMounted(loadAll)
+watch(() => groupStore.currentGroupId, () => {
+  entriesRequest++
+  lotteries.value = []
+  entries.value = []
+  showEntries.value = false
+  showCreate.value = false
+  commandModal.value.show = false
+  prizeModal.value.show = false
+  void loadAll()
+}, { immediate: true, flush: 'sync' })
+onBeforeUnmount(() => { lotteryRequest++; entriesRequest++ })
 
 function addInitialPrize() {
   form.value.prizes.push({ name: '', quantity: 1 })
@@ -185,7 +207,8 @@ async function createLottery() {
         message.warning(`活动卡片已发布，但后续处理出现问题：${result.warning}`)
       }
     } else {
-      message.success('抽奖活动已创建并发布，可继续管理奖品。')
+      message.success(result.lottery?.group_id && result.lottery.group_id !== groupStore.currentGroupId
+        ? '抽奖活动已发布到所选目标群，请切换到该群查看。' : '抽奖活动已创建并发布，可继续管理奖品。')
     }
     showCreate.value = false
     await loadAll()
@@ -286,12 +309,18 @@ async function cancelLottery(id: string) {
 }
 
 async function viewEntries(id: string) {
+  const groupId = groupStore.currentGroupId
+  const request = lotteryRequest
+  const entriesVersion = ++entriesRequest
   try {
     const res = await apiFetch(`/api/lotteries/${id}/entries`)
+    const lottery = lotteries.value.find(l => l.id === id)
+    if (entriesVersion !== entriesRequest || request !== lotteryRequest || groupStore.currentGroupId !== groupId || !lottery) return
     entries.value = res.entries || []
+    entriesTitle.value = lottery.title
     showEntries.value = true
   } catch (e: any) {
-    message.error(e.message)
+    if (entriesVersion === entriesRequest && request === lotteryRequest && groupStore.currentGroupId === groupId) message.error(e.message)
   }
 }
 </script>
@@ -300,11 +329,11 @@ async function viewEntries(id: string) {
   <div class="space-y-4">
     <div class="flex items-center justify-between">
       <h1 class="text-2xl font-bold text-slate-900">🎁 抽奖活动中心（多奖品 &amp; 条件风控）</h1>
-      <NButton type="primary" @click="openCreate">+ 新建抽奖活动</NButton>
+      <NButton type="primary" :disabled="!groupStore.currentGroupId || loadingLotteries" @click="openCreate">+ 新建抽奖活动</NButton>
     </div>
 
-    <div v-if="lotteries.length === 0" class="bg-white rounded-xl p-12 shadow-sm">
-      <NEmpty description="尚未发起任何群抽奖活动" />
+    <div v-if="!groupStore.currentGroupId || loadingLotteries || lotteries.length === 0" class="bg-white rounded-xl p-12 shadow-sm">
+      <NEmpty :description="!groupStore.currentGroupId ? '请先选择管理群组' : loadingLotteries ? '正在加载当前群抽奖活动' : '当前群组暂无抽奖活动'" />
     </div>
 
     <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -381,7 +410,7 @@ async function viewEntries(id: string) {
           <NFormItem label="目标群组">
             <NSelect
               v-model:value="form.group_id"
-              :options="groups.map(g => ({ label: `${g.title} (${g.tg_chat_id}) · ${g.bot_username ? '@' + g.bot_username : (g.bot_name || '未知 Bot')}`, value: g.id }))"
+              :options="groups.filter(g => g.is_active).map(g => ({ label: `${g.title} (${g.tg_chat_id}) · ${g.bot_username ? '@' + g.bot_username : (g.bot_name || '未知 Bot')}`, value: g.id }))"
               placeholder="请选择目标群组"
             />
           </NFormItem>
@@ -551,7 +580,7 @@ async function viewEntries(id: string) {
     </NModal>
 
     <!-- Entries Modal -->
-    <NModal v-model:show="showEntries" preset="card" title="抽奖参与与中奖名单" class="max-w-2xl">
+    <NModal v-model:show="showEntries" preset="card" :title="`抽奖参与与中奖名单：${entriesTitle}`" class="max-w-2xl">
       <NTable size="small" :bordered="false">
         <thead>
           <tr>

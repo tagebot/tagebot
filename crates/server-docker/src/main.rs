@@ -171,6 +171,12 @@ async fn main() {
         }
     });
 
+    let curfew_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop { interval.tick().await; if let Err(error)=teleops_core::engine::curfew::run_schedules(&curfew_state).await { tracing::warn!(error=%error,"Curfew scheduler failed"); } }
+    });
+
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)

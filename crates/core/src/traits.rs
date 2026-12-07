@@ -10,6 +10,12 @@ pub trait HttpClient: Send + Sync {
 
 #[async_trait]
 pub trait StorageRepo: Send + Sync {
+    async fn get_curfew_state(&self, tg_chat_id: i64) -> AppResult<Option<CurfewState>>;
+    async fn claim_curfew(&self, group_id: &str, bot_id: &str, tg_chat_id: i64, token: &str, now: i64) -> AppResult<bool>;
+    async fn save_curfew_state(&self, state: &CurfewState) -> AppResult<()>;
+    async fn release_curfew(&self, tg_chat_id: i64, token: &str) -> AppResult<()>;
+    async fn has_level_permission_whitelist(&self, group_id: &str, tg_user_id: i64) -> AppResult<bool>;
+    async fn set_level_permission_whitelist(&self, group_id: &str, tg_user_id: i64, enabled: bool, now: i64) -> AppResult<()>;
     // --- Global System Settings (Super Admin) ---
     async fn get_system_settings(&self) -> AppResult<SystemSettings>;
     async fn save_system_settings(&self, settings: &SystemSettings) -> AppResult<()>;

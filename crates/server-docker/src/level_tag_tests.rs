@@ -108,6 +108,37 @@ async fn level_tags_use_current_balance_downgrade_and_avoid_redundant_writes() {
 }
 
 #[tokio::test]
+async fn telegram_member_tag_prefers_assigned_custom_tag_and_restores_level_when_removed() {
+    use teleops_core::api::members::{set_member_custom_tags,SetMemberTagsReq};
+    use teleops_core::models::CustomUserTag;
+    let mut f=Fixture::new().await;
+    let group_id=format!("tag-test-{}",Uuid::new_v4());
+    sqlx::query("UPDATE group_members SET group_id=? WHERE group_id='group'").bind(&group_id).execute(&f.db).await.unwrap();
+    sqlx::query("UPDATE groups SET id=? WHERE id='group'").bind(&group_id).execute(&f.db).await.unwrap();
+    f.group.id=group_id.clone();
+    f.group.settings.custom_user_tags=vec![CustomUserTag{id:"dealer".into(),label:"车商认证".into()},CustomUserTag{id:"verified".into(),label:"认证用户".into()}];
+    f.state.storage.update_group_settings(&f.group.id,&f.group.settings).await.unwrap();
+    // The configured order is stable even when assignments arrive in a different order.
+    f.state.storage.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group_id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    let auth=AuthUser(JwtClaims{sub:"owner".into(),username:"owner".into(),role:"tenant_admin".into(),exp:i64::MAX,iat:1,account_version:Some(1)});
+    let Json(saved)=set_member_custom_tags(State(f.state.clone()),auth,Path((group_id.clone(),3)),Json(SetMemberTagsReq{tag_ids:vec!["verified".into(),"dealer".into()]})).await.unwrap();
+    assert!(saved["warning"].is_null());
+    assert_eq!(f.writes().last().unwrap()["tag"],"车商认证");
+    assert_eq!(levels::sync_member(&f.state,&f.group,&f.bot,3).await.unwrap()["tag"],"车商认证");
+    sqlx::query("UPDATE group_members SET points=0 WHERE group_id=? AND tg_user_id=3").bind(&group_id).execute(&f.db).await.unwrap();
+    assert_eq!(levels::sync_member(&f.state,&f.group,&f.bot,3).await.unwrap()["tag"],"车商认证");
+    f.state.storage.set_member_custom_tag_ids(&group_id,3,&[]).await.unwrap();
+    assert_eq!(levels::sync_member(&f.state,&f.group,&f.bot,3).await.unwrap()["tag"],"社群新人");
+    f.group.settings.custom_user_tags[0].label="认证😀".into();
+    f.state.storage.update_group_settings(&f.group.id,&f.group.settings).await.unwrap();
+    f.state.storage.set_member_custom_tag_ids(&group_id,3,&["dealer".into()]).await.unwrap();
+    let count=f.writes().len();
+    assert!(matches!(levels::sync_member(&f.state,&f.group,&f.bot,3).await,Err(AppError::BadRequest(_))));
+    assert_eq!(f.writes().len(),count);
+    f.clean().await;
+}
+
+#[tokio::test]
 async fn level_jobs_are_unique_durable_paginated_and_retry_permission_failures() {
     let f=Fixture::new().await;
     f.state.storage.save_level_sync_job("group",0,1,None).await.unwrap();

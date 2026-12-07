@@ -83,7 +83,7 @@ impl User {
             self.username
                 .clone()
                 .map(|u| format!("@{u}"))
-                .unwrap_or_else(|| self.id.to_string())
+                .unwrap_or_else(|| "未知用户".to_string())
         } else {
             s
         }
@@ -118,6 +118,8 @@ pub struct ChatFullInfo {
     pub chat: Chat,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub permissions: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +146,9 @@ pub struct Message {
     #[serde(default)]
     pub is_automatic_forward: bool,
     pub entities: Option<Vec<MessageEntity>>,
+    /// Media and caption metadata are retained for content-permission checks.
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

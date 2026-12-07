@@ -1,5 +1,7 @@
 pub mod engagement;
 pub mod levels;
+pub mod level_content;
+pub mod curfew;
 pub mod admin_dm;
 pub mod admin_group;
 pub mod invite;
@@ -20,7 +22,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 pub fn default_bot_commands() -> Vec<BotCommand> {
-    vec![
+    let mut commands = vec![
         BotCommand { command: "checkin".into(), description: "每日签到领取积分".into() },
         BotCommand { command: "my".into(), description: "查看我的积分与段位".into() },
         BotCommand { command: "level".into(), description: "查看我的积分等级和升级所需积分".into() },
@@ -33,7 +35,17 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
         BotCommand { command: "removepoints".into(), description: "管理员回复群友消息扣积分：/removepoints 20".into() },
         BotCommand { command: "report".into(), description: "回复违规消息举报，可附加理由".into() },
         BotCommand { command: "help".into(), description: "查看机器人指令说明".into() },
-    ]
+    ];
+    for (command,description) in [
+        ("sign","每日签到"),("me","查看我的积分"),("rank","查看积分排行"),("mall","打开积分商城"),("use","使用兑换码"),
+        ("manage","管理员管理"),("settings","管理设置"),("panel","管理面板"),("redpacket","发送红包"),
+        ("ban","封禁群成员"),("dban","删除消息并封禁"),("unban","解除封禁"),("kick","移出群成员"),
+        ("mute","禁言群成员"),("unmute","解除禁言"),("warn","警告群成员"),("unwarn","减少警告"),
+        ("resetwarn","清除警告"),("wl","添加风控白名单"),("unwl","移除风控白名单"),("info","查看成员信息"),
+        ("mywins","查看中奖"),("prize","查看奖品"),("verifywin","核销中奖码"),("invite","获取邀请链接"),
+        ("invitelink","获取邀请链接"),("invitetop","邀请排行")
+    ] { commands.push(BotCommand{command:command.into(),description:description.into()}); }
+    commands
 }
 
 pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -> AppResult<()> {
@@ -179,8 +191,25 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
         return Ok(());
     }
 
+    // Edited content must be checked as well, without awarding activity twice.
+    if let Some(msg) = update.edited_message.as_ref() {
+        if matches!(msg.chat.chat_type.as_str(), "group" | "supergroup") && msg.sender_chat.is_none() {
+            if let Some(sender) = msg.from.as_ref().filter(|sender| !sender.is_bot) {
+                let group = ensure_group(state, bot, &msg.chat).await?;
+                if group.is_active && !group.settings.removed_from_management && group.settings.level_content_permissions.enabled {
+                    let member = ensure_member(state, &group.id, sender).await?;
+                    let _ = level_content::enforce(state, &group, &tg, msg, sender, &member).await?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
     // 3. Message handling
-    if let Some(msg) = update.message {
+    if let Some(mut msg) = update.message {
+        // Ephemeral message IDs can be reused. Telegram update IDs are stable
+        // across retries and unique per bot, so preserve them for accounting.
+        msg.extra.insert("__teleops_update_id".into(),serde_json::json!(update.update_id));
         // Telegram sends a service message on both sides of a basic-group to
         // supergroup migration. Preserve the internal group ID and settings.
         if matches!(msg.chat.chat_type.as_str(), "group" | "supergroup") {
@@ -332,6 +361,18 @@ async fn handle_group_message(
         return Ok(());
     }
 
+    // Public activity cards such as red packets must remain visible to the
+    // group. Other command feedback is addressed only to the initiating user.
+    let text=msg.text.as_deref().unwrap_or("").trim();
+    let parsed_for_privacy=admin_group::parse_group_message_command(msg,&bot.username);
+    let public_activity=matches!(&parsed_for_privacy,admin_group::ParsedGroupCommand::Command{command,..} if matches!(command.as_str(),"/hb"|"/redpacket"));
+    let admin_command=matches!(&parsed_for_privacy,admin_group::ParsedGroupCommand::Command{command,..} if matches!(command.as_str(),"/checkpoints"|"/addpoints"|"/removepoints"|"/ban"|"/dban"|"/unban"|"/kick"|"/mute"|"/unmute"|"/warn"|"/unwarn"|"/resetwarn"|"/wl"|"/unwl"|"/info"|"/admin"|"/manage"));
+    let configured_admin=[&group.settings.curfew.start_command,&group.settings.curfew.end_command,&group.settings.level_content_permissions.whitelist_add_command,&group.settings.level_content_permissions.whitelist_remove_command].iter().any(|command|!command.is_empty() && (text.eq_ignore_ascii_case(command) || (!bot.username.is_empty() && text.eq_ignore_ascii_case(&format!("@{} {}",bot.username.trim_start_matches('@'),command)))));
+    let recipient=msg.from.as_ref().filter(|u|!u.is_bot && u.id>0 && msg.sender_chat.is_none());
+    let addressed_command=text.starts_with('@') && matches!(&parsed_for_privacy,admin_group::ParsedGroupCommand::Command{..});
+    let private_tg=recipient.filter(|_|!public_activity && (text.starts_with('/') || addressed_command || admin_command || configured_admin)).map(|u|tg.with_ephemeral_target(group.tg_chat_id,u.id));
+    let tg=private_tg.as_ref().unwrap_or(tg);
+
     // 1. Handle new_chat_members -> Anti-Raid + M1-02 Nickname Filter + M1-03 Join Verification
     if let Some(new_members) = &msg.new_chat_members {
         // Bots do not participate in human onboarding, nickname moderation or
@@ -370,6 +411,8 @@ async fn handle_group_message(
     }
 
     if msg.sender_chat.is_some() {
+        if curfew::handle_command(state,bot,&group,tg,msg,None,true).await? { return Ok(()); }
+        if level_content::handle_whitelist(state,bot,&group,tg,msg,None,true).await? { return Ok(()); }
         return handle_anonymous_group_message(state, bot, &group, tg, msg).await;
     }
     let Some(sender) = &msg.from else {
@@ -379,7 +422,11 @@ async fn handle_group_message(
         return Ok(());
     }
 
+    if curfew::handle_command(state,bot,&group,tg,msg,Some(sender),false).await? { return Ok(()); }
+    if level_content::handle_whitelist(state,bot,&group,tg,msg,Some(sender),false).await? { return Ok(()); }
     let mut member = ensure_member(state, &group.id, sender).await?;
+
+    if level_content::enforce(state, &group, tg, msg, sender, &member).await? { return Ok(()); }
 
     // === 8-Stage Message Processing Middleware Pipeline (PRD 1.2) ===
     // Stage 2: AntiFloodMiddleware (M2-12)
@@ -446,6 +493,8 @@ async fn handle_group_message(
     }
     if let admin_group::ParsedGroupCommand::Command { command: cmd, args } = parsed {
         let args = args.as_str();
+
+        if admin_group::handle_query_points(state, bot, &group, tg, msg, Some(sender), &cmd, args).await? { return Ok(()); }
 
         if admin_group::handle_admin_points(state, bot, &group, tg, msg, sender, &cmd, args).await? {
             return Ok(());
@@ -597,6 +646,7 @@ async fn handle_anonymous_group_message(
     let parsed = admin_group::parse_group_message_command(msg, &bot.username);
     if matches!(parsed, admin_group::ParsedGroupCommand::OtherBot) { return Ok(()); }
     if let admin_group::ParsedGroupCommand::Command { command, args } = &parsed {
+        if admin_group::handle_query_points(state,bot,group,tg,msg,None,command,args).await? { return Ok(()); }
         if admin_group::handle_anonymous_points(state, bot, group, tg, msg, command, args).await? { return Ok(()); }
     }
     let is_checkin = (!group.settings.checkin_keyword.is_empty() && text == group.settings.checkin_keyword)

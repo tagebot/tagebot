@@ -136,6 +136,8 @@ pub async fn list_redemptions(
 #[derive(Deserialize)]
 pub struct UseCodeReq {
     pub code: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 pub async fn use_redemption_code(
@@ -150,6 +152,9 @@ pub async fn use_redemption_code(
         .await?
         .ok_or_else(|| AppError::NotFound("核销码不存在".into()))?;
     let _ = ensure_group_access(&state, &auth, &redemption.group_id).await?;
+    if req.group_id.as_deref().is_some_and(|group_id| group_id != redemption.group_id) {
+        return Err(AppError::BadRequest("核销码不属于当前管理群组".into()));
+    }
     if redemption.status != "pending" {
         return Err(AppError::BadRequest(format!(
             "该核销码已被处理（状态：{}）",

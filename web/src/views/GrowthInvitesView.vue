@@ -8,14 +8,22 @@ import NoGroupSelected from '../components/NoGroupSelected.vue'
 const groupStore = useGroupStore()
 const message = useMessage()
 const invites = ref<any[]>([])
+let invitesRequest = 0
 
 async function loadInvites() {
-  if (!groupStore.currentGroupId) return
-  const res = await apiFetch(`/api/groups/${groupStore.currentGroupId}/invites`)
-  invites.value = res.invites || []
+  const request = ++invitesRequest
+  const groupId = groupStore.currentGroupId
+  invites.value = []
+  if (!groupId) return
+  try {
+    const res = await apiFetch(`/api/groups/${groupId}/invites`)
+    if (request === invitesRequest && groupStore.currentGroupId === groupId) invites.value = res.invites || []
+  } catch (e: any) {
+    if (request === invitesRequest && groupStore.currentGroupId === groupId) message.error(e.message || '加载邀请记录失败')
+  }
 }
 
-watch(() => groupStore.currentGroupId, loadInvites)
+watch(() => groupStore.currentGroupId, loadInvites, { flush: 'sync' })
 onMounted(loadInvites)
 
 async function save() {

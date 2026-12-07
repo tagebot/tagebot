@@ -158,7 +158,7 @@ async fn custom_command_routes_exactly_replies_to_sender_and_protects_configurat
     let calls=http.calls.lock().unwrap().clone();
     assert!(calls.iter().all(|(method,_)|method!="answerCallbackQuery"));
     let reply=&calls.iter().find(|(method,_)|method=="sendMessage").unwrap().1;
-    assert_eq!(reply["reply_to_message_id"],2); assert_eq!(reply["message_thread_id"],7);
+    assert!(reply.get("reply_to_message_id").is_none()); assert_eq!(reply["ephemeral_message_parameters"]["receiver_user_id"],42); assert_eq!(reply["message_thread_id"],7);
     assert!(calls.iter().any(|(method,body)|method=="editMessageText" && body["text"].as_str().unwrap().contains("消耗 6 积分")));
     let msg=message("@MyBot /join",3); lottery::handle_join_command(&state,&bot,&group,&tg,&msg,msg.from.as_ref().unwrap()).await.unwrap();
     assert_eq!(repo.get_member("group",42).await.unwrap().unwrap().points,4);
