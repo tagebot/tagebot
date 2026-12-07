@@ -89,12 +89,14 @@ fn build_markup(
                 text: btn.text.clone(),
                 url: Some(btn.url.trim().to_string()),
                 callback_data: None,
+                copy_text: None,
             }]);
         } else if !btn.callback_data.trim().is_empty() {
             rows.push(vec![InlineKeyboardButton {
                 text: btn.text.clone(),
                 url: None,
                 callback_data: Some(btn.callback_data.trim().to_string()),
+                copy_text: None,
             }]);
         }
     }
@@ -354,6 +356,7 @@ async fn render_checkin_rank_page(
                 text: "⬅️ 上一页".to_string(),
                 callback_data: Some(format!("checkin:rank:{}:{}", group.id, page - 1)),
                 url: None,
+                copy_text: None,
             });
         }
         if page < total_page {
@@ -361,6 +364,7 @@ async fn render_checkin_rank_page(
                 text: "➡️ 下一页".to_string(),
                 callback_data: Some(format!("checkin:rank:{}:{}", group.id, page + 1)),
                 url: None,
+                copy_text: None,
             });
         }
         if !nav.is_empty() {
@@ -539,6 +543,7 @@ pub async fn handle_checkin_calendar(
             text: format!("📝 补签漏签日期（可补 {} 天）", missed_dates.len()),
             callback_data: Some(makeup_list_callback(&group.id, sender.id)),
             url: None,
+            copy_text: None,
         }]);
     }
     let kb = build_markup(sys_rows, &group.settings.checkin_calendar_buttons);
@@ -618,6 +623,7 @@ pub async fn handle_makeup_list_callback(
                     text: format!("📅 {short}"),
                     callback_data: Some(makeup_date_callback(&group.id, from.id, d)),
                     url: None,
+                    copy_text: None,
                 }
             })
             .collect();

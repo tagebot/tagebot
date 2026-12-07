@@ -87,6 +87,7 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         // Members & Points
         .route("/api/groups/:id/members", get(members::list_members))
+        .route("/api/groups/:id/members/:tg_user_id/custom-tags", put(members::set_member_custom_tags))
         .route("/api/groups/:id/members/:tg_user_id/level-tag", post(members::sync_level_tag))
         .route(
             "/api/groups/:id/members/inherit",
@@ -120,6 +121,7 @@ pub fn build_api_router(state: AppState) -> Router {
             get(lotteries::list_lottery_entries),
         )
         .route("/api/lotteries/:id/join-command", put(lotteries::update_join_command))
+        .route("/api/lotteries/:id/publish", post(lotteries::republish_lottery))
         .route("/api/lotteries/:id/draw", post(lotteries::trigger_draw))
         .route("/api/lotteries/:id/cancel", post(lotteries::trigger_cancel))
         // Points Mall & Redemption Codes (EchoWaveBot)

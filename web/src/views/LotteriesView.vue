@@ -12,6 +12,7 @@ const groups = ref<any[]>([])
 const lotteries = ref<any[]>([])
 const showCreate = ref(false)
 const creating = ref(false)
+const republishing = ref<string | null>(null)
 const previewing = ref(false)
 const previewAdminId = ref('')
 const showEntries = ref(false)
@@ -160,14 +161,35 @@ async function createLottery() {
       method: 'POST',
       body: JSON.stringify(lotteryPayload()),
     })
-    message.success('抽奖活动已创建，可在活动中继续追加奖品。')
-    if (result.warning) message.warning(result.warning)
+    if (result.warning) {
+      if ((result.lottery?.tg_message_id || 0) <= 0) {
+        message.warning(`活动已保存，但群内卡片未发布：${result.warning}`)
+      } else {
+        message.warning(`活动卡片已发布，但后续处理出现问题：${result.warning}`)
+      }
+    } else {
+      message.success('抽奖活动已创建并发布，可继续管理奖品。')
+    }
     showCreate.value = false
     await loadAll()
   } catch (e: any) {
     message.error(e.message)
   } finally {
     creating.value = false
+  }
+}
+
+async function republishLottery(id: string) {
+  if (republishing.value) return
+  republishing.value = id
+  try {
+    await apiFetch(`/api/lotteries/${id}/publish`, { method: 'POST' })
+    message.success('活动信息已发布到群内')
+    await loadAll()
+  } catch (e: any) {
+    message.error(e.message || '发布活动信息失败')
+  } finally {
+    republishing.value = null
   }
 }
 
@@ -284,6 +306,7 @@ async function viewEntries(id: string) {
           >
             {{ l.status === 'active' ? '进行中' : l.status === 'drawn' ? '已开奖' : '已取消' }}
           </NTag>
+          <NTag v-if="l.status === 'active' && (l.tg_message_id || 0) <= 0" size="small" type="error" class="ml-1">群内卡片未发布</NTag>
         </div>
 
         <!-- Prizes List -->
@@ -317,6 +340,7 @@ async function viewEntries(id: string) {
         </div>
 
         <NSpace>
+          <NButton v-if="l.status === 'active' && (l.tg_message_id || 0) <= 0" size="small" type="warning" :loading="republishing === l.id" @click="republishLottery(l.id)">重试发布活动信息</NButton>
           <NButton v-if="l.status === 'active'" size="small" secondary @click="openCommandEditor(l)">设置参与指令</NButton>
           <NButton v-if="l.status === 'active'" size="small" type="info" secondary @click="openPrizeManager(l)">
             🏆 追加/管理奖品

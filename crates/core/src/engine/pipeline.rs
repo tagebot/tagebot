@@ -384,6 +384,7 @@ pub async fn run_force_sub_middleware(
                     text: format!("📢 点击关注：{title}"),
                     url: Some(rc.invite_link.clone()),
                     callback_data: None,
+                    copy_text: None,
                 }]);
             }
         }
@@ -617,8 +618,8 @@ pub fn report_reason<'a>(text: &'a str, command: &str, bot_username: &str) -> Op
 
 pub fn validate_report_command(settings: &crate::models::GroupSettings) -> AppResult<()> {
     let c=&settings.report.command;
-    let reserved=[settings.checkin_keyword.as_str(),settings.checkin_rank_command.as_str(),settings.checkin_calendar_command.as_str(),settings.lottery.query_command.as_str(),"加分","扣分","加积分","扣积分","增加积分","减少积分","减分"];
-    let builtin=["start","sign","me","rank","mall","use","invitelink","invitetop","settings","panel","redpacket","report","manage","ban","dban","unban","kick","mute","unmute","warn","unwarn","resetwarn","wl","unwl","info","mywins","prize","verifywin","封禁","解封","禁言","解除禁言","踢出","警告","查询信息","管理"];
+    let reserved=[settings.checkin_keyword.as_str(),settings.checkin_rank_command.as_str(),settings.checkin_calendar_command.as_str(),settings.lottery.query_command.as_str(),"加分","扣分","加积分","扣积分","增加积分","减少积分","减分","邀请","邀请链接","专属邀请"];
+    let builtin=["start","sign","me","rank","mall","use","invite","invitelink","invitetop","settings","panel","redpacket","report","manage","ban","dban","unban","kick","mute","unmute","warn","unwarn","resetwarn","wl","unwl","info","mywins","prize","verifywin","封禁","解封","禁言","解除禁言","踢出","警告","查询信息","管理"];
     let clashes_builtin=builtin.contains(&c.to_ascii_lowercase().as_str()) || crate::engine::default_bot_commands().iter().any(|cmd|c.eq_ignore_ascii_case(&cmd.command));
     if c.is_empty() || c.chars().count()>32 || c.chars().any(|ch| ch.is_whitespace() || ch.is_control()) || c.starts_with('/') || c.contains('@') || reserved.contains(&c.as_str()) || clashes_builtin {
         return Err(crate::error::AppError::BadRequest("举报口令需为1-32字，不含空白、@，不能以/开头或与签到、抽奖查询及加减分命令重复".into()));

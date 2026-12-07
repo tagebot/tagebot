@@ -219,6 +219,7 @@ pub fn format_lottery_card(
             text: format!("🎟️ 立即参与抽奖 ({participants})"),
             callback_data: Some(format!("lottery:join:{}", lottery.id)),
             url: None,
+            copy_text: None,
         }]],
     };
 
@@ -352,6 +353,7 @@ pub async fn handle_group_lottery_query(
             text: format!("🎟️ 参与：{} ({}人)", l.title, l.participant_count),
             callback_data: Some(format!("lottery:join:{}", l.id)),
             url: None,
+            copy_text: None,
         }]);
     }
 

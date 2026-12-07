@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue'
+import { computed, ref, onMounted, watch } from 'vue'
 import {
-  NCard, NSelect, NTabs, NTabPane, NForm, NFormItem, NSwitch, NInput,
+  NAlert, NCard, NSelect, NTabs, NTabPane, NForm, NFormItem, NSwitch, NInput,
   NInputNumber, NButton, NSpace, NTag, NEmpty, useMessage
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
@@ -30,6 +30,16 @@ const broadcast = ref({
   content: '',
   target_group_ids: [] as string[],
   topic_id: null as number | null,
+})
+const broadcastGroups = computed(() => groups.value.filter(g => g.bot_id === broadcast.value.bot_id))
+const broadcastSending = ref(false)
+const broadcastTesting = ref(false)
+const broadcastResults = ref<any[]>([])
+const broadcastResultIsTest = ref(false)
+
+watch(() => broadcast.value.bot_id, () => {
+  const allowed = new Set(broadcastGroups.value.map(g => g.id))
+  broadcast.value.target_group_ids = broadcast.value.target_group_ids.filter(id => allowed.has(id))
 })
 
 async function loadInit() {
@@ -123,15 +133,55 @@ async function removeFilter(ruleId: string) {
 }
 
 async function sendBroadcast() {
+  if (!broadcast.value.bot_id || broadcast.value.target_group_ids.length === 0 || !broadcast.value.content.trim()) {
+    message.warning('请选择发送机器人、目标群组并填写广播内容')
+    return
+  }
+  broadcastSending.value = true
+  broadcastResultIsTest.value = false
   try {
     const res = await apiFetch('/api/broadcasts', {
       method: 'POST',
       body: JSON.stringify(broadcast.value),
     })
-    message.success(`广播完成：成功 ${res.broadcast.sent_count} 个群，失败 ${res.broadcast.failed_count} 个群`)
-    broadcast.value.content = ''
+    broadcastResults.value = res.results || []
+    if (res.broadcast.failed_count === 0) {
+      message.success(`广播完成：成功 ${res.broadcast.sent_count} 个群`)
+      broadcast.value.content = ''
+    } else if (res.broadcast.sent_count > 0) {
+      message.warning(`广播部分失败：成功 ${res.broadcast.sent_count} 个，失败 ${res.broadcast.failed_count} 个；请查看下方错误`)
+    } else {
+      message.error(`广播未发送成功：${res.broadcast.failed_count} 个目标失败；请查看下方错误`)
+    }
   } catch (e: any) {
     message.error(e.message)
+  } finally {
+    broadcastSending.value = false
+  }
+}
+
+async function testBroadcast() {
+  const groupId = broadcast.value.target_group_ids[0]
+  const target = broadcastGroups.value.find(g => g.id === groupId)
+  if (!broadcast.value.bot_id || !target || !broadcast.value.content.trim()) {
+    message.warning('请先选择机器人、至少一个目标群组并填写广播内容')
+    return
+  }
+  broadcastTesting.value = true
+  broadcastResultIsTest.value = true
+  broadcastResults.value = []
+  try {
+    const res = await apiFetch('/api/broadcasts', {
+      method: 'POST',
+      body: JSON.stringify({ ...broadcast.value, target_group_ids: [groupId], test_only: true }),
+    })
+    broadcastResults.value = [{ title: target.title, success: true, warning: res.warning }]
+    message.success(`测试消息已发送至「${target.title}」，正文未清空`)
+  } catch (e: any) {
+    broadcastResults.value = [{ title: target.title, success: false, error: e.message || '发送失败' }]
+    message.error(e.message || '测试发送失败')
+  } finally {
+    broadcastTesting.value = false
   }
 }
 </script>
@@ -243,7 +293,7 @@ async function sendBroadcast() {
               <div class="font-bold text-slate-800">🔗 专属邀请链接与裂变排行（共 {{ invites.length }} 条）</div>
               <NButton size="small" secondary :disabled="invites.length === 0" @click="exportInvitesCsv">导出 CSV</NButton>
             </div>
-            <div v-if="invites.length === 0" class="text-xs text-slate-400">暂无邀请链接记录，群友发送 /invite 即可生成。</div>
+            <div v-if="invites.length === 0" class="text-xs text-slate-400">暂无邀请链接记录，群友可私聊群 bot 发送「邀请」生成。</div>
             <div v-else class="space-y-2">
               <div v-for="inv in invites" :key="inv.id" class="flex items-center justify-between p-2.5 bg-slate-50 rounded-lg text-xs">
                 <div>
@@ -332,17 +382,27 @@ async function sendBroadcast() {
               <NSelect
                 v-model:value="broadcast.target_group_ids"
                 multiple
-                :options="groups.map(g => ({ label: g.title, value: g.id }))"
+                :options="broadcastGroups.map(g => ({ label: g.title, value: g.id }))"
               />
             </NFormItem>
             <NFormItem label="Forum Topic ID（可选，留空发至主群）">
-              <NInputNumber v-model:value="broadcast.topic_id" clearable />
+              <NInputNumber v-model:value="broadcast.topic_id" clearable :min="1" :precision="0" />
             </NFormItem>
             <NFormItem label="广播内容（支持 HTML 标签）">
               <NInput v-model:value="broadcast.content" type="textarea" :rows="4" placeholder="输入广播公告内容..." />
             </NFormItem>
-            <NButton type="primary" @click="sendBroadcast">立即发送多群广播</NButton>
+            <p class="mb-3 text-xs text-slate-500">测试发送会向所选列表中的第一个群组发送一条实际消息，不写入广播记录。Topic ID 仅用于 Forum 群；普通群和频道会发送到主聊天。</p>
+            <NSpace vertical class="w-full">
+              <NButton block :loading="broadcastTesting" :disabled="broadcastSending" @click="testBroadcast">测试发送到首个所选群组</NButton>
+              <NButton type="primary" block :loading="broadcastSending" :disabled="broadcastTesting" @click="sendBroadcast">立即发送多群广播</NButton>
+            </NSpace>
           </NForm>
+          <NAlert v-if="broadcastResults.length" :type="broadcastResults.every(r => r.success) ? 'success' : (broadcastResults.some(r => r.success) ? 'warning' : 'error')" :title="broadcastResultIsTest ? '测试发送结果' : '逐群发送结果'" class="mt-4">
+            <div v-for="(result, index) in broadcastResults" :key="`${result.group_id || result.title}-${index}`" class="mb-1 break-words">
+              <b>{{ result.title }}</b>：{{ result.success ? '发送成功' : (result.error || '发送失败') }}
+              <span v-if="result.warning">（{{ result.warning }}）</span>
+            </div>
+          </NAlert>
         </NTabPane>
       </NTabs>
     </NCard>

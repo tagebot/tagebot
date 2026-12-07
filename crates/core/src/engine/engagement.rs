@@ -248,6 +248,7 @@ fn format_red_packet_card(
                 text: format!("🧧 立即抢红包（剩 {} 份）", p.remaining_count),
                 callback_data: Some(format!("hb:claim:{}", p.id)),
                 url: None,
+                copy_text: None,
             }]],
         })
     } else {
@@ -512,6 +513,7 @@ pub async fn maybe_trigger_random_drop(
             text: format!("🎟️ 立即抢夺宝箱 (+{amount} 积分)"),
             callback_data: Some(format!("drop:claim:{}:{}:{drop_key}", group.id, amount)),
             url: None,
+            copy_text: None,
         }]],
     };
     let _ = tg

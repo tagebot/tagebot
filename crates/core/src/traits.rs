@@ -60,6 +60,8 @@ pub trait StorageRepo: Send + Sync {
     async fn top_members(&self, group_id: &str, limit: i64) -> AppResult<Vec<GroupMember>>;
     async fn top_checkin_streak_members(&self, group_id: &str, limit: i64, offset: i64) -> AppResult<(Vec<GroupMember>, i64)>;
     async fn update_member(&self, member: &GroupMember) -> AppResult<()>;
+    /// Update only the member's custom tag IDs, leaving points and moderation state untouched.
+    async fn set_member_custom_tag_ids(&self, group_id: &str, tg_user_id: i64, tag_ids: &[String]) -> AppResult<()>;
 
     // --- Check-in Calendar & Makeup Records ---
     async fn add_checkin_record(&self, rec: &CheckinRecord) -> AppResult<bool>;

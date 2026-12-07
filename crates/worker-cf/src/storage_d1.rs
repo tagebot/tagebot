@@ -174,6 +174,7 @@ struct MemberRow {
     daily_msg_points: i64,
     daily_msg_points_date: String,
     invited_by_tg_id: Option<i64>,
+    custom_tag_ids_json: String,
     joined_at: i64,
     updated_at: i64,
 }
@@ -200,6 +201,7 @@ impl From<MemberRow> for GroupMember {
             daily_msg_points: r.daily_msg_points,
             daily_msg_points_date: r.daily_msg_points_date,
             invited_by_tg_id: r.invited_by_tg_id,
+            custom_tag_ids: serde_json::from_str(&r.custom_tag_ids_json).unwrap_or_default(),
             joined_at: r.joined_at,
             updated_at: r.updated_at,
         }
@@ -810,7 +812,7 @@ impl StorageRepo for D1Storage {
     async fn upsert_member(&self, m: &GroupMember) -> AppResult<GroupMember> {
         d1_exec!(
             self,
-            "INSERT INTO group_members (id, group_id, tg_user_id, username, first_name, last_name, points, total_checkins, checkin_streak, last_checkin_date, warns_count, is_whitelisted, is_banned, is_muted, message_count, last_points_msg_at, daily_msg_points, daily_msg_points_date, invited_by_tg_id, joined_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(group_id, tg_user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name, updated_at=excluded.updated_at",
+            "INSERT INTO group_members (id, group_id, tg_user_id, username, first_name, last_name, points, total_checkins, checkin_streak, last_checkin_date, warns_count, is_whitelisted, is_banned, is_muted, message_count, last_points_msg_at, daily_msg_points, daily_msg_points_date, invited_by_tg_id, custom_tag_ids_json, joined_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(group_id, tg_user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name, updated_at=excluded.updated_at",
             vec![
                 Self::jv_str(&m.id),
                 Self::jv_str(&m.group_id),
@@ -831,6 +833,7 @@ impl StorageRepo for D1Storage {
                 Self::jv_i64(m.daily_msg_points),
                 Self::jv_str(&m.daily_msg_points_date),
                 Self::jv_opt_i64(m.invited_by_tg_id),
+                Self::jv_str(&serde_json::to_string(&m.custom_tag_ids).unwrap_or_else(|_| "[]".into())),
                 Self::jv_i64(m.joined_at),
                 Self::jv_i64(m.updated_at),
             ]
@@ -946,7 +949,7 @@ impl StorageRepo for D1Storage {
     async fn update_member(&self, m: &GroupMember) -> AppResult<()> {
         d1_exec!(
             self,
-            "UPDATE group_members SET username=?, first_name=?, last_name=?, warns_count=?, is_whitelisted=?, is_banned=?, is_muted=?, updated_at=? WHERE group_id=? AND tg_user_id=?",
+            "UPDATE group_members SET username=?, first_name=?, last_name=?, warns_count=?, is_whitelisted=?, is_banned=?, is_muted=?, custom_tag_ids_json=?, updated_at=? WHERE group_id=? AND tg_user_id=?",
             vec![
                 Self::jv_str(&m.username),
                 Self::jv_str(&m.first_name),
@@ -955,11 +958,23 @@ impl StorageRepo for D1Storage {
                 Self::jv_i64(if m.is_whitelisted { 1 } else { 0 }),
                 Self::jv_i64(if m.is_banned { 1 } else { 0 }),
                 Self::jv_i64(if m.is_muted { 1 } else { 0 }),
+                Self::jv_str(&serde_json::to_string(&m.custom_tag_ids).unwrap_or_else(|_| "[]".into())),
                 Self::jv_i64(m.updated_at),
                 Self::jv_str(&m.group_id),
                 Self::jv_i64(m.tg_user_id),
             ]
         )?;
+        Ok(())
+    }
+
+    async fn set_member_custom_tag_ids(&self, group_id: &str, tg_user_id: i64, tag_ids: &[String]) -> AppResult<()> {
+        let json = serde_json::to_string(tag_ids).map_err(|e| AppError::Storage(e.to_string()))?;
+        let result = d1_exec!(self,
+            "UPDATE group_members SET custom_tag_ids_json=?, updated_at=? WHERE group_id=? AND tg_user_id=?",
+            vec![Self::jv_str(&json), Self::jv_i64(chrono::Utc::now().timestamp()), Self::jv_str(group_id), Self::jv_i64(tg_user_id)])?;
+        if result.meta().ok().flatten().and_then(|m| m.changes).unwrap_or(0) == 0 {
+            return Err(AppError::NotFound("群成员档案不存在".into()));
+        }
         Ok(())
     }
 

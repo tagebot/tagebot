@@ -197,6 +197,14 @@ pub struct InlineKeyboardButton {
     pub callback_data: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_text: Option<CopyTextButton>,
+}
+
+/// Telegram Bot API 7.11+ clipboard action for inline keyboard buttons.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopyTextButton {
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

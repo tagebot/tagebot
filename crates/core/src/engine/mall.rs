@@ -59,6 +59,7 @@ pub async fn handle_shop_command(
                 text: format!("🎁 兑换：{} ({} 积分)", item.title, item.cost_points),
                 callback_data: Some(format!("mall:redeem:{}", item.id)),
                 url: None,
+                copy_text: None,
             }]);
         }
     }

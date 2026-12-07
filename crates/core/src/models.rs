@@ -578,6 +578,10 @@ pub struct GroupSettings {
     pub points_levels: Vec<PointsLevel>,
     #[serde(default)]
     pub telegram_level_tags_enabled: bool,
+    /// Operator-managed application badges that can be assigned to members.
+    /// These remain separate from Telegram's single native member tag.
+    #[serde(default)]
+    pub custom_user_tags: Vec<CustomUserTag>,
 
     // Points & Check-in (Full Customizable Check-in Suite)
     #[serde(default = "default_true")]
@@ -759,6 +763,7 @@ impl Default for GroupSettings {
             block_forwards: false,
             points_levels: default_points_levels(),
             telegram_level_tags_enabled: false,
+            custom_user_tags: Vec::new(),
             checkin_enabled: default_true(),
             checkin_filter_auto_send: false,
             checkin_keyword: default_checkin_keyword(),
@@ -822,6 +827,12 @@ pub struct PointsLevelProgress {
     pub points_to_next: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomUserTag {
+    pub id: String,
+    pub label: String,
+}
+
 pub fn default_points_levels() -> Vec<PointsLevel> {
     [("社群新人", 0), ("青铜成员", 100), ("白银活跃", 300),
         ("黄金骨干", 800), ("钻石先锋", 2000), ("传奇元老", 5000)]
@@ -829,6 +840,27 @@ pub fn default_points_levels() -> Vec<PointsLevel> {
 }
 
 impl GroupSettings {
+    pub fn validate_custom_user_tags(&self) -> Result<(), &'static str> {
+        if self.custom_user_tags.len() > 30 {
+            return Err("自定义用户标签最多 30 个");
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut labels = std::collections::HashSet::new();
+        for tag in &self.custom_user_tags {
+            if tag.id.is_empty() || tag.id.len() > 64
+                || !tag.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                || !ids.insert(tag.id.to_ascii_lowercase()) {
+                return Err("自定义标签 ID 无效或重复，请刷新后重试");
+            }
+            if tag.label.trim() != tag.label || tag.label.is_empty() || tag.label.chars().count() > 24
+                || tag.label.chars().any(char::is_control)
+                || !labels.insert(tag.label.to_lowercase()) {
+                return Err("自定义标签名称需为 1 至 24 个字符，且不能重复或包含首尾空格");
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_points_levels(&self) -> Result<(), &'static str> {
         if self.points_levels.is_empty() || self.points_levels.len() > 30 {
             return Err("等级数量必须为 1 至 30 个");
@@ -909,6 +941,9 @@ pub struct GroupMember {
     pub daily_msg_points: i64,
     pub daily_msg_points_date: String,
     pub invited_by_tg_id: Option<i64>,
+    /// IDs of application-managed custom badges assigned to this member.
+    #[serde(default)]
+    pub custom_tag_ids: Vec<String>,
     pub joined_at: i64,
     pub updated_at: i64,
 }

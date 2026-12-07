@@ -10,6 +10,7 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -33,7 +34,7 @@ pub async fn list_members(
     Path(group_id): Path<String>,
     Query(q): Query<MemberQuery>,
 ) -> AppResult<Json<Value>> {
-    let _ = ensure_group_access(&state, &auth, &group_id).await?;
+    let (group, _) = ensure_group_access(&state, &auth, &group_id).await?;
     let members = state
         .storage
         .list_members(
@@ -43,7 +44,55 @@ pub async fn list_members(
             q.offset.unwrap_or(0),
         )
         .await?;
+    let members: Vec<Value> = members.into_iter().map(|member| {
+        let custom_tag_ids: Vec<&str> = group.settings.custom_user_tags.iter()
+            .filter(|tag| member.custom_tag_ids.contains(&tag.id))
+            .map(|tag| tag.id.as_str()).collect();
+        let custom_tags: Vec<&str> = group.settings.custom_user_tags.iter()
+            .filter(|tag| member.custom_tag_ids.contains(&tag.id))
+            .map(|tag| tag.label.as_str()).collect();
+        let mut value = serde_json::to_value(member).unwrap_or(Value::Null);
+        value["custom_tag_ids"] = json!(custom_tag_ids);
+        value["custom_tags"] = json!(custom_tags);
+        value
+    }).collect();
     Ok(Json(json!({ "ok": true, "members": members })))
+}
+
+#[derive(Deserialize)]
+pub struct SetMemberTagsReq {
+    #[serde(default)]
+    pub tag_ids: Vec<String>,
+}
+
+/// Replace the custom application badges for one known member. The same
+/// per-group configuration lock used by group settings prevents lost updates.
+pub async fn set_member_custom_tags(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((group_id, tg_user_id)): Path<(String, i64)>,
+    Json(req): Json<SetMemberTagsReq>,
+) -> AppResult<Json<Value>> {
+    if tg_user_id <= 0 {
+        return Err(AppError::BadRequest("Telegram 用户 ID 无效".into()));
+    }
+    let _lock = crate::engine::lottery::acquire_command_config_lock(&group_id)?;
+    let (group, _) = ensure_group_access(&state, &auth, &group_id).await?;
+    let Some(_member) = state.storage.get_member(&group_id, tg_user_id).await? else {
+        return Err(AppError::NotFound("群成员档案不存在，请先同步或让成员在群内发言".into()));
+    };
+    let selected: HashSet<&str> = req.tag_ids.iter().map(String::as_str).collect();
+    if selected.len() != req.tag_ids.len() {
+        return Err(AppError::BadRequest("标签不能重复选择".into()));
+    }
+    if req.tag_ids.iter().any(|id| !group.settings.custom_user_tags.iter().any(|tag| tag.id == *id)) {
+        return Err(AppError::BadRequest("所选标签不存在，请刷新后重试".into()));
+    }
+    let tag_ids = req.tag_ids.clone();
+    state.storage.set_member_custom_tag_ids(&group_id, tg_user_id, &tag_ids).await?;
+    let labels: Vec<&str> = group.settings.custom_user_tags.iter()
+        .filter(|tag| selected.contains(tag.id.as_str())).map(|tag| tag.label.as_str()).collect();
+    Ok(Json(json!({ "ok": true, "custom_tags": labels, "tag_ids": tag_ids })))
 }
 
 #[derive(Deserialize)]

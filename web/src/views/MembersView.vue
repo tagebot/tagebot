@@ -2,7 +2,7 @@
 import { ref, onMounted, watch } from 'vue'
 import {
   NCard, NInput, NButton, NSpace, NTag, NModal, NForm, NFormItem,
-  NInputNumber, NTable, NEmpty, useMessage
+  NInputNumber, NTable, NEmpty, NCheckbox, NCheckboxGroup, useMessage
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
 import { useGroupStore } from '../stores/group'
@@ -23,6 +23,7 @@ const pointsModal = ref({
   delta: 10,
   remark: '',
 })
+const customTagModal = ref({ show: false, tg_user_id: 0, name: '', tag_ids: [] as string[] })
 
 async function loadMembers() {
   const request = ++membersRequest
@@ -85,6 +86,36 @@ async function doAction(tgUserId: number, action: string) {
     message.error(e.message)
   }
 }
+
+function editCustomTags(member: any) {
+  customTagModal.value = {
+    show: true,
+    tg_user_id: member.tg_user_id,
+    name: member.first_name || member.username || String(member.tg_user_id),
+    tag_ids: [...(member.custom_tag_ids || [])],
+  }
+}
+
+async function saveCustomTags() {
+  const groupId = groupStore.currentGroupId
+  if (!groupId) return
+  try {
+    const result = await apiFetch(`/api/groups/${groupId}/members/${customTagModal.value.tg_user_id}/custom-tags`, {
+      method: 'PUT',
+      body: JSON.stringify({ tag_ids: customTagModal.value.tag_ids }),
+    })
+    if (groupStore.currentGroupId !== groupId) return
+    const member = members.value.find(m => m.tg_user_id === customTagModal.value.tg_user_id)
+    if (member) {
+      member.custom_tags = result.custom_tags || []
+      member.custom_tag_ids = result.tag_ids || []
+    }
+    message.success('成员标签已更新')
+    customTagModal.value.show = false
+  } catch (error: any) {
+    message.error(error.message || '成员标签保存失败')
+  }
+}
 </script>
 
 <template>
@@ -111,6 +142,7 @@ async function doAction(tgUserId: number, action: string) {
             <th>签到（累计/连签）</th>
             <th>有效发言</th>
             <th>状态标签</th>
+            <th>自定义标签</th>
             <th>快捷治理操作</th>
           </tr>
         </thead>
@@ -138,6 +170,12 @@ async function doAction(tgUserId: number, action: string) {
             </td>
             <td>
               <NSpace size="small">
+                <NTag v-for="tag in m.custom_tags || []" :key="tag" size="small" type="success">{{ tag }}</NTag>
+                <span v-if="!(m.custom_tags || []).length" class="text-xs text-slate-400">-</span>
+              </NSpace>
+            </td>
+            <td>
+              <NSpace size="small">
                 <NButton
                   size="tiny"
                   type="primary"
@@ -146,6 +184,7 @@ async function doAction(tgUserId: number, action: string) {
                 >
                   调积分
                 </NButton>
+                <NButton v-if="(groupStore.currentGroup.settings.custom_user_tags || []).length" size="tiny" @click="editCustomTags(m)">编辑自定义标签</NButton>
                 <NButton v-if="groupStore.currentGroup.settings.telegram_level_tags_enabled" size="tiny" :loading="syncingTag === m.tg_user_id" :disabled="syncingTag !== null" @click="syncLevelTag(m.tg_user_id)">同步等级标签</NButton>
                 <NButton size="tiny" @click="doAction(m.tg_user_id, m.is_whitelisted ? 'unwhitelist' : 'whitelist')">
                   {{ m.is_whitelisted ? '移白名单' : '加白名单' }}
@@ -176,6 +215,19 @@ async function doAction(tgUserId: number, action: string) {
         </NFormItem>
         <NButton type="primary" block @click="submitPoints">确认提交</NButton>
       </NForm>
+    </NModal>
+
+    <NModal v-model:show="customTagModal.show" preset="card" :title="`设置成员标签：${customTagModal.name}`" class="max-w-md">
+      <div v-if="(groupStore.currentGroup?.settings?.custom_user_tags || []).length">
+        <p class="mb-3 text-sm text-slate-600">选择要绑定到该成员的标签，可多选。</p>
+        <NCheckboxGroup v-model:value="customTagModal.tag_ids">
+          <NSpace vertical>
+            <NCheckbox v-for="tag in groupStore.currentGroup?.settings?.custom_user_tags || []" :key="tag.id" :value="tag.id" :label="tag.label" />
+          </NSpace>
+        </NCheckboxGroup>
+        <NButton class="mt-5" type="primary" block @click="saveCustomTags">保存成员标签</NButton>
+      </div>
+      <NEmpty v-else description="请先在群友标签级别管理中创建标签" />
     </NModal>
   </div>
 </template>

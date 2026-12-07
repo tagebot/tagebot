@@ -107,6 +107,7 @@ fn build_challenge(verify_id: &str, mode: &str) -> (String, String, InlineKeyboa
                     text: "✅ 我是真人，点击验证".to_string(),
                     callback_data: Some(format!("verify:{verify_id}:ok")),
                     url: None,
+                    copy_text: None,
                 }]],
             };
             ("请点击下方按钮完成验证：".to_string(), "ok".to_string(), kb)
@@ -122,6 +123,7 @@ fn build_challenge(verify_id: &str, mode: &str) -> (String, String, InlineKeyboa
                     text: (*emoji).to_string(),
                     callback_data: Some(format!("verify:{verify_id}:{emoji}")),
                     url: None,
+                    copy_text: None,
                 })
                 .collect();
             (
@@ -151,6 +153,7 @@ fn build_challenge(verify_id: &str, mode: &str) -> (String, String, InlineKeyboa
                     text: n.to_string(),
                     callback_data: Some(format!("verify:{verify_id}:{n}")),
                     url: None,
+                    copy_text: None,
                 })
                 .collect();
             (

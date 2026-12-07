@@ -3,7 +3,7 @@ use crate::error::AppResult;
 use crate::models::{BotRecord, GroupRecord, InviteLinkRecord, ReferralLog};
 use crate::state::AppState;
 use crate::telegram::{
-    escape_html, ChatJoinRequest, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+    escape_html, CallbackQuery, ChatJoinRequest, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Message,
     TelegramClient, User as TgUser,
 };
 use chrono::Utc;
@@ -20,171 +20,131 @@ pub fn normalize_tg_until_date(now: i64, duration_secs: Option<i64>) -> Option<i
     }
 }
 
-/// M6-01: Create or retrieve user's native Telegram tracked invite link.
-pub async fn handle_native_invite_command(
-    state: &AppState,
-    bot: &BotRecord,
-    group: &GroupRecord,
-    tg: &TelegramClient,
-    msg: &Message,
-    sender: &TgUser,
+/// A member asks in the bot's private chat for a tracked invite link. Check
+/// current Telegram membership so quiet members do not need a message profile.
+pub async fn handle_private_invite_request(
+    state: &AppState, bot: &BotRecord, tg: &TelegramClient, sender: &TgUser,
 ) -> AppResult<()> {
-    if !group.settings.referral_enabled {
-        let _ = tg
-            .send_message(
-                group.tg_chat_id,
-                "ℹ️ 本群暂未开启邀请裂变奖励功能。",
-                None,
-                None,
-                Some(msg.message_id),
-                msg.message_thread_id,
-            )
-            .await;
+    if sender.is_bot || sender.id <= 0 {
         return Ok(());
     }
-
-    if let Some(existing) = state
-        .storage
-        .get_user_invite_link(&group.id, sender.id)
-        .await?
-    {
-        let _ = tg
-            .send_message(
-                group.tg_chat_id,
-                &format!(
-                    "🔗 {} 你的专属入群追踪链接：\n<code>{}</code>\n\n📊 已成功邀请：<b>{}</b> 人\n🎁 每成功邀请 1 位好友通过验证，奖励 <b>+{}</b> 积分！",
-                    sender.mention_html(),
-                    escape_html(&existing.invite_url),
-                    existing.uses_count,
-                    group.settings.referral_reward_points
-                ),
-                Some("HTML"),
-                None,
-                Some(msg.message_id),
-                msg.message_thread_id,
-            )
-            .await;
-        return Ok(());
-    }
-
-    let link_name = format!("TeleOps:{}", sender.id);
-    match tg
-        .create_chat_invite_link(
-            group.tg_chat_id,
-            Some(&link_name),
-            group.settings.invite_require_approval,
-        )
-        .await
-    {
-        Ok(created) => {
-            let rec = InviteLinkRecord {
-                id: Uuid::new_v4().to_string(),
-                group_id: group.id.clone(),
-                creator_tg_id: sender.id,
-                creator_name: sender.display_name(),
-                invite_url: created.invite_link.clone(),
-                name: link_name,
-                creates_join_request: created.creates_join_request,
-                uses_count: 0,
-                is_revoked: false,
-                created_at: Utc::now().timestamp(),
-            };
-            state.storage.create_invite_link(&rec).await?;
-            let _ = tg
-                .send_message(
-                    group.tg_chat_id,
-                    &format!(
-                        "🔗 {} 已为你生成专属群组追踪邀请链接：\n<code>{}</code>\n\n🎁 好友通过此链接入群并完成验证后，你将自动获得 <b>+{}</b> 积分！",
-                        sender.mention_html(),
-                        escape_html(&rec.invite_url),
-                        group.settings.referral_reward_points
-                    ),
-                    Some("HTML"),
-                    None,
-                    Some(msg.message_id),
-                    msg.message_thread_id,
-                )
-                .await;
+    let groups = state.storage.list_groups(Some(&bot.id), None).await?;
+    let mut eligible = Vec::new();
+    for group in groups {
+        if group.bot_id != bot.id || !group.is_active || group.settings.removed_from_management
+            || !group.settings.referral_enabled || group.id.as_bytes().len() > 51 {
+            continue;
         }
-        Err(_) => {
-            // Fallback to Deep Link if bot lacks can_invite_users permission
-            let fallback = if !bot.username.is_empty() {
-                format!(
-                    "https://t.me/{}?start=ref_{}_{}",
-                    bot.username, group.id, sender.id
-                )
-            } else {
-                "请先授予机器人「通过链接邀请用户」权限".to_string()
-            };
-            let _ = tg
-                .send_message(
-                    group.tg_chat_id,
-                    &format!(
-                        "🔗 {} 你的专属邀请链接：\n<code>{}</code>\n\n🎁 好友入群通过验证后奖励 <b>+{}</b> 积分！",
-                        sender.mention_html(),
-                        fallback,
-                        group.settings.referral_reward_points
-                    ),
-                    Some("HTML"),
-                    None,
-                    Some(msg.message_id),
-                    msg.message_thread_id,
-                )
-                .await;
+        let has_profile = state.storage.get_member(&group.id, sender.id).await?.is_some();
+        if is_current_group_member(tg, group.tg_chat_id, sender.id, has_profile).await {
+            eligible.push(group);
+        }
+    }
+    match eligible.len() {
+        0 => {
+            let _ = tg.send_message(sender.id,
+                "目前没有找到你已加入且已开启邀请奖励的群组。请确认你仍在目标群组，并确认机器人可以查询群成员状态后重试。",
+                None, None, None, None).await;
+        }
+        1 => deliver_private_invite(state, bot, tg, &eligible[0], sender).await?,
+        _ => {
+            let rows = eligible.into_iter().map(|group| vec![InlineKeyboardButton {
+                text: group.title.chars().take(48).collect(),
+                callback_data: Some(format!("invite:group:{}", group.id)),
+                url: None,
+                copy_text: None,
+            }]).collect();
+            let _ = tg.send_message(sender.id, "请选择要生成专属邀请链接的群组：", None,
+                Some(InlineKeyboardMarkup { inline_keyboard: rows }), None, None).await;
         }
     }
     Ok(())
 }
 
-/// M6-04: `/invitetop` invite leaderboard
-pub async fn handle_invite_top(
-    state: &AppState,
-    group: &GroupRecord,
-    tg: &TelegramClient,
-    msg: &Message,
+pub async fn handle_private_invite_callback(
+    state: &AppState, bot: &BotRecord, tg: &TelegramClient, cb: &CallbackQuery, group_id: &str,
 ) -> AppResult<()> {
-    let links = state.storage.list_invite_links(&group.id, 10).await?;
-    if links.is_empty() {
-        let _ = tg
-            .send_message(
-                group.tg_chat_id,
-                "📊 暂无邀请记录，发送 /invite 生成你的专属邀请链接吧！",
-                None,
-                None,
-                Some(msg.message_id),
-                msg.message_thread_id,
-            )
-            .await;
+    let Some(message) = cb.message.as_ref() else {
+        let _ = tg.answer_callback_query(&cb.id, Some("请在机器人私聊中选择群组"), true).await;
+        return Ok(());
+    };
+    if message.chat.chat_type != "private" || message.chat.id != cb.from.id || cb.from.is_bot || cb.from.id <= 0 {
+        let _ = tg.answer_callback_query(&cb.id, Some("请在机器人私聊中选择群组"), true).await;
         return Ok(());
     }
-
-    let mut lines = vec![format!(
-        "🏆 <b>{} 邀请排行榜 Top 10</b>\n",
-        escape_html(&group.title)
-    )];
-    for (idx, l) in links.iter().enumerate() {
-        let medal = match idx {
-            0 => "🥇",
-            1 => "🥈",
-            2 => "🥉",
-            _ => "•",
-        };
-        lines.push(format!(
-            "{medal} <b>{}</b> — 成功邀请 <b>{}</b> 人",
-            escape_html(&l.creator_name),
-            l.uses_count
-        ));
+    let Some(group) = state.storage.get_group(group_id).await? else {
+        let _ = tg.answer_callback_query(&cb.id, Some("群组已不存在，请重新发送“邀请”"), true).await;
+        return Ok(());
+    };
+    if group.bot_id != bot.id || !group.is_active || group.settings.removed_from_management
+        || !group.settings.referral_enabled {
+        let _ = tg.answer_callback_query(&cb.id, Some("你当前不能为该群组生成邀请链接"), true).await;
+        return Ok(());
     }
-    let _ = tg
-        .send_message(
-            group.tg_chat_id,
-            &lines.join("\n"),
-            Some("HTML"),
-            None,
-            Some(msg.message_id),
-            msg.message_thread_id,
-        )
-        .await;
+    let has_profile = state.storage.get_member(group_id, cb.from.id).await?.is_some();
+    if !is_current_group_member(tg, group.tg_chat_id, cb.from.id, has_profile).await {
+        let _ = tg.answer_callback_query(&cb.id, Some("请确认你仍是该群成员，然后重新发送“邀请”"), true).await;
+        return Ok(());
+    }
+    let _ = tg.answer_callback_query(&cb.id, Some("正在生成邀请链接…"), false).await;
+    deliver_private_invite(state, bot, tg, &group, &cb.from).await
+}
+
+async fn is_current_group_member(tg: &TelegramClient, chat_id: i64, user_id: i64, has_profile: bool) -> bool {
+    match tg.get_chat_member(chat_id, user_id).await {
+        Ok(member) => match member.status.as_str() {
+            "creator" | "administrator" | "member" => true,
+            "restricted" => member.is_member.unwrap_or(false),
+            _ => false,
+        },
+        Err(error) => {
+            tracing::debug!(chat_id, user_id, error=%error, "Could not confirm Telegram membership for private invite request");
+            has_profile
+        }
+    }
+}
+
+async fn deliver_private_invite(
+    state: &AppState, bot: &BotRecord, tg: &TelegramClient, group: &GroupRecord, sender: &TgUser,
+) -> AppResult<()> {
+    let existing = state.storage.get_user_invite_link(&group.id, sender.id).await?;
+    let (invite_url, uses_count) = if let Some(existing) = existing {
+        (existing.invite_url, existing.uses_count)
+    } else {
+        let link_name = format!("TeleOps:{}", sender.id);
+        match tg.create_chat_invite_link(group.tg_chat_id, Some(&link_name), group.settings.invite_require_approval).await {
+            Ok(created) => {
+                let rec = InviteLinkRecord {
+                    id: Uuid::new_v4().to_string(), group_id: group.id.clone(), creator_tg_id: sender.id,
+                    creator_name: sender.display_name(), invite_url: created.invite_link, name: link_name,
+                    creates_join_request: created.creates_join_request, uses_count: 0, is_revoked: false,
+                    created_at: Utc::now().timestamp(),
+                };
+                state.storage.create_invite_link(&rec).await?;
+                let saved = state.storage.get_user_invite_link(&group.id, sender.id).await?.unwrap_or(rec);
+                (saved.invite_url, saved.uses_count)
+            }
+            Err(error) => {
+                tracing::warn!(group_id=%group.id, user_id=sender.id, error=%error, "Native invite link unavailable; using bot deep link fallback");
+                if bot.username.trim().is_empty() {
+                    let _ = tg.send_message(sender.id,
+                        "机器人暂时无法创建 Telegram 邀请链接。请联系群管理员确认机器人拥有“邀请用户”权限。",
+                        None, None, None, None).await;
+                    return Ok(());
+                }
+                (format!("https://t.me/{}?start=ref_{}_{}", bot.username.trim_start_matches('@'), group.id, sender.id), 0)
+            }
+        }
+    };
+    let markup = InlineKeyboardMarkup { inline_keyboard: vec![vec![InlineKeyboardButton {
+        text: "📋 点击复制邀请链接".into(), callback_data: None, url: None,
+        copy_text: Some(CopyTextButton { text: invite_url.clone() }),
+    }]] };
+    let text = format!(
+        "🔗 <b>{}</b> 的专属邀请链接\n\n<code>{}</code>\n\n📊 已成功邀请：<b>{}</b> 人\n🎁 每位好友通过此链接加入并完成验证，可获得 <b>+{}</b> 积分奖励。\n\n点击下方按钮即可复制链接。",
+        escape_html(&group.title), escape_html(&invite_url), uses_count, group.settings.referral_reward_points
+    );
+    tg.send_message(sender.id, &text, Some("HTML"), Some(markup), None, None).await?;
     Ok(())
 }
 
@@ -250,11 +210,13 @@ pub async fn handle_chat_join_request(
                 text: "✅ 同意入群".into(),
                 callback_data: Some(format!("joinreq:approve:{}:{}", req.chat.id, req.from.id)),
                 url: None,
+                copy_text: None,
             },
             InlineKeyboardButton {
                 text: "❌ 拒绝入群".into(),
                 callback_data: Some(format!("joinreq:decline:{}:{}", req.chat.id, req.from.id)),
                 url: None,
+                copy_text: None,
             },
         ]],
     };

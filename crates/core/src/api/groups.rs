@@ -120,7 +120,16 @@ pub async fn update_group_settings(
     settings.removed_from_management = false;
     let command_lock = crate::engine::lottery::acquire_command_config_lock(&id)?;
     settings.validate_points_levels().map_err(|message| AppError::BadRequest(message.into()))?;
+    settings.validate_custom_user_tags().map_err(|message| AppError::BadRequest(message.into()))?;
     crate::engine::pipeline::validate_report_command(&settings)?;
+    let private_invite_aliases = ["邀请", "邀请链接", "专属邀请", "invite", "/invite", "/invitelink", "/invitetop"];
+    let group_commands = [
+        settings.checkin_keyword.as_str(), settings.checkin_rank_command.as_str(),
+        settings.checkin_calendar_command.as_str(), settings.lottery.query_command.as_str(),
+    ];
+    if group_commands.iter().any(|command| private_invite_aliases.iter().any(|alias| command.trim().eq_ignore_ascii_case(alias))) {
+        return Err(AppError::BadRequest("邀请链接仅支持私聊获取，群内签到、抽奖查询口令不能设置为邀请命令".into()));
+    }
     if settings.force_sub.enabled {
         if settings.force_sub.required_chats.is_empty() {
             return Err(AppError::BadRequest("启用强制关注时请至少添加一个目标频道或群组".into()));
@@ -345,6 +354,8 @@ pub struct CreateBroadcastReq {
     pub parse_mode: String,
     pub target_group_ids: Vec<String>,
     pub topic_id: Option<i64>,
+    #[serde(default)]
+    pub test_only: bool,
 }
 
 fn default_html() -> String {
@@ -370,6 +381,15 @@ pub async fn create_broadcast(
     if req.target_group_ids.is_empty() || req.content.trim().is_empty() {
         return Err(AppError::BadRequest("广播目标和内容不能为空".into()));
     }
+    if req.test_only && req.target_group_ids.len() != 1 {
+        return Err(AppError::BadRequest("测试发送每次只能选择一个目标群组".into()));
+    }
+    if req.topic_id.is_some_and(|topic_id| topic_id <= 0) {
+        return Err(AppError::BadRequest("Forum Topic ID 必须是正整数".into()));
+    }
+    if !matches!(req.parse_mode.as_str(), "" | "HTML" | "Markdown" | "MarkdownV2") {
+        return Err(AppError::BadRequest("消息解析模式仅支持 HTML、Markdown 或 MarkdownV2".into()));
+    }
     let mut seen = HashSet::new();
     let mut targets = Vec::with_capacity(req.target_group_ids.len());
     for gid in &req.target_group_ids {
@@ -380,9 +400,33 @@ pub async fn create_broadcast(
         if group.bot_id != bot.id {
             return Err(AppError::Forbidden("目标群组不属于所选机器人".into()));
         }
+        if !group.is_active {
+            return Err(AppError::BadRequest(format!("目标「{}」中机器人当前未加入或未同步，请先恢复机器人状态", group.title)));
+        }
         targets.push(group);
     }
     let tg = state.tg_client(&bot)?;
+
+    let pm = if req.parse_mode.is_empty() { None } else { Some(req.parse_mode.as_str()) };
+    if req.test_only {
+        let group = &targets[0];
+        let thread_id = req.topic_id.filter(|_| group.is_forum);
+        let warning = if req.topic_id.is_some() && !group.is_forum {
+            Some("目标不是 Forum 群，已忽略 Topic ID 并发送到主群".to_string())
+        } else {
+            None
+        };
+        let sent = tg.send_message(group.tg_chat_id, &req.content, pm, None, None, thread_id)
+            .await
+            .map_err(|error| AppError::Telegram(format!("向「{}」测试发送失败：{}", group.title, error)))?;
+        return Ok(Json(json!({
+            "ok": true,
+            "test": true,
+            "target": { "group_id": group.id, "title": group.title, "tg_chat_id": group.tg_chat_id },
+            "message_id": sent.message_id,
+            "warning": warning,
+        })));
+    }
 
     let mut task = BroadcastTask {
         id: Uuid::new_v4().to_string(),
@@ -399,18 +443,41 @@ pub async fn create_broadcast(
     };
     state.storage.create_broadcast(&task).await?;
 
+    let mut results = Vec::with_capacity(targets.len());
     for group in &targets {
-        let pm = if req.parse_mode.is_empty() {
-            None
+        // Forum topic IDs are local to a forum. A topic value must never be
+        // sent to an ordinary group or channel selected in the same broadcast.
+        let thread_id = req.topic_id.filter(|_| group.is_forum);
+        let warning = if req.topic_id.is_some() && !group.is_forum {
+            Some("目标不是 Forum 群，已忽略 Topic ID 并发送到主群")
         } else {
-            Some(req.parse_mode.as_str())
+            None
         };
         match tg
-            .send_message(group.tg_chat_id, &req.content, pm, None, None, req.topic_id)
+            .send_message(group.tg_chat_id, &req.content, pm, None, None, thread_id)
             .await
         {
-            Ok(_) => task.sent_count += 1,
-            Err(_) => task.failed_count += 1,
+            Ok(sent) => {
+                task.sent_count += 1;
+                results.push(json!({
+                    "group_id": group.id,
+                    "title": group.title,
+                    "success": true,
+                    "message_id": sent.message_id,
+                    "warning": warning,
+                }));
+            }
+            Err(error) => {
+                task.failed_count += 1;
+                results.push(json!({
+                    "group_id": group.id,
+                    "title": group.title,
+                    "success": false,
+                    "error": error.to_string(),
+                    "topic_id": thread_id,
+                    "warning": warning,
+                }));
+            }
         }
     }
 
@@ -422,7 +489,7 @@ pub async fn create_broadcast(
         "failed".to_string()
     };
     state.storage.update_broadcast(&task).await?;
-    Ok(Json(json!({ "ok": true, "broadcast": task })))
+    Ok(Json(json!({ "ok": true, "broadcast": task, "results": results })))
 }
 
 pub async fn list_broadcasts(

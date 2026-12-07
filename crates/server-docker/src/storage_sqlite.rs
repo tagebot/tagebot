@@ -4,7 +4,7 @@ use std::str::FromStr;
 use teleops_core::error::{AppError, AppResult};
 use teleops_core::models::*;
 use teleops_core::traits::StorageRepo;
-use teleops_core::{ENHANCEMENTS_SQL, INIT_SQL, PHASE1_SQL, PHASE2_SQL, PHASE3_SQL, MALL_ACCOUNTING_SQL, POINTS_MESSAGE_EVENTS_SQL, POINTS_TRANSFERS_SQL};
+use teleops_core::{ENHANCEMENTS_SQL, INIT_SQL, PHASE1_SQL, PHASE2_SQL, PHASE3_SQL, MALL_ACCOUNTING_SQL, POINTS_MESSAGE_EVENTS_SQL, POINTS_TRANSFERS_SQL, CUSTOM_MEMBER_TAGS_SQL};
 use uuid::Uuid;
 
 pub struct SqliteStorage {
@@ -61,6 +61,12 @@ impl SqliteStorage {
         sqlx::raw_sql(POINTS_TRANSFERS_SQL)
             .execute(&pool).await
             .map_err(|e| AppError::Storage(format!("migration 0008 failed: {e}")))?;
+
+        let member_columns = sqlx::query("PRAGMA table_info(group_members)").fetch_all(&pool).await.map_err(map_err)?;
+        if !member_columns.iter().any(|row| row.get::<String, _>("name") == "custom_tag_ids_json") {
+            sqlx::raw_sql(CUSTOM_MEMBER_TAGS_SQL).execute(&pool).await
+                .map_err(|e| AppError::Storage(format!("migration 0009 failed: {e}")))?;
+        }
 
         // Safe additive column migrations for existing DBs
         let _ = sqlx::query("ALTER TABLE lotteries ADD COLUMN conditions_json TEXT NOT NULL DEFAULT '{}'")
@@ -204,6 +210,7 @@ fn row_to_member(r: &sqlx::sqlite::SqliteRow) -> GroupMember {
         daily_msg_points: r.get("daily_msg_points"),
         daily_msg_points_date: r.get("daily_msg_points_date"),
         invited_by_tg_id: r.get("invited_by_tg_id"),
+        custom_tag_ids: serde_json::from_str(r.get::<String, _>("custom_tag_ids_json").as_str()).unwrap_or_default(),
         joined_at: r.get("joined_at"),
         updated_at: r.get("updated_at"),
     }
@@ -635,8 +642,8 @@ impl StorageRepo for SqliteStorage {
 
     async fn upsert_member(&self, m: &GroupMember) -> AppResult<GroupMember> {
         sqlx::query(
-            "INSERT INTO group_members (id, group_id, tg_user_id, username, first_name, last_name, points, total_checkins, checkin_streak, last_checkin_date, warns_count, is_whitelisted, is_banned, is_muted, message_count, last_points_msg_at, daily_msg_points, daily_msg_points_date, invited_by_tg_id, joined_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO group_members (id, group_id, tg_user_id, username, first_name, last_name, points, total_checkins, checkin_streak, last_checkin_date, warns_count, is_whitelisted, is_banned, is_muted, message_count, last_points_msg_at, daily_msg_points, daily_msg_points_date, invited_by_tg_id, custom_tag_ids_json, joined_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(group_id, tg_user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name, updated_at=excluded.updated_at",
         )
         .bind(&m.id)
@@ -659,6 +666,7 @@ impl StorageRepo for SqliteStorage {
         .bind(m.daily_msg_points)
         .bind(&m.daily_msg_points_date)
         .bind(m.invited_by_tg_id)
+        .bind(serde_json::to_string(&m.custom_tag_ids).unwrap_or_else(|_| "[]".into()))
         .bind(m.joined_at)
         .bind(m.updated_at)
         .execute(&self.pool)
@@ -795,7 +803,7 @@ impl StorageRepo for SqliteStorage {
 
     async fn update_member(&self, m: &GroupMember) -> AppResult<()> {
         sqlx::query(
-            "UPDATE group_members SET username=?, first_name=?, last_name=?, warns_count=?, is_whitelisted=?, is_banned=?, is_muted=?, updated_at=? WHERE group_id=? AND tg_user_id=?",
+            "UPDATE group_members SET username=?, first_name=?, last_name=?, warns_count=?, is_whitelisted=?, is_banned=?, is_muted=?, custom_tag_ids_json=?, updated_at=? WHERE group_id=? AND tg_user_id=?",
         )
         .bind(&m.username)
         .bind(&m.first_name)
@@ -804,12 +812,22 @@ impl StorageRepo for SqliteStorage {
         .bind(if m.is_whitelisted { 1 } else { 0 })
         .bind(if m.is_banned { 1 } else { 0 })
         .bind(if m.is_muted { 1 } else { 0 })
+        .bind(serde_json::to_string(&m.custom_tag_ids).unwrap_or_else(|_| "[]".into()))
         .bind(m.updated_at)
         .bind(&m.group_id)
         .bind(m.tg_user_id)
         .execute(&self.pool)
         .await
         .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn set_member_custom_tag_ids(&self, group_id: &str, tg_user_id: i64, tag_ids: &[String]) -> AppResult<()> {
+        let json = serde_json::to_string(tag_ids).map_err(|e| AppError::Storage(e.to_string()))?;
+        let result = sqlx::query("UPDATE group_members SET custom_tag_ids_json=?, updated_at=? WHERE group_id=? AND tg_user_id=?")
+            .bind(json).bind(chrono::Utc::now().timestamp()).bind(group_id).bind(tg_user_id)
+            .execute(&self.pool).await.map_err(map_err)?;
+        if result.rows_affected() == 0 { return Err(AppError::NotFound("群成员档案不存在".into())); }
         Ok(())
     }
 

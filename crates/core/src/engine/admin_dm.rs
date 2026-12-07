@@ -85,6 +85,7 @@ fn button(text: String, data: String) -> InlineKeyboardButton {
         text,
         callback_data: Some(data),
         url: None,
+        copy_text: None,
     }
 }
 

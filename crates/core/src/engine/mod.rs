@@ -28,7 +28,6 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
         BotCommand { command: "shop".into(), description: "打开群积分商城兑换奖品".into() },
         BotCommand { command: "myredemptions".into(), description: "私聊查询我的兑换凭证".into() },
         BotCommand { command: "hb".into(), description: "发积分红包 (/hb 总分 份数)".into() },
-        BotCommand { command: "invite".into(), description: "获取专属邀请裂变链接".into() },
         BotCommand { command: "admin".into(), description: "私聊管理已授权的群组".into() },
         BotCommand { command: "addpoints".into(), description: "管理员回复群友消息加积分：/addpoints 50".into() },
         BotCommand { command: "removepoints".into(), description: "管理员回复群友消息扣积分：/removepoints 20".into() },
@@ -47,6 +46,8 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
                 tg.answer_callback_query(&cb.id, Some("这是预览，不会报名或扣除积分。"), true).await?;
             } else if data == "anonymous:checkin" {
                 handle_anonymous_checkin_callback(state, bot, &tg, &cb).await?;
+            } else if let Some(group_id) = data.strip_prefix("invite:group:") {
+                invite::handle_private_invite_callback(state, bot, &tg, &cb, group_id).await?;
             } else if data.starts_with("adm:") {
                 admin_dm::handle_admin_callback(state, bot, &tg, &cb).await?;
             } else if let Some(rest) = data.strip_prefix("verify:") {
@@ -237,6 +238,12 @@ async fn handle_private_message(
     if text.starts_with('/') && matches!(parsed, admin_group::ParsedGroupCommand::OtherBot) {
         return Ok(());
     }
+    let invite_request = matches!(text, "邀请" | "邀请链接" | "专属邀请" | "invite")
+        || matches!(&parsed, admin_group::ParsedGroupCommand::Command { command, .. } if command == "/invite" || command == "/invitelink");
+    if invite_request {
+        invite::handle_private_invite_request(state, bot, tg, sender).await?;
+        return Ok(());
+    }
     if let admin_group::ParsedGroupCommand::Command { ref command, .. } = parsed {
         if command == "/admin" || command == "/manage" {
             if !sender.is_bot && msg.sender_chat.is_none() && msg.chat.id == sender.id {
@@ -303,7 +310,7 @@ async fn handle_private_message(
         }
 
         let welcome = format!(
-            "👋 你好 {}！我是 <b>{}</b>（TeleOps 社群运营管理机器人）。\n\n将我添加到群组并授予管理员权限，即可开启：\n• 🛡 入群人机验证与防刷风控\n• 📅 每日签到、活跃积分与排行榜\n• 🔗 邀请裂变奖励\n• 🎁 群内互动抽奖\n• ⚙️ 管理员私聊发送 <code>/admin</code> 管理群组",
+            "👋 你好 {}！我是 <b>{}</b>（TeleOps 社群运营管理机器人）。\n\n将我添加到群组并授予管理员权限，即可开启：\n• 🛡 入群人机验证与防刷风控\n• 📅 每日签到、活跃积分与排行榜\n• 🔗 邀请裂变奖励\n• 🎁 群内互动抽奖\n• 🔗 私聊发送「邀请」获取你的专属链接\n• ⚙️ 管理员私聊发送 <code>/admin</code> 管理群组",
             sender.mention_html(),
             bot.name
         );
@@ -451,14 +458,6 @@ async fn handle_group_message(
             return Ok(());
         }
 
-        if cmd == "/invite" || cmd == "/invitelink" {
-            invite::handle_native_invite_command(state, bot, &group, tg, msg, sender).await?;
-            return Ok(());
-        }
-        if cmd == "/invitetop" {
-            invite::handle_invite_top(state, &group, tg, msg).await?;
-            return Ok(());
-        }
         if cmd == "/settings" || cmd == "/panel" {
             let panel_url = if !state.public_url.trim().is_empty() {
                 state.public_url.clone()
@@ -501,7 +500,7 @@ async fn handle_group_message(
                 • <code>/level</code> — 查看本群积分等级及距离下一级所需积分\n\
                 • <code>/top</code> — 查看本群积分排行榜\n\
                 • <code>/shop</code> — 打开积分商城兑换商品与核销码\n\
-                • <code>/invite</code> — 生成专属邀请裂变链接\n\n\
+                • 私聊机器人发送「邀请」或 <code>/invite</code> — 获取专属邀请链接和邀请统计\n\n\
                 • 回复违规消息发送 <code>/report 理由</code> — 举报，可不填理由；也支持后台设置的中文口令\n\n\
                 <b>管理员指令（回复目标消息使用）：</b>\n\
                 • <code>/warn [原因]</code> — 警告并触发阶梯处罚\n\
@@ -606,7 +605,7 @@ async fn handle_anonymous_group_message(
         let (message, markup) = if group.settings.checkin_enabled {
             ("你正在以匿名管理员身份发言，机器人无法从消息识别你的个人账号。点击下方按钮后，将以点击者的个人账号签到。",
              Some(InlineKeyboardMarkup { inline_keyboard: vec![vec![InlineKeyboardButton {
-                 text: "以个人账号签到".into(), callback_data: Some("anonymous:checkin".into()), url: None,
+                 text: "以个人账号签到".into(), callback_data: Some("anonymous:checkin".into()), url: None, copy_text: None,
              }]] }))
         } else { ("本群尚未开启签到，请联系群管理员。", None) };
         if let Err(error) = tg.send_message(group.tg_chat_id, message, None, markup, Some(msg.message_id), msg.message_thread_id).await {
@@ -744,6 +743,7 @@ async fn ensure_member(state: &AppState, group_id: &str, u: &TgUser) -> AppResul
         daily_msg_points: 0,
         daily_msg_points_date: String::new(),
         invited_by_tg_id: None,
+        custom_tag_ids: Vec::new(),
         joined_at: now,
         updated_at: now,
     };

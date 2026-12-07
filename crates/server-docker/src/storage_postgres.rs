@@ -97,6 +97,7 @@ fn row_to_member(r: &sqlx::postgres::PgRow) -> GroupMember {
         daily_msg_points: r.get("daily_msg_points"),
         daily_msg_points_date: r.get("daily_msg_points_date"),
         invited_by_tg_id: r.get("invited_by_tg_id"),
+        custom_tag_ids: serde_json::from_str(r.get::<String, _>("custom_tag_ids_json").as_str()).unwrap_or_default(),
         joined_at: r.get("joined_at"),
         updated_at: r.get("updated_at"),
     }
@@ -551,8 +552,8 @@ impl StorageRepo for PostgresStorage {
 
     async fn upsert_member(&self, m: &GroupMember) -> AppResult<GroupMember> {
         sqlx::query(
-            "INSERT INTO group_members (id, group_id, tg_user_id, username, first_name, last_name, points, total_checkins, checkin_streak, last_checkin_date, warns_count, is_whitelisted, is_banned, is_muted, message_count, last_points_msg_at, daily_msg_points, daily_msg_points_date, invited_by_tg_id, joined_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+            "INSERT INTO group_members (id, group_id, tg_user_id, username, first_name, last_name, points, total_checkins, checkin_streak, last_checkin_date, warns_count, is_whitelisted, is_banned, is_muted, message_count, last_points_msg_at, daily_msg_points, daily_msg_points_date, invited_by_tg_id, custom_tag_ids_json, joined_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
              ON CONFLICT(group_id, tg_user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name, updated_at=excluded.updated_at",
         )
         .bind(&m.id)
@@ -575,6 +576,7 @@ impl StorageRepo for PostgresStorage {
         .bind(m.daily_msg_points)
         .bind(&m.daily_msg_points_date)
         .bind(m.invited_by_tg_id)
+        .bind(serde_json::to_string(&m.custom_tag_ids).unwrap_or_else(|_| "[]".into()))
         .bind(m.joined_at)
         .bind(m.updated_at)
         .execute(&self.pool)
@@ -735,7 +737,7 @@ impl StorageRepo for PostgresStorage {
 
     async fn update_member(&self, m: &GroupMember) -> AppResult<()> {
         sqlx::query(
-            "UPDATE group_members SET username=$1, first_name=$2, last_name=$3, warns_count=$4, is_whitelisted=$5, is_banned=$6, is_muted=$7, updated_at=$8 WHERE group_id=$9 AND tg_user_id=$10",
+            "UPDATE group_members SET username=$1, first_name=$2, last_name=$3, warns_count=$4, is_whitelisted=$5, is_banned=$6, is_muted=$7, custom_tag_ids_json=$8, updated_at=$9 WHERE group_id=$10 AND tg_user_id=$11",
         )
         .bind(&m.username)
         .bind(&m.first_name)
@@ -744,12 +746,22 @@ impl StorageRepo for PostgresStorage {
         .bind(if m.is_whitelisted { 1_i64 } else { 0_i64 })
         .bind(if m.is_banned { 1_i64 } else { 0_i64 })
         .bind(if m.is_muted { 1_i64 } else { 0_i64 })
+        .bind(serde_json::to_string(&m.custom_tag_ids).unwrap_or_else(|_| "[]".into()))
         .bind(m.updated_at)
         .bind(&m.group_id)
         .bind(m.tg_user_id)
         .execute(&self.pool)
         .await
         .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn set_member_custom_tag_ids(&self, group_id: &str, tg_user_id: i64, tag_ids: &[String]) -> AppResult<()> {
+        let json = serde_json::to_string(tag_ids).map_err(|e| AppError::Storage(e.to_string()))?;
+        let result = sqlx::query("UPDATE group_members SET custom_tag_ids_json=$1, updated_at=$2 WHERE group_id=$3 AND tg_user_id=$4")
+            .bind(json).bind(chrono::Utc::now().timestamp()).bind(group_id).bind(tg_user_id)
+            .execute(&self.pool).await.map_err(map_err)?;
+        if result.rows_affected() == 0 { return Err(AppError::NotFound("群成员档案不存在".into())); }
         Ok(())
     }
 

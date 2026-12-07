@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, watch } from 'vue'
-import { NCard, NForm, NFormItem, NSelect, NInputNumber, NInput, NButton, NTable, NTag, NEmpty, useMessage } from 'naive-ui'
+import { NAlert, NCard, NForm, NFormItem, NSelect, NInputNumber, NInput, NButton, NTable, NTag, NEmpty, NSpace, useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
 import { useGroupStore } from '../stores/group'
 
@@ -9,6 +9,9 @@ const message = useMessage()
 const bots = ref<any[]>([])
 const history = ref<any[]>([])
 const sending = ref(false)
+const testing = ref(false)
+const lastResults = ref<any[]>([])
+const lastSendWasTest = ref(false)
 const form = ref({
   bot_id: '',
   target_group_ids: [] as string[],
@@ -38,18 +41,51 @@ async function sendBroadcast() {
     return
   }
   sending.value = true
+  lastSendWasTest.value = false
   try {
     const res = await apiFetch('/api/broadcasts', {
       method: 'POST',
       body: JSON.stringify(form.value),
     })
-    message.success(`广播发送完成：成功 ${res.broadcast.sent_count} 个群，失败 ${res.broadcast.failed_count} 个群`)
-    form.value.content = ''
+    lastResults.value = res.results || []
+    if (res.broadcast.failed_count === 0) {
+      message.success(`广播发送完成：成功 ${res.broadcast.sent_count} 个群`)
+      form.value.content = ''
+    } else if (res.broadcast.sent_count > 0) {
+      message.warning(`广播部分失败：成功 ${res.broadcast.sent_count} 个，失败 ${res.broadcast.failed_count} 个；请查看下方错误`)
+    } else {
+      message.error(`广播未发送成功：${res.broadcast.failed_count} 个目标失败；请查看下方错误`)
+    }
     await loadData()
   } catch (e: any) {
     message.error(e.message)
   } finally {
     sending.value = false
+  }
+}
+
+async function testSend() {
+  const groupId = form.value.target_group_ids[0]
+  const target = availableGroups.value.find(group => group.id === groupId)
+  if (!groupId || !target || !form.value.content.trim()) {
+    message.warning('请先选择机器人、至少一个目标群组并填写广播内容')
+    return
+  }
+  testing.value = true
+  lastSendWasTest.value = true
+  lastResults.value = []
+  try {
+    const res = await apiFetch('/api/broadcasts', {
+      method: 'POST',
+      body: JSON.stringify({ ...form.value, target_group_ids: [groupId], test_only: true }),
+    })
+    lastResults.value = [{ title: target.title, success: true, warning: res.warning }]
+    message.success(`测试消息已发送至「${target.title}」，正文未清空`)
+  } catch (e: any) {
+    lastResults.value = [{ title: target.title, success: false, error: e.message || '发送失败' }]
+    message.error(e.message || '测试发送失败')
+  } finally {
+    testing.value = false
   }
 }
 </script>
@@ -71,15 +107,26 @@ async function sendBroadcast() {
               :options="availableGroups.map(g => ({ label: g.title, value: g.id }))"
             />
           </NFormItem>
-          <NFormItem label="指定 Forum 话题 Topic ID（可选，留空发主群）">
-            <NInputNumber v-model:value="form.topic_id" clearable :show-button="false" class="w-full" />
+          <NFormItem label="Forum 话题 Topic ID（可选，留空发主群）">
+            <NInputNumber v-model:value="form.topic_id" clearable :show-button="false" :min="1" :precision="0" class="w-full" />
           </NFormItem>
           <NFormItem label="广播正文（支持 HTML 富文本标签）">
             <NInput v-model:value="form.content" type="textarea" :rows="5" placeholder="<b>重要通知</b>：..." />
           </NFormItem>
-          <NButton type="primary" block :loading="sending" @click="sendBroadcast">立即推送至选中群组</NButton>
+          <p class="mb-3 text-xs text-slate-500">测试发送会向所选列表中的第一个群组发送一条实际消息，不写入广播记录。Topic ID 仅用于 Forum 群；普通群和频道会发送到主聊天。</p>
+          <NSpace vertical class="w-full">
+            <NButton block :loading="testing" :disabled="sending" @click="testSend">测试发送到首个所选群组</NButton>
+            <NButton type="primary" block :loading="sending" :disabled="testing" @click="sendBroadcast">立即推送至选中群组</NButton>
+          </NSpace>
         </NForm>
       </NCard>
+
+      <NAlert v-if="lastResults.length" :type="lastResults.every(r => r.success) ? 'success' : (lastResults.some(r => r.success) ? 'warning' : 'error')" :title="lastSendWasTest ? '测试发送结果' : '逐群发送结果'" class="rounded-xl">
+        <div v-for="(result, index) in lastResults" :key="`${result.group_id || result.title}-${index}`" class="mb-1 break-words">
+          <b>{{ result.title }}</b>：{{ result.success ? '发送成功' : (result.error || '发送失败') }}
+          <span v-if="result.warning">（{{ result.warning }}）</span>
+        </div>
+      </NAlert>
 
       <NCard title="📜 最近广播发送记录" class="rounded-xl shadow-sm">
         <NEmpty v-if="history.length === 0" description="暂无广播记录" />

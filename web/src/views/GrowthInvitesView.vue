@@ -66,7 +66,7 @@ function exportCsv() {
             <NButton size="small" secondary :disabled="invites.length === 0" @click="exportCsv">导出 CSV</NButton>
           </div>
         </template>
-        <NEmpty v-if="invites.length === 0" description="暂无邀请链接，群友在群内发送 /invite 即可生成专属追踪链接" />
+        <NEmpty v-if="invites.length === 0" description="暂无邀请链接。群友可私聊对应群 bot 发送「邀请」生成专属追踪链接" />
         <NTable v-else size="small" :bordered="false">
           <thead>
             <tr>
