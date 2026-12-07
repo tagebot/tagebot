@@ -598,10 +598,10 @@ impl StorageRepo for SqliteStorage {
         Ok(rows.iter().map(row_to_group).collect())
     }
 
-    async fn set_channel_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool> {
-        let result = sqlx::query("UPDATE groups SET settings_json=json_set(settings_json,'$.removed_from_management',json(?)), updated_at=? WHERE id=? AND bot_id=? AND chat_type='channel'")
+    async fn set_group_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool> {
+        let result = sqlx::query("UPDATE groups SET settings_json=json_set(settings_json,'$.removed_from_management',json(?)), updated_at=? WHERE id=? AND bot_id=? AND (?=0 OR chat_type='channel' OR is_active=0)")
             .bind(if removed { "true" } else { "false" }).bind(chrono::Utc::now().timestamp())
-            .bind(group_id).bind(bot_id).execute(&self.pool).await.map_err(map_err)?;
+            .bind(group_id).bind(bot_id).bind(i64::from(removed)).execute(&self.pool).await.map_err(map_err)?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -626,7 +626,7 @@ impl StorageRepo for SqliteStorage {
             "checkin_enabled" => "$.checkin_enabled",
             _ => return Err(AppError::BadRequest("不支持的群组设置".into())),
         };
-        let result = sqlx::query("UPDATE groups SET settings_json=json_set(settings_json, ?, json(?)), updated_at=? WHERE id=? AND bot_id=? AND is_active=1")
+        let result = sqlx::query("UPDATE groups SET settings_json=json_set(settings_json, ?, json(?)), updated_at=? WHERE id=? AND bot_id=? AND is_active=1 AND COALESCE(json_extract(settings_json,'$.removed_from_management'),0)=0")
             .bind(path).bind(if enabled { "true" } else { "false" })
             .bind(chrono::Utc::now().timestamp()).bind(group_id).bind(bot_id)
             .execute(&self.pool).await.map_err(map_err)?;

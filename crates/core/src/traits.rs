@@ -46,8 +46,8 @@ pub trait StorageRepo: Send + Sync {
     async fn set_group_membership(&self, bot_id: &str, tg_chat_id: i64, active: bool) -> AppResult<()>;
     async fn list_groups(&self, bot_id: Option<&str>, owner_user_id: Option<&str>) -> AppResult<Vec<GroupRecord>>;
     async fn list_bot_groups_page(&self, bot_id: &str, offset: i64, limit: i64) -> AppResult<Vec<GroupRecord>>;
-    /// Hide or explicitly restore one channel without deleting its history.
-    async fn set_channel_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool>;
+    /// Hide a channel or inactive group, or explicitly restore one, preserving history.
+    async fn set_group_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool>;
     async fn update_group_settings(&self, group_id: &str, settings: &GroupSettings) -> AppResult<()>;
     /// Update a single allowlisted boolean without overwriting unrelated settings.
     /// Returns false if the group is no longer attached to this bot.

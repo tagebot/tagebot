@@ -106,7 +106,7 @@ async fn show_page(
         .await?;
     let mut rows = Vec::new();
     for group in groups.iter().take(PAGE_SIZE as usize) {
-        if group.bot_id != bot.id || !group.is_active || !valid_group_id(&group.id) {
+        if group.bot_id != bot.id || !group.is_active || group.settings.removed_from_management || !valid_group_id(&group.id) {
             continue;
         }
         if let Ok(member) = tg.get_chat_member(group.tg_chat_id, user.id).await {
@@ -190,7 +190,7 @@ async fn load_authorized_group(
     let Some(group) = state.storage.get_group(group_id).await? else {
         return Ok(None);
     };
-    if group.bot_id != bot.id || !group.is_active {
+    if group.bot_id != bot.id || !group.is_active || group.settings.removed_from_management {
         return Ok(None);
     }
     let Ok(member) = tg.get_chat_member(group.tg_chat_id, user.id).await else {

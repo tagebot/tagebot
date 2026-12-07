@@ -321,7 +321,7 @@ async fn handle_group_message(
     msg: &Message,
 ) -> AppResult<()> {
     let group = ensure_group(state, bot, &msg.chat).await?;
-    if !group.is_active {
+    if !group.is_active || group.settings.removed_from_management {
         return Ok(());
     }
 
@@ -633,7 +633,7 @@ async fn handle_anonymous_checkin_callback(
         return Ok(());
     };
     let group = state.storage.get_group_by_chat(&bot.id, msg.chat.id).await?;
-    let Some(group) = group.filter(|g| g.is_active && g.bot_id == bot.id && g.chat_type == "supergroup") else {
+    let Some(group) = group.filter(|g| g.is_active && !g.settings.removed_from_management && g.bot_id == bot.id && g.chat_type == "supergroup") else {
         let _ = tg.answer_callback_query(&cb.id, Some("该群未启用或不属于此机器人"), true).await;
         return Ok(());
     };

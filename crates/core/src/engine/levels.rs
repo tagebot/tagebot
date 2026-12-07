@@ -13,7 +13,7 @@ pub async fn check_tag_permission(tg: &TelegramClient, group: &GroupRecord, bot:
 }
 
 pub async fn sync_member(state: &AppState, group: &GroupRecord, bot: &BotRecord, uid: i64) -> AppResult<Value> {
-    if !group.settings.telegram_level_tags_enabled || !group.is_active || !bot.is_active {
+    if !group.settings.telegram_level_tags_enabled || !group.is_active || group.settings.removed_from_management || !bot.is_active {
         return Err(AppError::BadRequest("请先启用并保存 Telegram 等级标签同步，且保持群组及机器人启用".into()));
     }
     let tg = state.tg_client(bot)?;
@@ -47,7 +47,7 @@ pub async fn run_batch(state: &AppState, payload: &Value) -> AppResult<()> {
     let job_id = format!("level-tags:{gid}");
     let Some(group) = state.storage.get_group(gid).await? else { return state.storage.mark_job_done(&job_id).await; };
     let Some(bot) = state.storage.get_bot(&group.bot_id).await? else { return state.storage.mark_job_done(&job_id).await; };
-    if !group.settings.telegram_level_tags_enabled || !group.is_active || !bot.is_active {
+    if !group.settings.telegram_level_tags_enabled || !group.is_active || group.settings.removed_from_management || !bot.is_active {
         // Keep the cursor durable so reactivating a bot does not strand tags.
         return state.storage.save_level_sync_job(gid,0,Utc::now().timestamp()+300,None).await;
     }

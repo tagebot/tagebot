@@ -528,7 +528,7 @@ impl Default for GroupLotteryConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupSettings {
-    /// A channel removed from the management interface; history is retained.
+    /// A channel or inactive group removed from management; history is retained.
     #[serde(default)]
     pub removed_from_management: bool,
     // Verification

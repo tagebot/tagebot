@@ -74,7 +74,7 @@ pub async fn ensure_group_access(
         .ok_or_else(|| AppError::NotFound("Group not found".into()))?;
     let bot = ensure_bot_access(state, auth, &group.bot_id).await?;
     if group.settings.removed_from_management {
-        return Err(AppError::NotFound("频道已从后台移除，请先按 ID 重新同步".into()));
+        return Err(AppError::NotFound("群组或频道已从后台移除，请先按 ID 重新同步".into()));
     }
     Ok((group, bot))
 }

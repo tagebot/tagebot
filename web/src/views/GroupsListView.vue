@@ -45,11 +45,11 @@ async function saveChannelField(field: 'title' | 'description') {
   finally { channel.value.loading = false }
 }
 
-async function removeChannel(g: any) {
+async function removeGroup(g: any) {
   try {
-    await apiFetch(`/api/groups/${g.id}/channel`, { method: 'DELETE' })
+    await apiFetch(`/api/groups/${g.id}`, { method: 'DELETE' })
     await groupStore.loadGroups()
-    message.success('频道已从后台移除，历史数据已保留')
+    message.success('记录已从后台移除，历史数据已保留')
   } catch (e: any) { message.error(e.message) }
 }
 </script>
@@ -107,10 +107,14 @@ async function removeChannel(g: any) {
                 <NButton size="tiny" type="primary" secondary @click="switchAndGo(g.id, '/onboarding/verify')">入群风控</NButton>
                 <NButton size="tiny" type="info" secondary @click="switchAndGo(g.id, '/engagement/checkin')">签到配置</NButton>
                 <NButton size="tiny" secondary @click="switchAndGo(g.id, '/members/list')">群成员</NButton>
+                <NPopconfirm v-if="!g.is_active" @positive-click="removeGroup(g)">
+                  <template #trigger><NButton size="tiny" type="error" quaternary>移除失效记录</NButton></template>
+                  从后台移除此已退出群组的记录？历史数据会保留；机器人重新加入后，可按 ID 重新同步。
+                </NPopconfirm>
               </NSpace>
               <NSpace v-else size="small">
                 <NButton size="tiny" type="primary" secondary @click="openChannel(g)">管理频道</NButton>
-                <NPopconfirm @positive-click="removeChannel(g)">
+                <NPopconfirm @positive-click="removeGroup(g)">
                   <template #trigger><NButton size="tiny" type="error" quaternary>移除</NButton></template>
                   从后台移除该频道？历史数据会保留，Telegram 频道不会被删除；可在机器人管理中按 ID 重新同步。
                 </NPopconfirm>

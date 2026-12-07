@@ -769,9 +769,9 @@ impl StorageRepo for D1Storage {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn set_channel_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool> {
-        let result = d1_exec!(self, "UPDATE groups SET settings_json=json_set(settings_json,'$.removed_from_management',json(?)), updated_at=? WHERE id=? AND bot_id=? AND chat_type='channel'",
-            vec![Self::jv_str(if removed { "true" } else { "false" }), Self::jv_i64(chrono::Utc::now().timestamp()), Self::jv_str(group_id), Self::jv_str(bot_id)])?;
+    async fn set_group_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool> {
+        let result = d1_exec!(self, "UPDATE groups SET settings_json=json_set(settings_json,'$.removed_from_management',json(?)), updated_at=? WHERE id=? AND bot_id=? AND (?=0 OR chat_type='channel' OR is_active=0)",
+            vec![Self::jv_str(if removed { "true" } else { "false" }), Self::jv_i64(chrono::Utc::now().timestamp()), Self::jv_str(group_id), Self::jv_str(bot_id), Self::jv_i64(i64::from(removed))])?;
         Ok(result.meta().map_err(d1_err)?.and_then(|m| m.changes).unwrap_or(0) == 1)
     }
 
@@ -801,7 +801,7 @@ impl StorageRepo for D1Storage {
             _ => return Err(AppError::BadRequest("不支持的群组设置".into())),
         };
         let result = d1_exec!(self,
-            "UPDATE groups SET settings_json=json_set(settings_json, ?, json(?)), updated_at=? WHERE id=? AND bot_id=? AND is_active=1",
+            "UPDATE groups SET settings_json=json_set(settings_json, ?, json(?)), updated_at=? WHERE id=? AND bot_id=? AND is_active=1 AND COALESCE(json_extract(settings_json,'$.removed_from_management'),0)=0",
             vec![Self::jv_str(path), Self::jv_str(if enabled { "true" } else { "false" }),
                  Self::jv_i64(chrono::Utc::now().timestamp()), Self::jv_str(group_id), Self::jv_str(bot_id)])?;
         Ok(result.meta().map_err(d1_err)?.and_then(|m| m.changes).unwrap_or(0) == 1)

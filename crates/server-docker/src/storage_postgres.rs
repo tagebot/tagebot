@@ -504,10 +504,10 @@ impl StorageRepo for PostgresStorage {
         Ok(rows.iter().map(row_to_group).collect())
     }
 
-    async fn set_channel_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool> {
-        let result = sqlx::query("UPDATE groups SET settings_json=jsonb_set(settings_json::jsonb,'{removed_from_management}',$1::jsonb,true)::text, updated_at=$2 WHERE id=$3 AND bot_id=$4 AND chat_type='channel'")
+    async fn set_group_removed(&self, bot_id: &str, group_id: &str, removed: bool) -> AppResult<bool> {
+        let result = sqlx::query("UPDATE groups SET settings_json=jsonb_set(settings_json::jsonb,'{removed_from_management}',$1::jsonb,true)::text, updated_at=$2 WHERE id=$3 AND bot_id=$4 AND ($5=false OR chat_type='channel' OR is_active=0)")
             .bind(if removed { "true" } else { "false" }).bind(chrono::Utc::now().timestamp())
-            .bind(group_id).bind(bot_id).execute(&self.pool).await.map_err(map_err)?;
+            .bind(group_id).bind(bot_id).bind(removed).execute(&self.pool).await.map_err(map_err)?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -542,7 +542,7 @@ impl StorageRepo for PostgresStorage {
             "checkin_enabled" => "checkin_enabled",
             _ => return Err(AppError::BadRequest("不支持的群组设置".into())),
         };
-        let result = sqlx::query("UPDATE groups SET settings_json=jsonb_set(settings_json::jsonb, ARRAY[$1::text], $2::text::jsonb)::text, updated_at=$3 WHERE id=$4 AND bot_id=$5 AND is_active=1")
+        let result = sqlx::query("UPDATE groups SET settings_json=jsonb_set(settings_json::jsonb, ARRAY[$1::text], $2::text::jsonb)::text, updated_at=$3 WHERE id=$4 AND bot_id=$5 AND is_active=1 AND COALESCE((settings_json::jsonb->>'removed_from_management')::boolean,false)=false")
             .bind(path).bind(if enabled { "true" } else { "false" })
             .bind(chrono::Utc::now().timestamp()).bind(group_id).bind(bot_id)
             .execute(&self.pool).await.map_err(map_err)?;

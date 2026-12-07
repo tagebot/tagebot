@@ -46,9 +46,9 @@ pub async fn sync_group(
     }
     let mut group = sync_group_membership(&state, &bot, &chat, true).await?
         .ok_or_else(|| AppError::Storage("同步群组后无法读取记录".into()))?;
-    if group.chat_type == "channel" && group.settings.removed_from_management {
-        if !state.storage.set_channel_removed(&bot.id, &group.id, false).await? {
-            return Err(AppError::Conflict("频道状态已变化，请重试".into()));
+    if group.settings.removed_from_management {
+        if !state.storage.set_group_removed(&bot.id, &group.id, false).await? {
+            return Err(AppError::Conflict("群组或频道状态已变化，请重试".into()));
         }
         group.settings.removed_from_management = false;
     }

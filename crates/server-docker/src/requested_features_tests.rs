@@ -5,7 +5,7 @@ use axum::{extract::{Path, State}, Json};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use teleops_core::{
-    api::{bot_group_sync::{sync_group, SyncGroupReq}, groups::{get_channel, remove_channel, update_channel_title, ChannelTextReq},
+    api::{bot_group_sync::{sync_group, SyncGroupReq}, groups::{get_channel, remove_group, update_channel_title, ChannelTextReq},
         lotteries::{preview_lottery, PreviewLotteryReq}, middleware::AuthUser},
     crypto::{encrypt_aes_gcm, JwtClaims}, engine::process_update,
     error::{AppError, AppResult}, models::{BotRecord, GroupRecord, GroupSettings},
@@ -120,7 +120,7 @@ async fn channels_can_be_managed_removed_and_explicitly_restored_without_erasing
     assert_eq!(info["channel"]["description"],"Intro"); assert_eq!(info["can_edit"],true);
     let _ = update_channel_title(State(state.clone()),auth("owner"),Path(channel.id.clone()),Json(ChannelTextReq{text:"Updated".into()})).await.unwrap();
     assert_eq!(repo.get_group(&channel.id).await.unwrap().unwrap().title,"Updated");
-    let _ = remove_channel(State(state.clone()),auth("owner"),Path(channel.id.clone())).await.unwrap();
+    let _ = remove_group(State(state.clone()),auth("owner"),Path(channel.id.clone())).await.unwrap();
     assert!(get_channel(State(state.clone()),auth("owner"),Path(channel.id.clone())).await.is_err());
     assert!(repo.update_group_settings(&channel.id,&channel.settings).await.is_err());
     assert!(repo.get_group(&channel.id).await.unwrap().unwrap().settings.removed_from_management);
@@ -130,5 +130,22 @@ async fn channels_can_be_managed_removed_and_explicitly_restored_without_erasing
     let restored=repo.get_group(&channel.id).await.unwrap().unwrap();
     assert!(!restored.settings.removed_from_management && restored.is_active);
     assert!(http.calls.lock().unwrap().iter().all(|(method,_)| method != "leaveChat" && method != "deleteChat"));
+    drop(state); drop(repo); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn inactive_groups_can_be_hidden_but_active_groups_remain_protected() {
+    let (state, repo, _http, bot, group, path) = fixture().await;
+    assert!(matches!(remove_group(State(state.clone()),auth("owner"),Path(group.id.clone())).await,Err(AppError::BadRequest(_))));
+    repo.set_group_membership(&bot.id,group.tg_chat_id,false).await.unwrap();
+    assert!(matches!(remove_group(State(state.clone()),auth("other"),Path(group.id.clone())).await,Err(AppError::Forbidden(_))));
+    let _ = remove_group(State(state.clone()),auth("owner"),Path(group.id.clone())).await.unwrap();
+    assert!(repo.get_group(&group.id).await.unwrap().unwrap().settings.removed_from_management);
+    // A later Telegram membership event must not silently re-add the record.
+    repo.set_group_membership(&bot.id,group.tg_chat_id,true).await.unwrap();
+    assert!(!repo.set_group_bool_setting(&bot.id,&group.id,"checkin_enabled",false).await.unwrap());
+    assert!(repo.list_bot_groups_page(&bot.id,0,20).await.unwrap().is_empty());
+    assert!(repo.set_group_removed(&bot.id,&group.id,false).await.unwrap());
+    assert!(!repo.get_group(&group.id).await.unwrap().unwrap().settings.removed_from_management);
     drop(state); drop(repo); let _ = std::fs::remove_file(path);
 }

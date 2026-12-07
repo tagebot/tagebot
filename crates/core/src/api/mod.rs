@@ -54,12 +54,12 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/bots/:id/sync-group", post(bot_group_sync::sync_group))
         // Groups, Filters & Broadcasts
         .route("/api/groups", get(groups::list_groups))
-        .route("/api/groups/:id", get(groups::get_group))
+        .route("/api/groups/:id", get(groups::get_group).delete(groups::remove_group))
         .route(
             "/api/groups/:id/settings",
             put(groups::update_group_settings),
         )
-        .route("/api/groups/:id/channel", get(groups::get_channel).delete(groups::remove_channel))
+        .route("/api/groups/:id/channel", get(groups::get_channel).delete(groups::remove_group))
         .route("/api/groups/:id/channel/title", put(groups::update_channel_title))
         .route("/api/groups/:id/channel/description", put(groups::update_channel_description))
         .route("/api/groups/:id/force-sub/check", post(groups::check_force_sub_target))

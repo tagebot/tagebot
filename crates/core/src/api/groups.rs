@@ -71,11 +71,13 @@ pub async fn get_channel(State(state): State<AppState>, auth: AuthUser, Path(id)
     Ok(Json(json!({"ok":true,"channel":info,"bot_role":role.status,"can_edit":can_edit_channel(&role)})))
 }
 
-pub async fn remove_channel(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>) -> AppResult<Json<Value>> {
+pub async fn remove_group(State(state): State<AppState>, auth: AuthUser, Path(id): Path<String>) -> AppResult<Json<Value>> {
     let (group, bot) = ensure_group_access(&state, &auth, &id).await?;
-    require_channel(&group)?;
-    if !state.storage.set_channel_removed(&bot.id, &group.id, true).await? {
-        return Err(AppError::Conflict("频道状态已变化，请刷新后重试".into()));
+    if group.chat_type != "channel" && group.is_active {
+        return Err(AppError::BadRequest("只能移除频道或机器人已退出的群组".into()));
+    }
+    if !state.storage.set_group_removed(&bot.id, &group.id, true).await? {
+        return Err(AppError::Conflict("群组或频道状态已变化，请刷新后重试".into()));
     }
     Ok(Json(json!({"ok":true})))
 }

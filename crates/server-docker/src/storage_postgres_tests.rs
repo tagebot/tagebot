@@ -248,6 +248,14 @@ async fn entities_settings_scope_and_bigint_ids() {
             .len(),
         1
     );
+    assert!(!repo.set_group_removed(&bot.id,&group.id,true).await.unwrap());
+    repo.set_group_membership(&bot.id,group.tg_chat_id,false).await.unwrap();
+    assert!(repo.set_group_removed(&bot.id,&group.id,true).await.unwrap());
+    repo.set_group_membership(&bot.id,group.tg_chat_id,true).await.unwrap();
+    assert!(!repo.set_group_bool_setting(&bot.id,&group.id,"block_links",false).await.unwrap());
+    assert!(repo.list_bot_groups_page(&bot.id,0,10).await.unwrap().is_empty());
+    assert!(repo.set_group_removed(&bot.id,&group.id,false).await.unwrap());
+    assert!(repo.get_group(&group.id).await.unwrap().unwrap().settings.block_links);
     let mut conflict = group.clone();
     conflict.id = format!("{prefix}-conflict");
     conflict.tg_chat_id = -6_000_000_004;
