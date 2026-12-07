@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use sqlx::{sqlite::SqlitePoolOptions, Row, SqlitePool};
+use sqlx::{sqlite::SqlitePoolOptions, Column, Row, SqlitePool};
 use std::str::FromStr;
 use teleops_core::error::{AppError, AppResult};
 use teleops_core::models::*;

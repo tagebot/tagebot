@@ -1,6 +1,6 @@
 //! PostgreSQL implementation of the storage repository.
 use async_trait::async_trait;
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use sqlx::{postgres::PgPoolOptions, Column, PgPool, Row};
 use teleops_core::error::{AppError, AppResult};
 use teleops_core::models::*;
 use teleops_core::traits::StorageRepo;
