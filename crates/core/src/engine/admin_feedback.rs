@@ -17,6 +17,13 @@ const MAX_RESULTS:usize=4096;
 /// chat if delivery fails. Anonymous updates carry no personal user ID; use a
 /// neutral group button and reveal the result only after a fresh admin check.
 pub async fn send_result(tg:&TelegramClient,group:&GroupRecord,msg:&Message,text:&str) -> Option<Message> {
+    if msg.sender_chat.is_some() {
+        if !crate::engine::admin_group::is_anonymous_group_admin_message(msg) { return None; }
+        return match tg.without_ephemeral_target().send_message(group.tg_chat_id,text,None,None,Some(msg.message_id),msg.message_thread_id).await {
+            Ok(sent)=>Some(sent),
+            Err(error)=>{tracing::warn!(group_id=%group.id,error=%error,"Anonymous administrator feedback failed");None}
+        };
+    }
     if msg.sender_chat.is_none() {
         match tg.send_message(group.tg_chat_id,text,None,None,Some(msg.message_id),msg.message_thread_id).await {
             Ok(sent) => return Some(sent),
@@ -28,7 +35,7 @@ pub async fn send_result(tg:&TelegramClient,group:&GroupRecord,msg:&Message,text
                 Err(error) => tracing::warn!(group_id=%group.id,error=%error,"Administrator direct-message fallback failed"),
             }
         }
-    } else if !crate::engine::admin_group::is_anonymous_group_admin_message(msg) { return None; }
+    }
 
     let event=if msg.message_id>0 {format!("message:{}",msg.message_id)}
         else if let Some(id)=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) {format!("update:{id}")}

@@ -37,6 +37,19 @@ async fn fixture() -> (Arc<PostgresStorage>, String) {
 
 #[tokio::test]
 #[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+async fn postgres_anonymous_command_claim_is_exclusive() {
+    let (repo,prefix)=fixture().await;
+    let id=format!("{prefix}-anonymous-claim");
+    let mut tasks=JoinSet::new();
+    for _ in 0..12 {let repo=repo.clone();let id=id.clone();tasks.spawn(async move {repo.claim_anonymous_admin_command(&id,1).await.unwrap()});}
+    let mut won=0;
+    while let Some(result)=tasks.join_next().await {if result.unwrap(){won+=1;}}
+    assert_eq!(won,1);
+    sqlx::query("DELETE FROM scheduled_jobs WHERE id=$1").bind(&id).execute(&repo.pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn shared_bot_group_grants_scope_lists_broadcasts_and_statistics() {
     let (repo, prefix) = fixture().await;
     let bot = format!("{prefix}-bot");

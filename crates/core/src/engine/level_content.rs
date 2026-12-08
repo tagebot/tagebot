@@ -95,7 +95,8 @@ pub async fn handle_whitelist(state: &AppState, bot: &BotRecord, group: &GroupRe
         target_id:format!("{}:{}",group.id,target.id),detail:format!("operator_tg_id={}",sender.map_or(0,|u|u.id)),created_at:chrono::Utc::now().timestamp()};
     if let Err(error)=state.storage.add_audit_log(&audit).await {tracing::warn!(group_id=%group.id,error=%error,"Failed to record level whitelist audit");}
     let template=if enabled {&cfg.whitelist_added_notice} else {&cfg.whitelist_removed_notice};
-    let notice=template.replace("{user}",&target.display_name());
+    let mut notice=template.replace("{user}",&target.display_name());
+    if anonymous && notice.trim().is_empty() {notice=format!("已将 {} {}等级权限白名单。",target.display_name(),if enabled {"加入"} else {"移出"});}
     if !notice.trim().is_empty() { crate::engine::admin_feedback::send_result(tg,group,msg,&notice).await; }
     Ok(true)
 }

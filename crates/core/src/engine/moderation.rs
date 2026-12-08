@@ -91,18 +91,18 @@ async fn persist_action_state(
 }
 
 async fn audit_admin_action(
-    state: &AppState, group: &GroupRecord, sender: &TgUser,
+    state: &AppState, group: &GroupRecord, sender: Option<&TgUser>,
     target_id: i64, action: &str, outcome: &str, now: i64,
 ) {
     let event = AuditLog {
-        id: Uuid::new_v4().to_string(), user_id: None, username: sender.display_name(),
+        id: Uuid::new_v4().to_string(), user_id: None, username: sender.map_or_else(||"Telegram 匿名管理员".into(),|user|user.display_name()),
         action: format!("telegram.admin.{}", action.trim_start_matches('/')),
         target_type: "group_member".into(), target_id: format!("{}:{target_id}", group.id),
-        detail: format!("operator_tg_id={} chat_id={} target_tg_id={} outcome={}", sender.id, group.tg_chat_id, target_id, outcome),
+        detail: format!("operator_tg_id={} anonymous={} chat_id={} target_tg_id={} outcome={}", sender.map_or(0,|user|user.id), sender.is_none(), group.tg_chat_id, target_id, outcome),
         created_at: now,
     };
     if state.storage.add_audit_log(&event).await.is_err() {
-        tracing::warn!(group_id = %group.id, operator_tg_id = sender.id, target_tg_id = target_id, action, "Failed to persist Telegram moderation audit");
+        tracing::warn!(group_id = %group.id, operator_tg_id = sender.map_or(0,|user|user.id), target_tg_id = target_id, action, "Failed to persist Telegram moderation audit");
     }
 }
 
@@ -323,6 +323,17 @@ pub async fn handle_admin_command(
     cmd: &str,
     args: &str,
 ) -> AppResult<bool> {
+    handle_admin_command_inner(state,group,tg,msg,Some(sender),cmd,args).await
+}
+
+pub async fn handle_anonymous_admin_command(state:&AppState,group:&GroupRecord,tg:&TelegramClient,msg:&Message,cmd:&str,args:&str)->AppResult<bool> {
+    handle_admin_command_inner(state,group,tg,msg,None,cmd,args).await
+}
+
+async fn handle_admin_command_inner(
+    state:&AppState,group:&GroupRecord,tg:&TelegramClient,msg:&Message,
+    sender:Option<&TgUser>,cmd:&str,args:&str,
+) -> AppResult<bool> {
     if !matches!(
         cmd,
         "/warn" | "/unwarn" | "/resetwarn" | "/mute" | "/unmute" | "/kick" | "/ban" | "/dban" | "/unban" | "/wl" | "/unwl" | "/info"
@@ -334,20 +345,30 @@ pub async fn handle_admin_command(
         return Ok(true);
     }
 
-    if sender.is_bot || sender.id <= 0 || msg.sender_chat.is_some() {
-        admin_feedback(tg, group, msg, "❌ 无法确认真实管理员身份，请使用个人身份操作。").await;
-        return Ok(true);
-    }
-    let admin = match tg.get_chat_member(group.tg_chat_id, sender.id).await {
-        Ok(member) => member,
-        Err(_) => {
-            admin_feedback(tg, group, msg, "❌ 无法验证管理员身份，请稍后重试。").await;
+    if let Some(sender)=sender {
+        if sender.is_bot || sender.id <= 0 || msg.sender_chat.is_some() {
+            admin_feedback(tg, group, msg, "❌ 无法确认管理员身份。").await;
             return Ok(true);
         }
-    };
-    if admin.user.id != sender.id || !admin_has_permission(&admin, cmd) {
-        admin_feedback(tg, group, msg, "❌ 你没有执行此操作所需的群管理权限。").await;
+        let admin = match tg.get_chat_member(group.tg_chat_id, sender.id).await {
+            Ok(member) => member,
+            Err(_) => {admin_feedback(tg, group, msg, "❌ 无法验证管理员身份，请稍后重试。").await;return Ok(true);}
+        };
+        if admin.user.id != sender.id || !admin_has_permission(&admin, cmd) {
+            admin_feedback(tg, group, msg, "❌ 你没有执行此操作所需的群管理权限。").await;
+            return Ok(true);
+        }
+    } else if !crate::engine::admin_group::is_anonymous_group_admin_message(msg) {
         return Ok(true);
+    } else {
+        let event=if msg.message_id>0 {format!("message:{}",msg.message_id)} else if let Some(id)=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) {format!("update:{id}")} else {
+            admin_feedback(tg,group,msg,"❌ 无法确认命令唯一标识，未执行操作。").await;return Ok(true)
+        };
+        let claim=format!("anon-admin:{}:{}:{}",group.bot_id,group.id,event);
+        match state.storage.claim_anonymous_admin_command(&claim,Utc::now().timestamp()).await {
+            Ok(true)=>{}, Ok(false)=>return Ok(true),
+            Err(error)=>{tracing::warn!(group_id=%group.id,error=%error,"Anonymous command could not be reserved");admin_feedback(tg,group,msg,"❌ 暂时无法安全处理此命令，请稍后重试。").await;return Ok(true)}
+        }
     }
     if cmd == "/dban" && msg.reply_to_message.is_none() {
         admin_feedback(tg, group, msg, "ℹ️ 删除并封禁需回复目标用户的消息。").await;
@@ -378,7 +399,7 @@ pub async fn handle_admin_command(
                 target_id,
                 &target_mention,
                 action_args,
-                &sender.display_name(),
+                &sender.map_or_else(||"Telegram 匿名管理员".into(),|user|user.display_name()),
                 msg.message_thread_id,
                 Some(msg),
             )

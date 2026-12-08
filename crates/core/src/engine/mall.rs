@@ -175,7 +175,8 @@ pub async fn handle_use_code_command(
     args: &str,
 ) -> AppResult<()> {
     if let Some(g) = group {
-        if !is_group_admin(tg, g.tg_chat_id, sender.id).await {
+        let anonymous=crate::engine::admin_group::is_anonymous_group_admin_message(msg) && msg.chat.id==g.tg_chat_id;
+        if !anonymous && !is_group_admin(tg, g.tg_chat_id, sender.id).await {
             let _ = tg
                 .send_message(
                     g.tg_chat_id,
@@ -246,9 +247,10 @@ pub async fn handle_use_code_command(
         return Ok(());
     }
 
+    let operator=if crate::engine::admin_group::is_anonymous_group_admin_message(msg) {"Telegram 匿名管理员".to_string()} else {sender.display_name()};
     let used = state
         .storage
-        .mark_mall_redemption_used_atomic(&redemption.id, &sender.display_name(), Utc::now().timestamp())
+        .mark_mall_redemption_used_atomic(&redemption.id, &operator, Utc::now().timestamp())
         .await?;
     if !used {
         let _ = tg.send_message(msg.chat.id, "⚠️ 核销码已被其他操作处理。", None, None, Some(msg.message_id), msg.message_thread_id).await;
@@ -263,7 +265,7 @@ pub async fn handle_use_code_command(
                 escape_html(&code),
                 escape_html(&redemption.item_title),
                 escape_html(if redemption.display_name.trim().is_empty() || redemption.display_name.trim().parse::<i64>().is_ok() { "未知用户" } else { &redemption.display_name }),
-                escape_html(&sender.display_name())
+                escape_html(&operator)
             ),
             Some("HTML"),
             None,

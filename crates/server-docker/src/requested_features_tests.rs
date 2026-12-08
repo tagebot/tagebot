@@ -186,7 +186,7 @@ impl HttpClient for FakeTelegram {
                     "can_change_info":id == 900,"user":{"id":id,"is_bot":id == 900,"first_name":"User"}}}))
             }
             "sendMessage" => Ok(json!({"ok":true,"result":{"message_id":123,"date":1,"chat":{"id":body["chat_id"],"type":"private"}}})),
-            "answerCallbackQuery" | "setChatTitle" | "setChatDescription" | "deleteMessage" => Ok(json!({"ok":true,"result":true})),
+            "answerCallbackQuery" | "setChatTitle" | "setChatDescription" | "deleteMessage" | "banChatMember" | "unbanChatMember" | "restrictChatMember" => Ok(json!({"ok":true,"result":true})),
             _ => Err(AppError::Telegram(format!("unexpected test method: {method}"))),
         }
     }
@@ -364,7 +364,7 @@ async fn temporary_points_feedback_is_not_deleted_using_reusable_ids() {
 }
 
 #[tokio::test]
-async fn anonymous_whitelist_and_unsupported_moderation_provide_private_results() {
+async fn anonymous_whitelist_and_moderation_publish_results_and_do_not_repeat_actions() {
     let (state,repo,http,bot,mut group,path)=fixture().await;
     group.settings.level_content_permissions.enabled=true;
     repo.update_group_settings(&group.id,&group.settings).await.unwrap();
@@ -375,15 +375,19 @@ async fn anonymous_whitelist_and_unsupported_moderation_provide_private_results(
     process_update(&state,&bot,anonymous(9701,"加入白名单")).await.unwrap();
     assert!(repo.has_level_permission_whitelist(&group.id,2).await.unwrap());
     process_update(&state,&bot,anonymous(9702,"/ban")).await.unwrap();
+    process_update(&state,&bot,anonymous(9702,"/ban")).await.unwrap();
+    process_update(&state,&bot,anonymous(9703,"禁言 10m")).await.unwrap();
+    process_update(&state,&bot,anonymous(9703,"禁言 10m")).await.unwrap();
+    let foreign:Update=serde_json::from_value(json!({"update_id":9704,"message":{"message_id":9704,"date":1,"text":"/ban","chat":{"id":-100,"type":"supergroup"},
+        "from":{"id":1087968824,"is_bot":true,"first_name":"GroupAnonymousBot"},"sender_chat":{"id":-200,"type":"channel"},
+        "reply_to_message":{"message_id":8,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"first_name":"Member"}}}})).unwrap();
+    process_update(&state,&bot,foreign).await.unwrap();
     let calls=http.calls.lock().unwrap().clone();
-    assert!(!calls.iter().any(|(method,_)|method=="banChatMember"));
-    let buttons:Vec<_>=calls.iter().filter(|(method,body)|method=="sendMessage" && body["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().is_some_and(|value|value.starts_with("ares:"))).collect();
-    assert_eq!(buttons.len(),2);
-    let data=buttons[1].1["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap();
-    let cb:Update=serde_json::from_value(json!({"update_id":9703,"callback_query":{"id":"anonymous-ban","from":{"id":1,"first_name":"Admin"},"data":data,
-        "message":{"message_id":123,"date":1,"chat":{"id":-100,"type":"supergroup"}}}})).unwrap();
-    process_update(&state,&bot,cb).await.unwrap();
-    assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="answerCallbackQuery" && body["text"].as_str().unwrap_or("").contains("切换个人身份")));
+    assert_eq!(calls.iter().filter(|(method,_)|method=="banChatMember").count(),1);
+    assert_eq!(calls.iter().filter(|(method,_)|method=="restrictChatMember").count(),1);
+    assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("已封禁") && body.get("ephemeral_message_parameters").is_none()));
+    assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("已禁言") && body.get("ephemeral_message_parameters").is_none()));
+    assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("加入等级权限白名单") && body.get("ephemeral_message_parameters").is_none()));
     drop(state);drop(repo);let _=std::fs::remove_file(path);
 }
 
@@ -417,22 +421,8 @@ async fn anonymous_admin_points_are_audited_and_checkin_uses_real_callback_user(
     let ledger = repo.list_points_ledger(&group.id,Some(2),100).await.unwrap();
     assert_eq!(ledger.iter().filter(|l|l.source == "admin_group_adjust").count(),1);
     assert!(ledger.iter().any(|l|l.remark.contains("匿名管理员")));
-    let result_button={let calls=http.calls.lock().unwrap();
-        let notices:Vec<_>=calls.iter().filter(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("管理指令已收到")).collect();
-        assert_eq!(notices.len(),1,"duplicate delivery must not create a second result button");
-        assert!(!notices[0].1["text"].as_str().unwrap().contains("积分"));
-        notices[0].1["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap().to_string()
-    };
-    let result_callback=|id,user,chat,message_id|->Update {serde_json::from_value(json!({"update_id":id,"callback_query":{
-        "id":format!("result{id}"),"from":{"id":user,"is_bot":false,"first_name":"User"},"data":result_button,
-        "message":{"message_id":message_id,"date":1,"chat":{"id":chat,"type":"supergroup"}}}})).unwrap()};
-    process_update(&state,&bot,result_callback(21,2,-100,123)).await.unwrap();
-    process_update(&state,&bot,result_callback(22,1,-100,123)).await.unwrap();
-    process_update(&state,&bot,result_callback(23,1,-200,123)).await.unwrap();
     let calls=http.calls.lock().unwrap().clone();
-    assert!(calls.iter().any(|(method,body)|method=="answerCallbackQuery" && body["callback_query_id"]=="result21" && body["text"].as_str().unwrap_or("").contains("仅本群管理员")));
-    assert!(calls.iter().any(|(method,body)|method=="answerCallbackQuery" && body["callback_query_id"]=="result22" && body["text"].as_str().unwrap_or("").contains("+7")));
-    assert!(calls.iter().any(|(method,body)|method=="answerCallbackQuery" && body["callback_query_id"]=="result23" && !body["text"].as_str().unwrap_or("").contains("+7")));
+    assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("+7") && body.get("ephemeral_message_parameters").is_none()));
     process_update(&state, &bot, anonymous(9812,"签到",-100)).await.unwrap();
     assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="sendMessage" && body["reply_markup"]["inline_keyboard"][0][0]["callback_data"]=="anonymous:checkin"));
     let callback = |id, user| -> Update { serde_json::from_value(json!({"update_id":id,"callback_query":{

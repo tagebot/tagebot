@@ -2475,6 +2475,12 @@ impl StorageRepo for PostgresStorage {
         Ok(())
     }
 
+    async fn claim_anonymous_admin_command(&self,id:&str,now:i64)->AppResult<bool> {
+        let result=sqlx::query("INSERT INTO scheduled_jobs (id,job_type,payload_json,run_at,status,created_at) VALUES ($1, 'anonymous_admin_claim', '{}', $2, 'done', $3) ON CONFLICT(id) DO NOTHING")
+            .bind(id).bind(now).bind(now).execute(&self.pool).await.map_err(map_err)?;
+        Ok(result.rows_affected()==1)
+    }
+
     async fn due_level_sync_jobs(&self, now: i64) -> AppResult<Vec<ScheduledJob>> {
         let rows = sqlx::query(
             "SELECT * FROM scheduled_jobs WHERE status = 'pending' AND job_type = 'level_tag_sync' AND run_at <= $1 ORDER BY run_at ASC LIMIT $2",

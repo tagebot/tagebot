@@ -81,7 +81,7 @@ async function copyCmd(cmd: string) {
   <div class="space-y-5">
     <h1 class="text-2xl font-bold text-slate-900">📖 群管与成员指令速查手册</h1>
     <NAlert type="info">群管理操作通常需回复目标成员消息，也可按用户 ID 操作。多机器人群请使用 <code>/ban@机器人用户名</code> 或 <code>@机器人用户名 ban</code> 指定执行机器人。管理员和机器人均需具备相应权限。</NAlert>
-    <NAlert type="warning">匿名管理员可执行宵禁、积分调整、查积分和等级权限白名单等支持匿名身份的操作；操作后可点击群内“管理员查看结果”按钮，验证身份后查看结果。积分调整的结果提示约 30 秒后删除，其他结果有效期约 10 分钟；服务重启后需在后台核对记录。封禁、禁言等成员处罚请切换个人身份；匿名签到需点击个人签到按钮。</NAlert>
+    <NAlert type="warning">匿名管理员可执行群管理命令，操作结果会公开显示；积分调整回复约 30 秒后删除。Telegram 不提供匿名操作者的个人身份和单项权限，命令按群身份执行并记录，请谨慎授予管理员匿名发言权限。匿名签到需点击个人签到按钮。</NAlert>
 
     <NCard title="当前群组的自定义口令" class="rounded-xl shadow-sm">
       <p v-if="!groups.currentGroup" class="text-sm text-slate-600">请先在顶部选择群组，查看该群已启用的口令。</p>

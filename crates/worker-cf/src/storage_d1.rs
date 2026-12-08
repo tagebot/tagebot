@@ -1825,6 +1825,11 @@ impl StorageRepo for D1Storage {
         Ok(())
     }
 
+    async fn claim_anonymous_admin_command(&self,id:&str,now:i64)->AppResult<bool> {
+        let result=d1_exec!(self,"INSERT INTO scheduled_jobs (id,job_type,payload_json,run_at,status,created_at) VALUES (?, 'anonymous_admin_claim', '{}', ?, 'done', ?) ON CONFLICT(id) DO NOTHING",vec![Self::jv_str(id),Self::jv_i64(now),Self::jv_i64(now)])?;
+        Ok(result.meta().map_err(d1_err)?.and_then(|m|m.changes).unwrap_or(0)==1)
+    }
+
     async fn due_level_sync_jobs(&self, now: i64) -> AppResult<Vec<ScheduledJob>> {
         d1_all!(
             self,

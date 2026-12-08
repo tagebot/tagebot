@@ -38,6 +38,10 @@ fn points_alias(name: &str) -> Option<&'static str> {
     }
 }
 
+fn reply_admin_alias(name:&str)->Option<&'static str> {
+    match name {"封禁"=>Some("ban"),"解封"=>Some("unban"),"禁言"=>Some("mute"),"解除禁言"|"解禁"=>Some("unmute"),"踢出"=>Some("kick"),"警告"=>Some("warn"),"查询信息"=>Some("info"),_=>points_alias(name)}
+}
+
 /// Bare Chinese adjustments are accepted only as an explicit reply to a
 /// member. Ordinary discussion mentioning points must never change a balance.
 pub fn parse_group_message_command(msg: &Message, username: &str) -> ParsedGroupCommand {
@@ -47,7 +51,7 @@ pub fn parse_group_message_command(msg: &Message, username: &str) -> ParsedGroup
         return parsed;
     }
     let (name, args) = split_first(text);
-    match points_alias(name) {
+    match reply_admin_alias(name) {
         Some(command) => ParsedGroupCommand::Command {
             command: format!("/{command}"), args: args.to_string(),
         },
@@ -141,7 +145,7 @@ pub fn parse_group_command(text: &str, username: &str) -> ParsedGroupCommand {
         "封禁" => "ban".to_string(),
         "解封" => "unban".to_string(),
         "禁言" => "mute".to_string(),
-        "解除禁言" => "unmute".to_string(),
+        "解除禁言" | "解禁" => "unmute".to_string(),
         "踢出" => "kick".to_string(),
         "警告" => "warn".to_string(),
         "查询信息" => "info".to_string(),

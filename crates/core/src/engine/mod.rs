@@ -674,8 +674,9 @@ async fn handle_anonymous_group_message(
     if let admin_group::ParsedGroupCommand::Command { command, args } = &parsed {
         if admin_group::handle_query_points(state,bot,group,tg,msg,None,command,args).await? { return Ok(()); }
         if admin_group::handle_anonymous_points(state, bot, group, tg, msg, command, args).await? { return Ok(()); }
-        if matches!(command.as_str(),"/warn"|"/unwarn"|"/resetwarn"|"/mute"|"/unmute"|"/kick"|"/ban"|"/dban"|"/unban"|"/wl"|"/unwl"|"/info"|"/use") {
-            admin_feedback::send_result(tg,group,msg,"此操作需要验证管理员的个人权限，请切换个人身份后重试。").await;
+        if moderation::handle_anonymous_admin_command(state,group,tg,msg,command,args).await? {return Ok(());}
+        if command=="/use" {
+            if let Some(sender)=msg.from.as_ref() {mall::handle_use_code_command(state,Some(group),tg,msg,sender,args).await?;}
             return Ok(());
         }
     }

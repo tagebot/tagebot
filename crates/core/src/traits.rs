@@ -232,6 +232,10 @@ pub trait StorageRepo: Send + Sync {
     // --- Scheduled Jobs ---
     async fn due_level_sync_jobs(&self, now: i64) -> AppResult<Vec<ScheduledJob>>;
     async fn enqueue_job(&self, job: &ScheduledJob) -> AppResult<()>;
+    /// Reserve an anonymous administrator update before executing a non-idempotent action.
+    async fn claim_anonymous_admin_command(&self, _id:&str, _now:i64)->AppResult<bool> {
+        Err(AppError::BadRequest("当前数据库不支持安全的匿名管理命令".into()))
+    }
     /// One durable reconciliation cursor per group; never creates parallel chains.
     async fn save_level_sync_job(&self, group_id: &str, after_user_id: i64, run_at: i64, error: Option<&str>) -> AppResult<()>;
     async fn level_sync_member_ids(&self, group_id: &str, after_user_id: i64, limit: i64) -> AppResult<Vec<i64>>;
