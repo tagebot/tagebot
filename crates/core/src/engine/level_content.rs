@@ -96,7 +96,7 @@ pub async fn handle_whitelist(state: &AppState, bot: &BotRecord, group: &GroupRe
     if let Err(error)=state.storage.add_audit_log(&audit).await {tracing::warn!(group_id=%group.id,error=%error,"Failed to record level whitelist audit");}
     let template=if enabled {&cfg.whitelist_added_notice} else {&cfg.whitelist_removed_notice};
     let notice=template.replace("{user}",&target.display_name());
-    if !anonymous && !notice.trim().is_empty() { let _=tg.send_message(group.tg_chat_id,&notice,None,None,Some(msg.message_id),msg.message_thread_id).await; }
+    if !notice.trim().is_empty() { crate::engine::admin_feedback::send_result(tg,group,msg,&notice).await; }
     Ok(true)
 }
 

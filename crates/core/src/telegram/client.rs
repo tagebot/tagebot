@@ -56,8 +56,11 @@ pub struct TelegramClient {
     http: Arc<dyn HttpClient>,
     token: String,
     api_base: String,
-    ephemeral_target: Option<(i64, i64)>,
+    ephemeral_target: Option<EphemeralTarget>,
 }
+
+#[derive(Clone)]
+struct EphemeralTarget { chat_id:i64, user_id:i64, reply_id:Option<i64> }
 
 impl TelegramClient {
     pub fn new(http: Arc<dyn HttpClient>, token: String) -> Self {
@@ -150,7 +153,19 @@ impl TelegramClient {
 
     /// Keep bot feedback visible only to a real user in the originating group.
     pub fn with_ephemeral_target(&self, chat_id:i64, user_id:i64)->Self {
-        Self {http:self.http.clone(),token:self.token.clone(),api_base:self.api_base.clone(),ephemeral_target:Some((chat_id,user_id))}
+        Self {http:self.http.clone(),token:self.token.clone(),api_base:self.api_base.clone(),ephemeral_target:Some(EphemeralTarget{chat_id,user_id,reply_id:None})}
+    }
+
+    /// Reply directly to an incoming ephemeral command when Telegram supplies
+    /// its temporary identifier; this also works for non-administrator bots.
+    pub fn with_ephemeral_message(&self, chat_id:i64, user_id:i64, message:&Message)->Self {
+        let mut client=self.with_ephemeral_target(chat_id,user_id);
+        client.ephemeral_target.as_mut().unwrap().reply_id=message.extra.get("ephemeral_message_id").and_then(Value::as_i64).filter(|id|*id>0);
+        client
+    }
+
+    pub fn without_ephemeral_target(&self)->Self {
+        Self {http:self.http.clone(),token:self.token.clone(),api_base:self.api_base.clone(),ephemeral_target:None}
     }
 
     pub async fn send_message(
@@ -173,8 +188,11 @@ impl TelegramClient {
         if let Some(rm) = reply_markup {
             body["reply_markup"] = serde_json::to_value(rm).unwrap_or(Value::Null);
         }
-        let ephemeral=self.ephemeral_target.filter(|(group,_)|*group==chat_id);
-        if let Some((_,user_id))=ephemeral { body["ephemeral_message_parameters"]=json!({"receiver_user_id":user_id}); }
+        let ephemeral=self.ephemeral_target.as_ref().filter(|target|target.chat_id==chat_id);
+        if let Some(target)=ephemeral {
+            body["ephemeral_message_parameters"]=json!({"receiver_user_id":target.user_id});
+            if let Some(id)=target.reply_id {body["reply_parameters"]=json!({"ephemeral_message_id":id});}
+        }
         if let Some(rid) = reply_to_message_id.filter(|id|ephemeral.is_none() && *id>0) {
             body["reply_to_message_id"] = json!(rid);
         }

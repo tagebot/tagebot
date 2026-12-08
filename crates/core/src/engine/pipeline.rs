@@ -296,6 +296,7 @@ pub async fn run_anti_flood_middleware(
                 reason,
                 "AntiFlood",
                 msg.message_thread_id,
+                None,
             )
             .await?;
         }
@@ -493,6 +494,7 @@ pub async fn run_lang_whitelist_middleware(
                 "消息包含未允许的语种",
                 "LangFilter",
                 msg.message_thread_id,
+                None,
             )
             .await?;
         }

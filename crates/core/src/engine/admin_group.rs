@@ -220,21 +220,7 @@ fn parse_adjustment(msg: &Message, command: &str, args: &str) -> Result<Adjustme
 }
 
 async fn reply(tg: &TelegramClient, group: &GroupRecord, msg: &Message, text: &str) {
-    // Anonymous admin messages do not reveal a recipient for private replies.
-    if msg.sender_chat.is_some() { return; }
-    if let Err(error) = tg
-        .send_message(
-            group.tg_chat_id,
-            text,
-            None,
-            None,
-            Some(msg.message_id),
-            msg.message_thread_id,
-        )
-        .await {
-        tracing::warn!(group_id = %group.id, message_id = msg.message_id, error = %error,
-            "Failed to deliver administrator points response");
-    }
+    crate::engine::admin_feedback::send_result(tg,group,msg,text).await;
 }
 
 /// Handles only point-adjustment commands; every attempt checks the sender's

@@ -59,7 +59,7 @@ fn admin_duration(args: &str, default: Option<i64>) -> Option<Option<i64>> {
 }
 
 async fn admin_feedback(tg: &TelegramClient, group: &GroupRecord, msg: &Message, text: &str) {
-    let _ = tg.send_message(group.tg_chat_id, text, None, None, Some(msg.message_id), msg.message_thread_id).await;
+    crate::engine::admin_feedback::send_result(tg,group,msg,text).await;
 }
 
 async fn telegram_action_succeeded(tg: &TelegramClient, group: &GroupRecord, msg: &Message, result: AppResult<bool>) -> bool {
@@ -181,6 +181,7 @@ pub async fn check_message_filters(
                         &format!("触发过滤规则：{}", rule.name),
                         "AutoFilter",
                         msg.message_thread_id,
+                        None,
                     )
                     .await?;
                 }
@@ -254,6 +255,7 @@ pub async fn apply_warn(
     reason: &str,
     operator: &str,
     thread_id: Option<i64>,
+    feedback_message: Option<&Message>,
 ) -> AppResult<()> {
     let now = Utc::now().timestamp();
     state
@@ -263,7 +265,12 @@ pub async fn apply_warn(
 
     let mut member = match state.storage.get_member(&group.id, target_tg_id).await? {
         Some(m) => m,
-        None => return Ok(()),
+        None => {
+            if let Some(msg)=feedback_message {
+                admin_feedback(tg,group,msg,"⚠️ 警告记录已写入，但未找到群成员档案，请在后台核对。").await;
+            }
+            return Ok(());
+        },
     };
     member.warns_count += 1;
     member.updated_at = now;
@@ -297,9 +304,13 @@ pub async fn apply_warn(
         escape_html(if reason.is_empty() { "违反群规" } else { reason }),
         extra_action
     );
-    let _ = tg
+    let sent = tg
         .send_message(group.tg_chat_id, &msg_text, Some("HTML"), None, None, thread_id)
         .await;
+    if let (Err(error),Some(msg))=(sent,feedback_message) {
+        tracing::warn!(group_id=%group.id,error=%error,"Administrator warning response failed");
+        admin_feedback(tg,group,msg,&format!("⚠️ {} 收到警告，当前累计 {} 次。{}",member.display_name(),member.warns_count,extra_action)).await;
+    }
     Ok(())
 }
 
@@ -347,9 +358,12 @@ pub async fn handle_admin_command(
         return Ok(true);
     };
 
+    let mut target_display=msg.reply_to_message.as_ref().and_then(|reply|reply.from.as_ref())
+        .map(|user|user.display_name()).unwrap_or_else(||"该成员".into());
+    if target_display==target_id.to_string() {target_display="该成员".into();}
     if msg.reply_to_message.is_none() {
         target_mention = match tg.get_chat_member(group.tg_chat_id,target_id).await {
-            Ok(member) if member.user.id==target_id && member.user.display_name()!=target_id.to_string() => member.user.mention_html(),
+            Ok(member) if member.user.id==target_id && member.user.display_name()!=target_id.to_string() => {target_display=member.user.display_name();member.user.mention_html()},
             _ => "该成员".to_string(),
         };
     }
@@ -366,6 +380,7 @@ pub async fn handle_admin_command(
                 action_args,
                 &sender.display_name(),
                 msg.message_thread_id,
+                Some(msg),
             )
             .await?;
             audit_admin_action(state, group, sender, target_id, cmd, "warning_recorded", now).await;
@@ -380,20 +395,8 @@ pub async fn handle_admin_command(
                 m.updated_at = now;
                 state.storage.update_member(&m).await?;
                 audit_admin_action(state, group, sender, target_id, cmd, "warning_updated", now).await;
-                let _ = tg
-                    .send_message(
-                        group.tg_chat_id,
-                        &format!(
-                            "✅ 已更新 {target_mention} 的警告次数（当前：<b>{}</b> 次）。",
-                            m.warns_count
-                        ),
-                        Some("HTML"),
-                        None,
-                        None,
-                        msg.message_thread_id,
-                    )
-                    .await;
-            }
+                admin_feedback(tg,group,msg,&format!("✅ 已更新 {target_display} 的警告次数（当前：{} 次）。",m.warns_count)).await;
+            } else {admin_feedback(tg,group,msg,"❌ 未找到目标成员的群档案。").await;}
         }
         "/mute" => {
             let Some(Some(secs)) = admin_duration(action_args, Some(3600)) else {
@@ -406,16 +409,7 @@ pub async fn handle_admin_command(
             }
             audit_admin_action(state, group, sender, target_id, cmd, "restricted", now).await;
             persist_action_state(state, group, tg, msg, target_id, Some(true), None, now).await?;
-            let _ = tg
-                .send_message(
-                    group.tg_chat_id,
-                    &format!("🔇 已禁言 {target_mention} <b>{}</b> 分钟。", secs / 60),
-                    Some("HTML"),
-                    None,
-                    None,
-                    msg.message_thread_id,
-                )
-                .await;
+            admin_feedback(tg,group,msg,&format!("🔇 已禁言 {target_display} {} 分钟。",secs/60)).await;
         }
         "/unmute" => {
             if !telegram_action_succeeded(tg, group, msg, tg.restrict_chat_member(group.tg_chat_id, target_id, true, None).await).await {
@@ -423,16 +417,7 @@ pub async fn handle_admin_command(
             }
             audit_admin_action(state, group, sender, target_id, cmd, "unrestricted", now).await;
             persist_action_state(state, group, tg, msg, target_id, Some(false), None, now).await?;
-            let _ = tg
-                .send_message(
-                    group.tg_chat_id,
-                    &format!("🔊 已解除 {target_mention} 的禁言。"),
-                    Some("HTML"),
-                    None,
-                    None,
-                    msg.message_thread_id,
-                )
-                .await;
+            admin_feedback(tg,group,msg,&format!("🔊 已解除 {target_display} 的禁言。")).await;
         }
         "/kick" => {
             if !telegram_action_succeeded(tg, group, msg, tg.ban_chat_member(group.tg_chat_id, target_id, Some(now + 60)).await).await {
@@ -444,16 +429,7 @@ pub async fn handle_admin_command(
                 return Ok(true);
             }
             audit_admin_action(state, group, sender, target_id, cmd, "removed", now).await;
-            let _ = tg
-                .send_message(
-                    group.tg_chat_id,
-                    &format!("👢 已将 {target_mention} 移出群组。"),
-                    Some("HTML"),
-                    None,
-                    None,
-                    msg.message_thread_id,
-                )
-                .await;
+            admin_feedback(tg,group,msg,&format!("👢 已将 {target_display} 移出群组。")).await;
         }
         "/ban" | "/dban" => {
             let Some(dur) = admin_duration(action_args, None) else {
@@ -470,32 +446,24 @@ pub async fn handle_admin_command(
                 Some(s) if until.is_some() => format!("（时长 {} 分钟）", s / 60),
                 _ => "（永久）".to_string(),
             };
-            let _ = tg
-                .send_message(
-                    group.tg_chat_id,
-                    &format!("🔨 已封禁 {target_mention}{dur_label}。"),
-                    Some("HTML"),
-                    None,
-                    None,
-                    msg.message_thread_id,
-                )
-                .await;
             if cmd == "/dban" {
                 if let Some(replied) = &msg.reply_to_message {
                     if matches!(tg.delete_message(group.tg_chat_id, replied.message_id).await, Ok(true)) {
                         audit_admin_action(state, group, sender, target_id, cmd, "message_deleted", now).await;
                     } else {
                         admin_feedback(tg, group, msg, "⚠️ 封禁成功，但删除消息失败，请检查机器人删除消息权限。").await;
+                        return Ok(true);
                     }
                 }
             }
+            admin_feedback(tg,group,msg,&format!("🔨 已封禁 {target_display}{dur_label}。" )).await;
         }
         "/info" => {
             if let Some(m) = state.storage.get_member(&group.id, target_id).await? {
                 let info = format!(
-                    "📋 <b>群成员档案</b>\n\n用户：{}\n段位：{}\n💰 积分：<b>{}</b>\n📅 签到：{} 次（连签 {} 天）\n💬 有效发言：{} 条\n⚠️ 警告：{} 次 | 白名单：{}",
-                    target_mention,
-                    escape_html(&group.settings.point_level(m.points).label),
+                    "📋 群成员档案\n\n用户：{}\n段位：{}\n💰 积分：{}\n📅 签到：{} 次（连签 {} 天）\n💬 有效发言：{} 条\n⚠️ 警告：{} 次 | 白名单：{}",
+                    target_display,
+                    group.settings.point_level(m.points).label,
                     m.points,
                     m.total_checkins,
                     m.checkin_streak,
@@ -503,17 +471,8 @@ pub async fn handle_admin_command(
                     m.warns_count,
                     if m.is_whitelisted { "✅" } else { "❌" }
                 );
-                let _ = tg
-                    .send_message(
-                        group.tg_chat_id,
-                        &info,
-                        Some("HTML"),
-                        None,
-                        Some(msg.message_id),
-                        msg.message_thread_id,
-                    )
-                    .await;
-            }
+                admin_feedback(tg,group,msg,&info).await;
+            } else {admin_feedback(tg,group,msg,"❌ 未找到目标成员的群档案。").await;}
         }
         "/unban" => {
             if !telegram_action_succeeded(tg, group, msg, tg.unban_chat_member(group.tg_chat_id, target_id, true).await).await {
@@ -521,16 +480,7 @@ pub async fn handle_admin_command(
             }
             audit_admin_action(state, group, sender, target_id, cmd, "unbanned", now).await;
             persist_action_state(state, group, tg, msg, target_id, None, Some(false), now).await?;
-            let _ = tg
-                .send_message(
-                    group.tg_chat_id,
-                    &format!("✅ 已解封 {target_mention}。"),
-                    Some("HTML"),
-                    None,
-                    None,
-                    msg.message_thread_id,
-                )
-                .await;
+            admin_feedback(tg,group,msg,&format!("✅ 已解封 {target_display}。")).await;
         }
         "/wl" | "/unwl" => {
             let flag = cmd == "/wl";
@@ -544,16 +494,7 @@ pub async fn handle_admin_command(
                 return Ok(true);
             }
             let label = if flag { "加入白名单" } else { "移出白名单" };
-            let _ = tg
-                .send_message(
-                    group.tg_chat_id,
-                    &format!("🛡️ 已将 {target_mention} {label}。"),
-                    Some("HTML"),
-                    None,
-                    None,
-                    msg.message_thread_id,
-                )
-                .await;
+            admin_feedback(tg,group,msg,&format!("🛡️ 已将 {target_display} {label}。")).await;
         }
         _ => {}
     }

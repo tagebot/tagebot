@@ -5,6 +5,7 @@ pub mod level_content;
 pub mod curfew;
 pub mod admin_dm;
 pub mod admin_group;
+pub mod admin_feedback;
 pub mod invite;
 pub mod lottery;
 pub mod mall;
@@ -58,6 +59,8 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
         if let Some(data) = cb.data.as_deref() {
             if data == "lottery:preview" {
                 tg.answer_callback_query(&cb.id, Some("这是预览，不会报名或扣除积分。"), true).await?;
+            } else if let Some(id) = data.strip_prefix("ares:") {
+                admin_feedback::handle_callback(state,bot,&tg,&cb,id).await?;
             } else if data == "anonymous:checkin" {
                 handle_anonymous_checkin_callback(state, bot, &tg, &cb).await?;
             } else if let Some(group_id) = data.strip_prefix("invite:group:") {
@@ -386,7 +389,7 @@ async fn handle_group_message(
     let configured_admin=[&group.settings.curfew.start_command,&group.settings.curfew.end_command,&group.settings.level_content_permissions.whitelist_add_command,&group.settings.level_content_permissions.whitelist_remove_command].iter().any(|command|!command.is_empty() && (text.eq_ignore_ascii_case(command) || (!bot.username.is_empty() && text.eq_ignore_ascii_case(&format!("@{} {}",bot.username.trim_start_matches('@'),command)))));
     let recipient=msg.from.as_ref().filter(|u|!u.is_bot && u.id>0 && msg.sender_chat.is_none());
     let addressed_command=text.starts_with('@') && matches!(&parsed_for_privacy,admin_group::ParsedGroupCommand::Command{..});
-    let private_tg=recipient.filter(|_|!public_activity && (text.starts_with('/') || addressed_command || admin_command || configured_admin)).map(|u|tg.with_ephemeral_target(group.tg_chat_id,u.id));
+    let private_tg=recipient.filter(|_|!public_activity && (text.starts_with('/') || addressed_command || admin_command || configured_admin)).map(|u|tg.with_ephemeral_message(group.tg_chat_id,u.id,msg));
     let tg=private_tg.as_ref().unwrap_or(tg);
 
     // 1. Handle new_chat_members -> Anti-Raid + M1-02 Nickname Filter + M1-03 Join Verification
@@ -662,11 +665,19 @@ async fn handle_anonymous_group_message(
 ) -> AppResult<()> {
     if !admin_group::is_anonymous_group_admin_message(msg) { return Ok(()); }
     let text = msg.text.as_deref().unwrap_or("").trim();
+    if pipeline::report_reason(text,&group.settings.report.command,&bot.username).is_some() {
+        admin_feedback::send_result(tg,group,msg,"举报需要识别举报人，请切换个人身份后重试。").await;
+        return Ok(());
+    }
     let parsed = admin_group::parse_group_message_command(msg, &bot.username);
     if matches!(parsed, admin_group::ParsedGroupCommand::OtherBot) { return Ok(()); }
     if let admin_group::ParsedGroupCommand::Command { command, args } = &parsed {
         if admin_group::handle_query_points(state,bot,group,tg,msg,None,command,args).await? { return Ok(()); }
         if admin_group::handle_anonymous_points(state, bot, group, tg, msg, command, args).await? { return Ok(()); }
+        if matches!(command.as_str(),"/warn"|"/unwarn"|"/resetwarn"|"/mute"|"/unmute"|"/kick"|"/ban"|"/dban"|"/unban"|"/wl"|"/unwl"|"/info"|"/use") {
+            admin_feedback::send_result(tg,group,msg,"此操作需要验证管理员的个人权限，请切换个人身份后重试。").await;
+            return Ok(());
+        }
     }
     let is_checkin = (!group.settings.checkin_keyword.is_empty() && text == group.settings.checkin_keyword)
         || matches!(&parsed, admin_group::ParsedGroupCommand::Command { command, .. } if command == "/checkin" || command == "/sign");

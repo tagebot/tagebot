@@ -19,6 +19,24 @@ struct FakeTelegram { calls: Mutex<Vec<(String, Value)>> }
 
 struct CurfewTelegram { permissions:Mutex<Value> }
 
+#[derive(Default)]
+struct FeedbackFailureTelegram { calls:Mutex<Vec<(String,Value)>> }
+#[async_trait]
+impl HttpClient for FeedbackFailureTelegram {
+    async fn post_json(&self,url:&str,body:&Value)->AppResult<Value> {
+        let method=url.rsplit('/').next().unwrap_or("");
+        self.calls.lock().unwrap().push((method.into(),body.clone()));
+        match method {
+            "getChatMember"=>{let id=body["user_id"].as_i64().unwrap();Ok(json!({"ok":true,"result":{"status":if id==1 {"administrator"} else {"member"},"user":{"id":id,"first_name":"User"}}}))},
+            "sendMessage" if body.get("ephemeral_message_parameters").is_some() || body["chat_id"]==1=>Err(AppError::Telegram("injected delivery failure".into())),
+            "sendMessage"=>Ok(json!({"ok":true,"result":{"message_id":789,"date":1,"chat":{"id":body["chat_id"],"type":"supergroup"}}})),
+            "answerCallbackQuery"=>Ok(json!({"ok":true,"result":true})),
+            _=>Err(AppError::Telegram("unexpected".into())),
+        }
+    }
+    async fn get_json(&self,_:&str)->AppResult<Value>{Err(AppError::Telegram("unexpected".into()))}
+}
+
 struct CurfewCommandTelegram {
     permissions:Mutex<Value>, calls:Mutex<Vec<(String,Value)>>,
     fail_permission:std::sync::atomic::AtomicBool, fail_public_notice:std::sync::atomic::AtomicBool,
@@ -278,6 +296,50 @@ async fn administrator_queries_replied_members_points_with_private_feedback() {
 }
 
 #[tokio::test]
+async fn failed_private_and_dm_feedback_falls_back_to_admin_verified_result_button() {
+    let (mut state,repo,_http,bot,group,path)=fixture().await;
+    let http=Arc::new(FeedbackFailureTelegram::default());state.http=http.clone();
+    let update:Update=serde_json::from_value(json!({"update_id":9601,"message":{"message_id":9601,"date":1,"chat":{"id":-100,"type":"supergroup"},
+        "from":{"id":1,"first_name":"Admin"},"text":"加积分 5","reply_to_message":{"message_id":8,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"first_name":"Member"}}}})).unwrap();
+    process_update(&state,&bot,update).await.unwrap();
+    assert_eq!(repo.get_member(&group.id,2).await.unwrap().unwrap().points,5);
+    let calls=http.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["chat_id"]==1));
+    let notice=&calls.iter().find(|(method,body)|method=="sendMessage" && body["chat_id"]==-100 && body.get("reply_markup").is_some()).unwrap().1;
+    assert!(!notice["text"].as_str().unwrap().contains("积分"));
+    let data=notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap();
+    let cb:Update=serde_json::from_value(json!({"update_id":9602,"callback_query":{"id":"fallback","from":{"id":1,"first_name":"Admin"},"data":data,
+        "message":{"message_id":789,"date":1,"chat":{"id":-100,"type":"supergroup"}}}})).unwrap();
+    process_update(&state,&bot,cb).await.unwrap();
+    assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="answerCallbackQuery" && body["text"].as_str().unwrap_or("").contains("+5")));
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn anonymous_whitelist_and_unsupported_moderation_provide_private_results() {
+    let (state,repo,http,bot,mut group,path)=fixture().await;
+    group.settings.level_content_permissions.enabled=true;
+    repo.update_group_settings(&group.id,&group.settings).await.unwrap();
+    let anonymous=|id:i64,text:&str|->Update {serde_json::from_value(json!({"update_id":id,"message":{
+        "message_id":id,"date":1,"text":text,"chat":{"id":-100,"type":"supergroup"},
+        "from":{"id":1087968824,"is_bot":true,"first_name":"GroupAnonymousBot"},"sender_chat":{"id":-100,"type":"supergroup"},
+        "reply_to_message":{"message_id":8,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"first_name":"Member"}}}})).unwrap()};
+    process_update(&state,&bot,anonymous(9701,"加入白名单")).await.unwrap();
+    assert!(repo.has_level_permission_whitelist(&group.id,2).await.unwrap());
+    process_update(&state,&bot,anonymous(9702,"/ban")).await.unwrap();
+    let calls=http.calls.lock().unwrap().clone();
+    assert!(!calls.iter().any(|(method,_)|method=="banChatMember"));
+    let buttons:Vec<_>=calls.iter().filter(|(method,body)|method=="sendMessage" && body["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().is_some_and(|value|value.starts_with("ares:"))).collect();
+    assert_eq!(buttons.len(),2);
+    let data=buttons[1].1["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap();
+    let cb:Update=serde_json::from_value(json!({"update_id":9703,"callback_query":{"id":"anonymous-ban","from":{"id":1,"first_name":"Admin"},"data":data,
+        "message":{"message_id":123,"date":1,"chat":{"id":-100,"type":"supergroup"}}}})).unwrap();
+    process_update(&state,&bot,cb).await.unwrap();
+    assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="answerCallbackQuery" && body["text"].as_str().unwrap_or("").contains("切换个人身份")));
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn ephemeral_admin_adjustments_use_update_id_for_safe_retries() {
     let (state,repo,http,bot,group,path)=fixture().await;
     let make=|update_id|->Update {serde_json::from_value(json!({"update_id":update_id,"message":{"message_id":0,"ephemeral_message_id":7,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":1,"first_name":"Admin"},"text":"/addpoints 10","reply_to_message":{"message_id":8,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"first_name":"Member"}}}})).unwrap()};
@@ -287,6 +349,7 @@ async fn ephemeral_admin_adjustments_use_update_id_for_safe_retries() {
     assert_eq!(repo.get_member(&group.id,2).await.unwrap().unwrap().points,20);
     let calls=http.calls.lock().unwrap();
     assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().is_some_and(|s|s.contains("用户 User 的积分")) && body["ephemeral_message_parameters"]["receiver_user_id"]==1));
+    assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["reply_parameters"]["ephemeral_message_id"]==7));
     drop(calls);drop(state);drop(repo);let _=std::fs::remove_file(path);
 }
 
@@ -299,14 +362,30 @@ async fn anonymous_admin_points_are_audited_and_checkin_uses_real_callback_user(
         "sender_chat":{"id":sender_id,"type":if sender_id == -100 {"supergroup"} else {"channel"}},
         "reply_to_message":{"message_id":7,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"is_bot":false,"first_name":"Member"}}
     }})).unwrap() };
-    process_update(&state, &bot, anonymous(10,"加积分 7 奖励",-100)).await.unwrap();
-    process_update(&state, &bot, anonymous(10,"加积分 7 奖励",-100)).await.unwrap();
-    process_update(&state, &bot, anonymous(11,"加积分 50",-200)).await.unwrap();
+    process_update(&state, &bot, anonymous(9801,"加积分 7 奖励",-100)).await.unwrap();
+    process_update(&state, &bot, anonymous(9801,"加积分 7 奖励",-100)).await.unwrap();
+    process_update(&state, &bot, anonymous(9802,"加积分 50",-200)).await.unwrap();
     assert_eq!(repo.get_member(&group.id,2).await.unwrap().unwrap().points,7);
     let ledger = repo.list_points_ledger(&group.id,Some(2),100).await.unwrap();
     assert_eq!(ledger.iter().filter(|l|l.source == "admin_group_adjust").count(),1);
     assert!(ledger.iter().any(|l|l.remark.contains("匿名管理员")));
-    process_update(&state, &bot, anonymous(12,"签到",-100)).await.unwrap();
+    let result_button={let calls=http.calls.lock().unwrap();
+        let notices:Vec<_>=calls.iter().filter(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("管理指令已收到")).collect();
+        assert_eq!(notices.len(),1,"duplicate delivery must not create a second result button");
+        assert!(!notices[0].1["text"].as_str().unwrap().contains("积分"));
+        notices[0].1["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap().to_string()
+    };
+    let result_callback=|id,user,chat,message_id|->Update {serde_json::from_value(json!({"update_id":id,"callback_query":{
+        "id":format!("result{id}"),"from":{"id":user,"is_bot":false,"first_name":"User"},"data":result_button,
+        "message":{"message_id":message_id,"date":1,"chat":{"id":chat,"type":"supergroup"}}}})).unwrap()};
+    process_update(&state,&bot,result_callback(21,2,-100,123)).await.unwrap();
+    process_update(&state,&bot,result_callback(22,1,-100,123)).await.unwrap();
+    process_update(&state,&bot,result_callback(23,1,-200,123)).await.unwrap();
+    let calls=http.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|(method,body)|method=="answerCallbackQuery" && body["callback_query_id"]=="result21" && body["text"].as_str().unwrap_or("").contains("仅本群管理员")));
+    assert!(calls.iter().any(|(method,body)|method=="answerCallbackQuery" && body["callback_query_id"]=="result22" && body["text"].as_str().unwrap_or("").contains("+7")));
+    assert!(calls.iter().any(|(method,body)|method=="answerCallbackQuery" && body["callback_query_id"]=="result23" && !body["text"].as_str().unwrap_or("").contains("+7")));
+    process_update(&state, &bot, anonymous(9812,"签到",-100)).await.unwrap();
     assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="sendMessage" && body["reply_markup"]["inline_keyboard"][0][0]["callback_data"]=="anonymous:checkin"));
     let callback = |id, user| -> Update { serde_json::from_value(json!({"update_id":id,"callback_query":{
         "id":format!("cb{id}"),"from":{"id":user,"is_bot":false,"first_name":"User"},"data":"anonymous:checkin",
