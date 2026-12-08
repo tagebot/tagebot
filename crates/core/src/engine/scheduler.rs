@@ -13,12 +13,18 @@ use uuid::Uuid;
 /// Ephemeral message IDs may be reused after expiry, so a delayed deletion of
 /// one could remove a different message. Telegram already hides those commands.
 pub async fn schedule_command_deletion(state: &AppState, bot: &BotRecord, msg: &Message) -> AppResult<()> {
+    schedule_message_deletion(state,&bot.id,msg).await
+}
+
+/// Ordinary Telegram message IDs are stable within their chat. Temporary
+/// message IDs are deliberately excluded because Telegram may reuse them.
+pub async fn schedule_message_deletion(state: &AppState, bot_id: &str, msg: &Message) -> AppResult<()> {
     if msg.message_id <= 0 { return Ok(()); }
     let now = Utc::now().timestamp();
     state.storage.enqueue_job(&ScheduledJob {
         id: Uuid::new_v4().to_string(),
         job_type: "delete_command".into(),
-        payload_json: json!({"bot_id":bot.id,"chat_id":msg.chat.id,"message_id":msg.message_id}).to_string(),
+        payload_json: json!({"bot_id":bot_id,"chat_id":msg.chat.id,"message_id":msg.message_id}).to_string(),
         run_at: now + 30,
         status: "pending".into(), last_error: None, created_at: now,
     }).await

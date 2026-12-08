@@ -223,6 +223,14 @@ async fn reply(tg: &TelegramClient, group: &GroupRecord, msg: &Message, text: &s
     crate::engine::admin_feedback::send_result(tg,group,msg,text).await;
 }
 
+async fn reply_adjustment(state:&AppState,tg:&TelegramClient,group:&GroupRecord,msg:&Message,text:&str) {
+    if let Some(sent)=crate::engine::admin_feedback::send_result(tg,group,msg,text).await {
+        if let Err(error)=crate::engine::scheduler::schedule_message_deletion(state,&group.bot_id,&sent).await {
+            tracing::warn!(group_id=%group.id,error=%error,"Could not schedule points feedback deletion");
+        }
+    }
+}
+
 /// Handles only point-adjustment commands; every attempt checks the sender's
 /// current Telegram group role and the target's current membership.
 pub async fn handle_admin_points(
@@ -318,7 +326,7 @@ async fn execute_points_adjustment(
     let adjustment = match parse_adjustment(msg, command, args) {
         Ok(adjustment) => adjustment,
         Err(reason) => {
-            reply(tg, group, msg, &format!("ℹ️ {reason}\n回复群友消息发送：加积分 50 或 扣积分 20。\n也支持 /addpoints 50、/removepoints 20；不回复时使用 /addpoints 用户ID 50。\n多机器人群请指定：/addpoints@机器人用户名 50。" )).await;
+            reply_adjustment(state,tg, group, msg, &format!("ℹ️ {reason}\n回复群友消息发送：加积分 50 或 扣积分 20。\n也支持 /addpoints 50、/removepoints 20；不回复时使用 /addpoints 用户ID 50。\n多机器人群请指定：/addpoints@机器人用户名 50。" )).await;
             return Ok(true);
         }
     };
@@ -337,8 +345,8 @@ async fn execute_points_adjustment(
                     if name == adjustment.target_id.to_string() { "该成员".to_string() } else { name }
                 }
         Ok(_) => {
-            reply(
-                tg,
+            reply_adjustment(
+                state,tg,
                 group,
                 msg,
                 "❌ 目标用户不在群内，或无法确认其当前成员状态。",
@@ -347,8 +355,8 @@ async fn execute_points_adjustment(
             return Ok(true);
         }
         Err(_) => {
-            reply(
-                tg,
+            reply_adjustment(
+                state,tg,
                 group,
                 msg,
                 "❌ 无法验证目标用户的群成员身份，请检查用户 ID 和机器人权限。",
@@ -358,7 +366,7 @@ async fn execute_points_adjustment(
         }
     };
     let event_key=if msg.message_id>0 { msg.message_id.to_string() } else if let Some(id)=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) { format!("update:{}",id) } else {
-        reply(tg,group,msg,"❌ 无法确认该指令的唯一标识，请重试。").await;return Ok(true);
+        reply_adjustment(state,tg,group,msg,"❌ 无法确认该指令的唯一标识，请重试。").await;return Ok(true);
     };
     let ledger = PointsLedger {
         // Telegram message IDs are unique within a chat; namespace by bot and
@@ -374,8 +382,8 @@ async fn execute_points_adjustment(
     };
     match state.storage.atomic_adjust_points(&ledger).await {
         Ok(balance) => {
-            reply(
-                tg,
+            reply_adjustment(
+                state,tg,
                 group,
                 msg,
                 &format!(
@@ -386,10 +394,10 @@ async fn execute_points_adjustment(
             .await;
         }
         Err(AppError::BadRequest(_)) => {
-            reply(tg, group, msg, "❌ 调整失败：余额不足或积分数值超出范围。").await;
+            reply_adjustment(state,tg, group, msg, "❌ 调整失败：余额不足或积分数值超出范围。").await;
         }
         Err(error) => {
-            reply(tg, group, msg, "❌ 积分调整暂时不可用，请稍后重试。").await;
+            reply_adjustment(state,tg, group, msg, "❌ 积分调整暂时不可用，请稍后重试。").await;
             return Err(error);
         }
     }

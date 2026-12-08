@@ -21,6 +21,22 @@ struct CurfewTelegram { permissions:Mutex<Value> }
 
 #[derive(Default)]
 struct FeedbackFailureTelegram { calls:Mutex<Vec<(String,Value)>> }
+
+#[derive(Default)]
+struct EphemeralFeedbackTelegram { calls:Mutex<Vec<(String,Value)>> }
+#[async_trait]
+impl HttpClient for EphemeralFeedbackTelegram {
+    async fn post_json(&self,url:&str,body:&Value)->AppResult<Value> {
+        let method=url.rsplit('/').next().unwrap_or("");
+        self.calls.lock().unwrap().push((method.into(),body.clone()));
+        match method {
+            "getChatMember"=>{let id=body["user_id"].as_i64().unwrap();Ok(json!({"ok":true,"result":{"status":if id==1 {"administrator"} else {"member"},"user":{"id":id,"first_name":"User"}}}))},
+            "sendMessage"=>Ok(json!({"ok":true,"result":{"message_id":0,"ephemeral_message_id":45,"receiver_user":{"id":1,"first_name":"Admin"},"date":1,"chat":{"id":body["chat_id"],"type":"supergroup"}}})),
+            _=>Err(AppError::Telegram("unexpected".into())),
+        }
+    }
+    async fn get_json(&self,_:&str)->AppResult<Value>{Err(AppError::Telegram("unexpected".into()))}
+}
 #[async_trait]
 impl HttpClient for FeedbackFailureTelegram {
     async fn post_json(&self,url:&str,body:&Value)->AppResult<Value> {
@@ -312,6 +328,38 @@ async fn failed_private_and_dm_feedback_falls_back_to_admin_verified_result_butt
         "message":{"message_id":789,"date":1,"chat":{"id":-100,"type":"supergroup"}}}})).unwrap();
     process_update(&state,&bot,cb).await.unwrap();
     assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="answerCallbackQuery" && body["text"].as_str().unwrap_or("").contains("+5")));
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn anonymous_points_feedback_is_scheduled_for_deletion_after_thirty_seconds() {
+    let (state,repo,http,bot,group,path)=fixture().await;
+    let update:Update=serde_json::from_value(json!({"update_id":9851,"message":{"message_id":9851,"date":1,"text":"加积分 5",
+        "chat":{"id":-100,"type":"supergroup"},"from":{"id":1087968824,"is_bot":true,"first_name":"GroupAnonymousBot"},
+        "sender_chat":{"id":-100,"type":"supergroup"},"reply_to_message":{"message_id":8,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"first_name":"Member"}}}})).unwrap();
+    process_update(&state,&bot,update).await.unwrap();
+    assert_eq!(repo.get_member(&group.id,2).await.unwrap().unwrap().points,5);
+    let jobs=repo.list_due_jobs(chrono::Utc::now().timestamp()+40,50).await.unwrap();
+    let feedback=jobs.iter().find(|job|job.job_type=="delete_command" && serde_json::from_str::<Value>(&job.payload_json).unwrap()["message_id"]==123).unwrap();
+    assert_eq!(feedback.run_at-feedback.created_at,30);
+    assert!(!http.calls.lock().unwrap().iter().any(|(method,_)|method=="deleteMessage"));
+    repo.retry_job(&feedback.id,chrono::Utc::now().timestamp()-1,"test").await.unwrap();
+    teleops_core::engine::scheduler::run_due_jobs(&state).await.unwrap();
+    assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="deleteMessage" && body["chat_id"]==-100 && body["message_id"]==123));
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn temporary_points_feedback_is_not_deleted_using_reusable_ids() {
+    let (mut state,repo,_http,bot,_group,path)=fixture().await;
+    let http=Arc::new(EphemeralFeedbackTelegram::default());state.http=http.clone();
+    let update:Update=serde_json::from_value(json!({"update_id":9852,"message":{"message_id":0,"ephemeral_message_id":7,"date":1,
+        "chat":{"id":-100,"type":"supergroup"},"from":{"id":1,"first_name":"Admin"},"text":"/addpoints 5",
+        "reply_to_message":{"message_id":8,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"first_name":"Member"}}}})).unwrap();
+    process_update(&state,&bot,update).await.unwrap();
+    let jobs=repo.list_due_jobs(chrono::Utc::now().timestamp()+40,50).await.unwrap();
+    assert!(!jobs.iter().any(|job|job.job_type=="delete_command"));
+    assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="sendMessage" && body["reply_parameters"]["ephemeral_message_id"]==7));
     drop(state);drop(repo);let _=std::fs::remove_file(path);
 }
 

@@ -16,23 +16,23 @@ const MAX_RESULTS:usize=4096;
 /// For real users, prefer Telegram's private group response and then a private
 /// chat if delivery fails. Anonymous updates carry no personal user ID; use a
 /// neutral group button and reveal the result only after a fresh admin check.
-pub async fn send_result(tg:&TelegramClient,group:&GroupRecord,msg:&Message,text:&str) {
+pub async fn send_result(tg:&TelegramClient,group:&GroupRecord,msg:&Message,text:&str) -> Option<Message> {
     if msg.sender_chat.is_none() {
         match tg.send_message(group.tg_chat_id,text,None,None,Some(msg.message_id),msg.message_thread_id).await {
-            Ok(_) => return,
+            Ok(sent) => return Some(sent),
             Err(error) => tracing::warn!(group_id=%group.id,error=%error,"Private administrator feedback failed"),
         }
         if let Some(user)=msg.from.as_ref().filter(|u|!u.is_bot && u.id>0) {
             match tg.send_message(user.id,text,None,None,None,None).await {
-                Ok(_) => return,
+                Ok(sent) => return Some(sent),
                 Err(error) => tracing::warn!(group_id=%group.id,error=%error,"Administrator direct-message fallback failed"),
             }
         }
-    } else if !crate::engine::admin_group::is_anonymous_group_admin_message(msg) { return; }
+    } else if !crate::engine::admin_group::is_anonymous_group_admin_message(msg) { return None; }
 
     let event=if msg.message_id>0 {format!("message:{}",msg.message_id)}
         else if let Some(id)=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) {format!("update:{id}")}
-        else {tracing::warn!(group_id=%group.id,"Cannot identify administrator feedback event");return};
+        else {tracing::warn!(group_id=%group.id,"Cannot identify administrator feedback event");return None};
     let source=format!("{}:{}:{event}",group.bot_id,group.id);
     let now=Utc::now().timestamp();
     let token={
@@ -40,7 +40,7 @@ pub async fn send_result(tg:&TelegramClient,group:&GroupRecord,msg:&Message,text
         results.retain(|_,entry|entry.expires_at>now);
         if let Some(entry)=results.values_mut().find(|entry|entry.source==source) {
             entry.text=text.chars().take(200).collect(); entry.expires_at=now+TTL_SECONDS;
-            return;
+            return None;
         }
         if results.len()>=MAX_RESULTS {
             if let Some(oldest)=results.iter().min_by_key(|(_,entry)|entry.expires_at).map(|(id,_)|id.clone()) {results.remove(&oldest);}
@@ -57,10 +57,12 @@ pub async fn send_result(tg:&TelegramClient,group:&GroupRecord,msg:&Message,text
             if let Some(results)=RESULTS.get() {
                 if let Some(entry)=results.lock().unwrap_or_else(|e|e.into_inner()).get_mut(&token) {entry.notice_message_id=notice.message_id;}
             }
+            Some(notice)
         },
         Err(error)=>{
             if let Some(results)=RESULTS.get() {results.lock().unwrap_or_else(|e|e.into_inner()).remove(&token);}
             tracing::warn!(group_id=%group.id,error=%error,"Administrator feedback button could not be delivered");
+            None
         }
     }
 }
