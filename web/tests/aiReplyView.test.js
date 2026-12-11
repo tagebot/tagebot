@@ -47,3 +47,31 @@ test('AI editor isolates group changes and never carries a typed key to another 
     app?.unmount();await fs.unlink(file).catch(()=>{});delete globalThis.__botUiTestApi;delete globalThis.__botUiTestGroupStore;dom.window.close()
   }
 })
+
+test('successful provider test warns when group auto-reply is disabled', async () => {
+  const dom=new JSDOM('<div id="app"></div>',{url:'https://admin.example.test/system/ai'})
+  for(const name of ['window','document','Node','Element','HTMLElement','SVGElement','Event']) globalThis[name]=dom.window[name]
+  const {createApp,reactive,nextTick}=await import('vue')
+  globalThis.__botUiTestGroupStore=reactive({currentGroupId:'group',currentGroup:{id:'group'}})
+  globalThis.__botUiTestApi=async (_url,options={})=>options.method==='POST'
+    ? {ok:true,answer:'测试成功',enabled:false}
+    : {ok:true,settings:{enabled:false,endpoint:'https://ai.example/chat',model:'m',system_prompt:'s',cooldown_seconds:10,has_api_key:true}}
+  const file=new URL(`./.ai-${randomUUID()}.mjs`,import.meta.url)
+  const source=await fs.readFile(new URL('../src/views/AiReplyView.vue',import.meta.url),'utf8')
+  const script=compileScript(parse(source).descriptor,{id:'ai-disabled-test',inlineTemplate:true}).content
+    .replace("from 'naive-ui'","from './fixtures/bot-ui-stubs.mjs'")
+    .replace("from '../api/client'","from './fixtures/bot-ui-stubs.mjs'")
+    .replace("from '../stores/group'","from './fixtures/bot-ui-stubs.mjs'")
+    .replace("import NoGroupSelected from '../components/NoGroupSelected.vue'",'const NoGroupSelected=()=>null')
+  await fs.writeFile(file,(await transform(script,{loader:'ts',format:'esm'})).code)
+  let app
+  try {
+    app=createApp((await import(file.href)).default);app.mount('#app');await new Promise(resolve=>setTimeout(resolve,0));await nextTick()
+    ;[...document.querySelectorAll('button')].find(button=>button.textContent==='测试连接与回复').click()
+    await new Promise(resolve=>setTimeout(resolve,0));await nextTick()
+    assert.ok(document.body.textContent.includes('测试成功'))
+    assert.ok(document.body.textContent.includes('本群 AI 自动回复尚未启用'))
+  } finally {
+    app?.unmount();await fs.unlink(file).catch(()=>{});delete globalThis.__botUiTestApi;delete globalThis.__botUiTestGroupStore;dom.window.close()
+  }
+})

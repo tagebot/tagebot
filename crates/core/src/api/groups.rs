@@ -98,7 +98,7 @@ pub async fn test_ai_settings(State(state):State<AppState>,auth:AuthUser,Path(id
         return Err(AppError::BadRequest("请先保存完整的 AI 配置，并填写不超过 2000 字的测试问题".into()));
     }
     let answer=crate::engine::ai_reply::complete(&state,cfg,question).await?;
-    Ok(Json(json!({"ok":true,"answer":answer})))
+    Ok(Json(json!({"ok":true,"answer":answer,"enabled":cfg.enabled})))
 }
 
 pub async fn get_curfew(State(state):State<AppState>,auth:AuthUser,Path(id):Path<String>)->AppResult<Json<Value>> {

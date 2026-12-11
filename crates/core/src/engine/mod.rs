@@ -503,7 +503,7 @@ async fn handle_group_message(
         return Ok(());
     }
 
-    if ai_reply::handle(state,bot,&group,msg,sender).await? { return Ok(()); }
+    if ai_reply::handle(state,bot,&group,msg,Some(sender)).await? { return Ok(()); }
 
     // Accept commands addressed to this bot, but never execute commands
     // explicitly addressed to another bot in the same group.
@@ -701,7 +701,9 @@ async fn handle_anonymous_group_message(
         || (!group.settings.checkin_calendar_command.is_empty() && text == group.settings.checkin_calendar_command) {
         let _ = tg.send_message(group.tg_chat_id, "匿名消息无法识别个人账号，请切换为个人身份后使用此功能。", None, None,
             Some(msg.message_id), msg.message_thread_id).await;
+        return Ok(());
     }
+    if ai_reply::handle(state,bot,group,msg,None).await? {return Ok(());}
     Ok(())
 }
 

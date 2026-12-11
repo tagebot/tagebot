@@ -20,6 +20,22 @@ struct FakeTelegram { calls: Mutex<Vec<(String, Value)>> }
 struct CurfewTelegram { permissions:Mutex<Value> }
 
 #[derive(Default)]
+struct AiMissingReplyTelegram { calls:Mutex<Vec<(String,Value)>>, sends:std::sync::atomic::AtomicUsize }
+#[async_trait]
+impl HttpClient for AiMissingReplyTelegram {
+    async fn post_ai_json(&self,_:&str,_:&str,_:&Value)->AppResult<Value>{Ok(json!({"choices":[{"message":{"content":"AI 结果"}}]}))}
+    async fn post_json(&self,url:&str,body:&Value)->AppResult<Value>{
+        let method=url.rsplit('/').next().unwrap_or("");self.calls.lock().unwrap().push((method.into(),body.clone()));
+        if method=="sendMessage" {
+            if self.sends.fetch_add(1,std::sync::atomic::Ordering::SeqCst)==0 {return Ok(json!({"ok":false,"description":"Bad Request: message to be replied not found"}));}
+            return Ok(json!({"ok":true,"result":{"message_id":999,"date":1,"chat":{"id":body["chat_id"],"type":"supergroup"}}}));
+        }
+        Err(AppError::Telegram("unexpected method".into()))
+    }
+    async fn get_json(&self,_:&str)->AppResult<Value>{Err(AppError::Telegram("unexpected".into()))}
+}
+
+#[derive(Default)]
 struct FeedbackFailureTelegram { calls:Mutex<Vec<(String,Value)>> }
 
 #[derive(Default)]
@@ -231,6 +247,70 @@ async fn ai_settings_are_isolated_redacted_and_only_explicit_mentions_trigger_th
     assert_eq!(ai[0].1["messages"][1]["content"],"这是什么车？");
     assert_eq!(ai[1].1["messages"][1]["content"],"汽车保养有什么建议？");
     assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["text"]=="根据设定回复" && body.get("ephemeral_message_parameters").is_none()));
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn ai_replies_to_its_own_messages_for_members_and_anonymous_admins() {
+    let (state,repo,http,bot,mut group,path)=fixture().await;
+    group.id=format!("ai-replies-{}",Uuid::new_v4());group.tg_chat_id=-100999884;
+    group.settings.ai_reply=teleops_core::models::AiReplyConfig{enabled:true,endpoint:"https://ai.example/chat".into(),model:"test".into(),
+        system_prompt:"只回答汽车问题".into(),api_key_encrypted:encrypt_aes_gcm("secret","token").unwrap(),cooldown_seconds:60};
+    repo.upsert_group(&group).await.unwrap();
+    let make=|id:i64,user:i64,sender_chat:Option<i64>,target:i64,username:&str,text:&str| -> Update {
+        serde_json::from_value(json!({"update_id":id,"message":{"message_id":id,"date":1,"message_thread_id":66,"text":text,
+            "chat":{"id":group.tg_chat_id,"type":"supergroup"},"from":{"id":user,"is_bot":sender_chat.is_some(),"first_name":"User"},
+            "sender_chat":sender_chat.map(|id|json!({"id":id,"type":if id==group.tg_chat_id {"supergroup"}else{"channel"}})),
+            "reply_to_message":{"message_id":42,"date":1,"chat":{"id":group.tg_chat_id,"type":"supergroup"},
+                "from":{"id":target,"is_bot":true,"username":username,"first_name":"Bot"},"text":"提示"}}})).unwrap()
+    };
+    process_update(&state,&bot,make(8801,201,None,900,"TestBot","汽车怎么保养？")).await.unwrap();
+    process_update(&state,&bot,make(8802,201,None,900,"TestBot","还有什么建议？")).await.unwrap();
+    process_update(&state,&bot,make(8803,1087968824,Some(group.tg_chat_id),900,"TestBot","匿名管理员的问题")).await.unwrap();
+    process_update(&state,&bot,make(8804,1087968824,Some(-777),900,"TestBot","其他频道不能触发")).await.unwrap();
+    process_update(&state,&bot,make(8805,202,None,901,"OtherBot","回复其他机器人")).await.unwrap();
+    let mut unsynced=bot.clone();unsynced.tg_bot_id=0;
+    process_update(&state,&unsynced,make(8806,203,None,900,"TestBot","旧记录也能识别")).await.unwrap();
+    let calls=http.calls.lock().unwrap().clone();
+    let questions:Vec<_>=calls.iter().filter(|(method,_)|method=="ai").map(|(_,body)|body["messages"][1]["content"].as_str().unwrap().to_string()).collect();
+    assert_eq!(questions,vec!["汽车怎么保养？","匿名管理员的问题","旧记录也能识别"]);
+    let answers:Vec<_>=calls.iter().filter(|(method,body)|method=="sendMessage" && body["text"]=="根据设定回复").collect();
+    assert_eq!(answers.len(),3);
+    assert!(answers.iter().all(|(_,body)|body["chat_id"]==group.tg_chat_id && body["message_thread_id"]==66 && body.get("ephemeral_message_parameters").is_none()));
+    assert!(calls.iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap_or("").contains("冷却时间")));
+    assert!(repo.get_member(&group.id,1087968824).await.unwrap().is_none());
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn ai_connection_test_reports_when_group_feature_is_disabled() {
+    use teleops_core::api::groups::{test_ai_settings,AiTestReq};
+    let (state,repo,_http,_bot,mut group,path)=fixture().await;
+    group.settings.ai_reply=teleops_core::models::AiReplyConfig{enabled:false,endpoint:"https://ai.example/chat".into(),model:"test".into(),
+        system_prompt:"test".into(),api_key_encrypted:encrypt_aes_gcm("secret","token").unwrap(),cooldown_seconds:10};
+    repo.update_group_settings(&group.id,&group.settings).await.unwrap();
+    let result=test_ai_settings(State(state.clone()),auth("owner"),Path(group.id.clone()),Json(AiTestReq{question:"测试".into()})).await.unwrap().0;
+    assert_eq!(result["answer"],"根据设定回复");assert_eq!(result["enabled"],false);
+    drop(state);drop(repo);let _=std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn ai_retries_without_reply_when_question_was_deleted() {
+    let (mut state,repo,_http,bot,mut group,path)=fixture().await;
+    group.id=format!("ai-missing-{}",Uuid::new_v4());group.tg_chat_id=-100999885;
+    group.settings.ai_reply=teleops_core::models::AiReplyConfig{enabled:true,endpoint:"https://ai.example/chat".into(),model:"test".into(),
+        system_prompt:"test".into(),api_key_encrypted:encrypt_aes_gcm("secret","token").unwrap(),cooldown_seconds:10};
+    repo.upsert_group(&group).await.unwrap();
+    let http=Arc::new(AiMissingReplyTelegram::default());state.http=http.clone();
+    let update:Update=serde_json::from_value(json!({"update_id":8899,"message":{"message_id":8899,"date":1,"message_thread_id":44,"text":"你好",
+        "chat":{"id":group.tg_chat_id,"type":"supergroup"},"from":{"id":301,"first_name":"User"},
+        "reply_to_message":{"message_id":7,"date":1,"chat":{"id":group.tg_chat_id,"type":"supergroup"},"from":{"id":900,"is_bot":true,"first_name":"Bot"}}}})).unwrap();
+    process_update(&state,&bot,update).await.unwrap();
+    let calls=http.calls.lock().unwrap().clone();
+    let sent:Vec<_>=calls.iter().filter(|(method,_)|method=="sendMessage").collect();
+    assert_eq!(sent.len(),2);assert_eq!(sent[0].1["reply_to_message_id"],8899);
+    assert!(sent[1].1.get("reply_to_message_id").is_none());assert_eq!(sent[1].1["message_thread_id"],44);
+    assert_eq!(sent[1].1["text"],"AI 结果");
     drop(state);drop(repo);let _=std::fs::remove_file(path);
 }
 
