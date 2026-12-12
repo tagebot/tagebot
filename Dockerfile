@@ -29,6 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 
 COPY --from=rust-builder /app/tagebot-server-bin /app/tagebot-server
+# Existing containers keep their original Cmd when an upgrade manager recreates
+# them, so retain the old executable path as a compatibility entrypoint.
+RUN ln -s /app/tagebot-server /app/teleops-server && test -x /app/teleops-server
 COPY --from=web-builder /app/web/dist /app/web/dist
 
 RUN mkdir -p /app/data

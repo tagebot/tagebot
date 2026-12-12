@@ -118,8 +118,9 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
+          load: ${{ github.event_name == 'pull_request' }}
           push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ github.event_name == 'pull_request' && 'tagebot-ci:smoke' || steps.meta.outputs.tags }}
           labels: |
             ${{ steps.meta.outputs.labels }}
             io.tagebot.application.version=${{ steps.version.outputs.version }}
@@ -127,6 +128,40 @@ jobs:
             TAGEBOT_BUILD_VERSION=${{ steps.version.outputs.version }}
           cache-from: type=gha
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
+      - name: Smoke test the legacy container command
+        env:
+          PUBLISHED_IMAGE: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            image="tagebot-ci:smoke"
+          else
+            image="$PUBLISHED_IMAGE"
+            docker pull "$image"
+          fi
+          container="tagebot-legacy-command-smoke"
+          cleanup() { docker rm -f -v "$container" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "$container" \
+            --tmpfs /app/data:rw,size=32m \
+            -e APP_SECRET=ci-only-smoke-secret-do-not-use-in-production \
+            -e DATABASE_URL=sqlite:///app/data/smoke.db \
+            --entrypoint /app/teleops-server \
+            "$image" >/dev/null
+          for attempt in $(seq 1 20); do
+            if docker exec "$container" curl -fsS http://127.0.0.1:8080/api/health >/dev/null; then
+              echo "Legacy /app/teleops-server command started successfully."
+              exit 0
+            fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != "true" ]]; then
+              docker logs "$container"
+              exit 1
+            fi
+            sleep 2
+          done
+          docker logs "$container"
+          echo "Container did not become healthy using the legacy command." >&2
+          exit 1
       - name: Record published digest
         if: github.event_name != 'pull_request'
         env:
