@@ -39,17 +39,17 @@ test('legacy report settings receive the Chinese command without changing existi
 
 test('empty or inaccessible group clears selection and persistent cache', async () => {
   globalThis.localStorage = storage()
-  localStorage.setItem('teleops_current_group_id', 'removed')
+  localStorage.setItem('tagebot_current_group_id', 'removed')
   globalThis.__groupTestFetch = async () => ({ groups: [] })
   const store = useGroupStore()
   await store.loadGroups()
   assert.equal(store.currentGroupId, '')
   assert.equal(store.currentGroup, null)
-  assert.equal(localStorage.getItem('teleops_current_group_id'), null)
+  assert.equal(localStorage.getItem('tagebot_current_group_id'), null)
   globalThis.__groupTestFetch = async () => { throw new Error('group not found') }
   await assert.rejects(store.selectGroup('removed'))
   assert.equal(store.currentGroupId, '')
-  assert.equal(localStorage.getItem('teleops_current_group_id'), null)
+  assert.equal(localStorage.getItem('tagebot_current_group_id'), null)
 })
 
 test('older group requests cannot restore a removed group', async () => {
@@ -74,7 +74,7 @@ test('older group requests cannot restore a removed group', async () => {
   completeOldLoad({ groups: [{ id: 'removed' }] })
   await stale
   assert.deepEqual(store.groups, [])
-  assert.equal(localStorage.getItem('teleops_current_group_id'), null)
+  assert.equal(localStorage.getItem('tagebot_current_group_id'), null)
 })
 
 test('returning to the same group ignores its earlier unfinished request', async () => {
@@ -92,5 +92,5 @@ test('returning to the same group ignores its earlier unfinished request', async
   await Promise.all([oldA, b])
   assert.equal(store.currentGroupId, 'a')
   assert.equal(store.currentGroup.title, 'new')
-  assert.equal(localStorage.getItem('teleops_current_group_id'), 'a')
+  assert.equal(localStorage.getItem('tagebot_current_group_id'), 'a')
 })

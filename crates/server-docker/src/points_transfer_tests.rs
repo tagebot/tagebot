@@ -1,10 +1,10 @@
 use super::*;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::time::Duration;
-use teleops_core::INIT_SQL;
+use tagebot_core::INIT_SQL;
 
 async fn fixture() -> (SqlitePool, std::path::PathBuf) {
-    let path = std::env::temp_dir().join(format!("teleops-transfer-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-transfer-{}.sqlite", Uuid::new_v4()));
     let options = SqliteConnectOptions::new()
         .filename(&path)
         .create_if_missing(true)

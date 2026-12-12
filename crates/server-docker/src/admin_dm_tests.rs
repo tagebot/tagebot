@@ -4,11 +4,11 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use teleops_core::engine::admin_dm::{handle_admin_callback, show_admin_groups};
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::{BotRecord, GroupRecord, GroupSettings};
-use teleops_core::state::AppState;
-use teleops_core::telegram::{CallbackQuery, TelegramClient, User};
+use tagebot_core::engine::admin_dm::{handle_admin_callback, show_admin_groups};
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::{BotRecord, GroupRecord, GroupSettings};
+use tagebot_core::state::AppState;
+use tagebot_core::telegram::{CallbackQuery, TelegramClient, User};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -18,7 +18,7 @@ struct FakeTelegram {
 }
 
 #[async_trait]
-impl teleops_core::traits::HttpClient for FakeTelegram {
+impl tagebot_core::traits::HttpClient for FakeTelegram {
     async fn post_json(&self, url: &str, body: &Value) -> AppResult<Value> {
         let method = url.rsplit('/').next().unwrap_or("").to_string();
         self.calls
@@ -83,7 +83,7 @@ fn callback(data: &str, chat_id: i64, chat_type: &str) -> CallbackQuery {
 }
 
 async fn fixture() -> (AppState, Arc<FakeTelegram>, std::path::PathBuf) {
-    let path = std::env::temp_dir().join(format!("teleops-admin-dm-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-admin-dm-{}.sqlite", Uuid::new_v4()));
     let storage = Arc::new(
         SqliteStorage::connect(&format!("sqlite://{}", path.display()))
             .await

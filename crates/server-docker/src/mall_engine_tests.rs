@@ -7,13 +7,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use teleops_core::crypto::encrypt_aes_gcm;
-use teleops_core::engine::process_update;
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::BotRecord;
-use teleops_core::state::AppState;
-use teleops_core::telegram::Update;
-use teleops_core::traits::HttpClient;
+use tagebot_core::crypto::encrypt_aes_gcm;
+use tagebot_core::engine::process_update;
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::BotRecord;
+use tagebot_core::state::AppState;
+use tagebot_core::telegram::Update;
+use tagebot_core::traits::HttpClient;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -77,7 +77,7 @@ async fn cleanup(path: PathBuf) {
 
 #[tokio::test]
 async fn failed_delivery_remains_recoverable_and_callback_replay_is_idempotent() {
-    let path = std::env::temp_dir().join(format!("teleops-mall-engine-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-mall-engine-{}.sqlite", Uuid::new_v4()));
     let storage = Arc::new(
         SqliteStorage::connect(&format!("sqlite://{}", path.display()))
             .await

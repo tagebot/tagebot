@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use send_wrapper::SendWrapper;
 use serde::Deserialize;
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::*;
-use teleops_core::traits::StorageRepo;
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::*;
+use tagebot_core::traits::StorageRepo;
 use uuid::Uuid;
 use wasm_bindgen::JsValue;
 use worker::D1Database;
@@ -609,6 +609,14 @@ impl StorageRepo for D1Storage {
         Ok(row.map(Into::into))
     }
 
+    async fn get_user_by_telegram_id(&self, telegram_id: i64) -> AppResult<Option<User>> {
+        let rows = d1_all!(self, "SELECT * FROM users WHERE telegram_id = ? ORDER BY created_at LIMIT 2", vec![Self::jv_i64(telegram_id)], UserRow)?;
+        if rows.len() > 1 {
+            return Err(AppError::Conflict("Telegram account is linked to more than one user; ask a super admin to resolve the duplicate".into()));
+        }
+        Ok(rows.into_iter().next().map(Into::into))
+    }
+
     async fn list_users(&self) -> AppResult<Vec<User>> {
         let rows = d1_all!(self, "SELECT * FROM users ORDER BY created_at DESC", vec![], UserRow)?;
         Ok(rows.into_iter().map(Into::into).collect())
@@ -664,6 +672,41 @@ impl StorageRepo for D1Storage {
             db.batch(vec![change, log]).await.map_err(d1_err)?;
             Ok(())
         }).await
+    }
+
+    async fn list_telegram_group_access_requests(&self) -> AppResult<Vec<TelegramGroupAccessRequest>> {
+        d1_all!(self, "SELECT group_id,tg_chat_id,telegram_id,telegram_username,display_name,status,requested_at,reviewed_by,reviewed_at FROM telegram_group_access_requests WHERE status='pending' ORDER BY requested_at", vec![], TelegramGroupAccessRequest)
+    }
+
+    async fn upsert_telegram_group_access_request(&self, request: &TelegramGroupAccessRequest) -> AppResult<()> {
+        d1_exec!(self, "INSERT INTO telegram_group_access_requests(group_id,tg_chat_id,telegram_id,telegram_username,display_name,status,requested_at,reviewed_by,reviewed_at) VALUES(?,?,?,?,?,'pending',?,NULL,NULL) ON CONFLICT(group_id,telegram_id) DO UPDATE SET tg_chat_id=excluded.tg_chat_id,telegram_username=excluded.telegram_username,display_name=excluded.display_name,status='pending',requested_at=excluded.requested_at,reviewed_by=NULL,reviewed_at=NULL", vec![Self::jv_str(&request.group_id),Self::jv_i64(request.tg_chat_id),Self::jv_i64(request.telegram_id),Self::jv_str(&request.telegram_username),Self::jv_str(&request.display_name),Self::jv_i64(request.requested_at)])?;
+        Ok(())
+    }
+
+    async fn review_telegram_group_access_request(
+        &self, group_id: &str, telegram_id: i64, approved: bool, reviewer_id: &str,
+        reviewed_at: i64, grant: Option<&GroupAccessGrant>, audit: &AuditLog,
+    ) -> AppResult<bool> {
+        let db = &self.db;
+        let mut statements = Vec::new();
+        if approved {
+            let grant = grant.ok_or_else(|| AppError::BadRequest("Approval requires a group-scoped grant".into()))?;
+            if grant.group_id != group_id { return Err(AppError::BadRequest("Grant group does not match request".into())); }
+            statements.push(db.prepare("INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM telegram_group_access_requests WHERE group_id=? AND telegram_id=? AND status='pending') ON CONFLICT(group_id,user_id) DO NOTHING")
+                .bind(&[Self::jv_str(&grant.group_id),Self::jv_str(&grant.user_id),Self::jv_str(&grant.granted_by),Self::jv_i64(grant.created_at),Self::jv_str(group_id),Self::jv_i64(telegram_id)]).map_err(d1_err)?);
+        }
+        statements.push(db.prepare("INSERT INTO audit_logs(id,user_id,username,action,target_type,target_id,detail,created_at) SELECT ?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM telegram_group_access_requests WHERE group_id=? AND telegram_id=? AND status='pending')")
+            .bind(&[Self::jv_str(&audit.id),Self::jv_opt_str(&audit.user_id),Self::jv_str(&audit.username),Self::jv_str(&audit.action),Self::jv_str(&audit.target_type),Self::jv_str(&audit.target_id),Self::jv_str(&audit.detail),Self::jv_i64(audit.created_at),Self::jv_str(group_id),Self::jv_i64(telegram_id)]).map_err(d1_err)?);
+        let status = if approved { "approved" } else { "rejected" };
+        statements.push(db.prepare("UPDATE telegram_group_access_requests SET status=?,reviewed_by=?,reviewed_at=? WHERE group_id=? AND telegram_id=? AND status='pending'")
+            .bind(&[Self::jv_str(status),Self::jv_str(reviewer_id),Self::jv_i64(reviewed_at),Self::jv_str(group_id),Self::jv_i64(telegram_id)]).map_err(d1_err)?);
+        let update_index = statements.len() - 1;
+        let results = SendWrapper::new(async move { db.batch(statements).await.map_err(d1_err) }).await?;
+        let changed = results.get(update_index)
+            .and_then(|result| result.meta().ok().flatten())
+            .and_then(|meta| meta.changes).unwrap_or(0);
+        if changed != 1 { return Ok(false); }
+        Ok(true)
     }
 
     async fn create_bot(&self, b: &BotRecord) -> AppResult<()> {
@@ -1609,7 +1652,7 @@ impl StorageRepo for D1Storage {
 
     async fn create_lottery(&self, l: &Lottery) -> AppResult<()> {
         let cond_json = serde_json::to_string(&l.conditions).unwrap_or_else(|_| "{}".into());
-        let command = teleops_core::engine::lottery::normalize_join_command(&l.conditions.join_command)?;
+        let command = tagebot_core::engine::lottery::normalize_join_command(&l.conditions.join_command)?;
         let result = d1_exec!(
             self,
             "INSERT INTO lotteries (id, bot_id, group_id, tg_chat_id, tg_message_id, title, description, prize, winner_count, cost_points, min_points, draw_type, draw_at, max_participants, conditions_json, status, created_by, created_at, drawn_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ? <> 'active' OR ? = '' OR NOT EXISTS (SELECT 1 FROM lotteries WHERE group_id=? AND status='active' AND CASE WHEN substr(trim(COALESCE(json_extract(conditions_json,'$.join_command'),'')),1,1)='/' THEN lower(trim(json_extract(conditions_json,'$.join_command'))) ELSE trim(COALESCE(json_extract(conditions_json,'$.join_command'),'')) END=?)",
@@ -1740,7 +1783,7 @@ impl StorageRepo for D1Storage {
     }
 
     async fn set_lottery_join_command(&self, id: &str, command: &str) -> AppResult<bool> {
-        let command = teleops_core::engine::lottery::normalize_join_command(command)?;
+        let command = tagebot_core::engine::lottery::normalize_join_command(command)?;
         let res=d1_exec!(self, "UPDATE lotteries SET conditions_json=json_set(conditions_json,'$.join_command',?) WHERE id=? AND status='active' AND (?='' OR NOT EXISTS (SELECT 1 FROM lotteries other WHERE other.group_id=lotteries.group_id AND other.id<>lotteries.id AND other.status='active' AND CASE WHEN substr(trim(COALESCE(json_extract(other.conditions_json,'$.join_command'),'')),1,1)='/' THEN lower(trim(json_extract(other.conditions_json,'$.join_command'))) ELSE trim(COALESCE(json_extract(other.conditions_json,'$.join_command'),'')) END=?))", vec![Self::jv_str(&command),Self::jv_str(id),Self::jv_str(&command),Self::jv_str(&command)])?;
         Ok(res.meta().ok().flatten().and_then(|m|m.changes).unwrap_or(0)>0)
     }

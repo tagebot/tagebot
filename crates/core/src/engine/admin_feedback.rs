@@ -38,7 +38,7 @@ pub async fn send_result(tg:&TelegramClient,group:&GroupRecord,msg:&Message,text
     }
 
     let event=if msg.message_id>0 {format!("message:{}",msg.message_id)}
-        else if let Some(id)=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) {format!("update:{id}")}
+        else if let Some(id)=msg.extra.get("__tagebot_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) {format!("update:{id}")}
         else {tracing::warn!(group_id=%group.id,"Cannot identify administrator feedback event");return None};
     let source=format!("{}:{}:{event}",group.bot_id,group.id);
     let now=Utc::now().timestamp();

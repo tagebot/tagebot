@@ -4,11 +4,17 @@ use async_trait::async_trait;
 use axum::{extract::{Path, State}, Json};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
-use teleops_core::{api::{lotteries::{update_join_command, JoinCommandReq}, middleware::AuthUser},
+use tagebot_core::{api::{lotteries::{update_join_command, JoinCommandReq}, middleware::AuthUser},
     crypto::{encrypt_aes_gcm, JwtClaims}, engine::{lottery, process_update},
     error::{AppError, AppResult}, models::*, state::AppState, telegram::{Message, Update}, traits::{HttpClient, StorageRepo}};
 use tokio::task::JoinSet;
 use uuid::Uuid;
+
+fn test_postgres_url() -> String {
+    std::env::var("TAGEBOT_TEST_POSTGRES_URL")
+        .or_else(|_| std::env::var("TELEOPS_TEST_POSTGRES_URL"))
+        .expect("TAGEBOT_TEST_POSTGRES_URL must point to a disposable test database")
+}
 
 fn activity(id: &str, group: &str, cost: i64) -> Lottery {
     Lottery {id:id.into(),bot_id:"bot".into(),group_id:group.into(),tg_chat_id:-100123,tg_message_id:0,
@@ -87,16 +93,16 @@ async fn atomic_enrollment_suite(repo: Arc<dyn StorageRepo>) -> String {
 
 #[tokio::test]
 async fn sqlite_lottery_join_is_atomic_idempotent_capped_and_rolls_back() {
-    let path=std::env::temp_dir().join(format!("teleops-lottery-{}.db",Uuid::new_v4()));
+    let path=std::env::temp_dir().join(format!("tagebot-lottery-{}.db",Uuid::new_v4()));
     let repo=Arc::new(SqliteStorage::connect(&format!("sqlite://{}",path.display())).await.unwrap());
     atomic_enrollment_suite(repo.clone()).await;
     drop(repo); let _=std::fs::remove_file(path);
 }
 
 #[tokio::test]
-#[ignore="requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore="requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn postgres_lottery_join_is_atomic_idempotent_capped_and_rolls_back() {
-    let url=std::env::var("TELEOPS_TEST_POSTGRES_URL").unwrap();
+    let url=test_postgres_url();
     let repo=Arc::new(PostgresStorage::connect(&url).await.unwrap());
     let group=atomic_enrollment_suite(repo).await;
     let pool=sqlx::PgPool::connect(&url).await.unwrap();
@@ -133,7 +139,7 @@ fn owner(id:&str)->AuthUser {AuthUser(JwtClaims {sub:id.into(),username:id.into(
 
 #[tokio::test]
 async fn custom_command_routes_exactly_replies_to_sender_and_protects_configuration() {
-    let path=std::env::temp_dir().join(format!("teleops-lottery-command-{}.db",Uuid::new_v4()));
+    let path=std::env::temp_dir().join(format!("tagebot-lottery-command-{}.db",Uuid::new_v4()));
     let repo=Arc::new(SqliteStorage::connect(&format!("sqlite://{}",path.display())).await.unwrap());
     let http=Arc::new(FakeTelegram::default());
     let state=AppState {storage:repo.clone(),http:http.clone(),app_secret:"secret".into(),public_url:String::new()};
@@ -143,7 +149,7 @@ async fn custom_command_routes_exactly_replies_to_sender_and_protects_configurat
     let group=GroupRecord {id:"group".into(),bot_id:bot.id.clone(),tg_chat_id:-100123,title:"Group".into(),chat_type:"supergroup".into(),
         is_forum:true,is_active:true,settings:GroupSettings::default(),created_at:1,updated_at:1};
     repo.upsert_group(&group).await.unwrap(); seed(&*repo,"group",42,10).await;
-    repo.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    repo.grant_group_access(&tagebot_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let mut active=activity("activity","group",6); active.conditions.join_command="/join".into(); active.tg_message_id=99;
     repo.create_lottery(&active).await.unwrap(); let tg=state.tg_client(&bot).unwrap();
     for text in ["/join@OtherBot","/join extra","prefix /join","@OtherBot /join","@MyBot /join extra"] {
@@ -179,7 +185,7 @@ async fn custom_command_routes_exactly_replies_to_sender_and_protects_configurat
         let mut settings=group.settings.clone();
         match field {0=>settings.checkin_keyword="幸运报名".into(),1=>settings.checkin_rank_command="幸运报名".into(),
             2=>settings.checkin_calendar_command="幸运报名".into(),3=>settings.lottery.query_command="幸运报名".into(),_=>settings.report.command="幸运报名".into()};
-        assert!(teleops_core::api::groups::update_group_settings(State(state.clone()),owner("owner"),Path("group".into()),Json(settings)).await.is_err());
+        assert!(tagebot_core::api::groups::update_group_settings(State(state.clone()),owner("owner"),Path("group".into()),Json(settings)).await.is_err());
     }
     // Simulate a legacy database containing duplicate commands; fail safely.
     let mut duplicate=activity("duplicate","group",2); repo.create_lottery(&duplicate).await.unwrap();
@@ -211,7 +217,7 @@ async fn custom_command_routes_exactly_replies_to_sender_and_protects_configurat
     lottery::handle_join_command(&state,&bot,&group,&tg,&streak_msg,streak_msg.from.as_ref().unwrap()).await.unwrap();
     assert_eq!(repo.get_member("group",49).await.unwrap().unwrap().points,10);
     assert!(repo.list_lottery_entries("streak").await.unwrap().is_empty());
-    let (today,_)=teleops_core::engine::points::group_today_date(group.settings.timezone_offset_hours);
+    let (today,_)=tagebot_core::engine::points::group_today_date(group.settings.timezone_offset_hours);
     repo.upsert_user_streak(&UserStreak{group_id:"group".into(),tg_user_id:49,current_streak:3,max_streak:3,last_active_date:today,updated_at:1}).await.unwrap();
     lottery::handle_join_command(&state,&bot,&group,&tg,&streak_msg,streak_msg.from.as_ref().unwrap()).await.unwrap();
     assert_eq!(repo.get_member("group",49).await.unwrap().unwrap().points,7);

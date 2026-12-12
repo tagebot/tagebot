@@ -1,7 +1,7 @@
 //! Atomic balance, statistics and audit transfer with durable retry keys.
 
 use sqlx::{Row, SqlitePool};
-use teleops_core::error::{AppError, AppResult};
+use tagebot_core::error::{AppError, AppResult};
 use uuid::Uuid;
 
 fn storage_error(err: sqlx::Error) -> AppError {

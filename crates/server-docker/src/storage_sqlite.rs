@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use sqlx::{sqlite::SqlitePoolOptions, Column, Row, SqlitePool};
 use std::str::FromStr;
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::*;
-use teleops_core::traits::StorageRepo;
-use teleops_core::{ENHANCEMENTS_SQL, INIT_SQL, PHASE1_SQL, PHASE2_SQL, PHASE3_SQL, MALL_ACCOUNTING_SQL, POINTS_MESSAGE_EVENTS_SQL, POINTS_TRANSFERS_SQL, CUSTOM_MEMBER_TAGS_SQL, GROUP_ACCESS_GRANTS_SQL, LEVEL_PERMISSION_WHITELIST_SQL, GROUP_CURFEW_SQL};
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::*;
+use tagebot_core::traits::StorageRepo;
+use tagebot_core::{ENHANCEMENTS_SQL, INIT_SQL, PHASE1_SQL, PHASE2_SQL, PHASE3_SQL, MALL_ACCOUNTING_SQL, POINTS_MESSAGE_EVENTS_SQL, POINTS_TRANSFERS_SQL, CUSTOM_MEMBER_TAGS_SQL, GROUP_ACCESS_GRANTS_SQL, LEVEL_PERMISSION_WHITELIST_SQL, GROUP_CURFEW_SQL, TELEGRAM_GROUP_ACCESS_REQUESTS_SQL};
 use uuid::Uuid;
 
 pub struct SqliteStorage {
@@ -73,6 +73,8 @@ impl SqliteStorage {
             .map_err(|e| AppError::Storage(format!("migration 0011 failed: {e}")))?;
         sqlx::raw_sql(GROUP_CURFEW_SQL).execute(&pool).await
             .map_err(|e| AppError::Storage(format!("migration 0012 failed: {e}")))?;
+        sqlx::raw_sql(TELEGRAM_GROUP_ACCESS_REQUESTS_SQL).execute(&pool).await
+            .map_err(|e| AppError::Storage(format!("migration 0013 failed: {e}")))?;
 
         // Safe additive column migrations for existing DBs
         let _ = sqlx::query("ALTER TABLE lotteries ADD COLUMN conditions_json TEXT NOT NULL DEFAULT '{}'")
@@ -413,6 +415,15 @@ impl StorageRepo for SqliteStorage {
         Ok(row.as_ref().map(row_to_user))
     }
 
+    async fn get_user_by_telegram_id(&self, telegram_id: i64) -> AppResult<Option<User>> {
+        let rows = sqlx::query("SELECT * FROM users WHERE telegram_id = ? ORDER BY created_at LIMIT 2")
+            .bind(telegram_id).fetch_all(&self.pool).await.map_err(map_err)?;
+        if rows.len() > 1 {
+            return Err(AppError::Conflict("Telegram account is linked to more than one user; ask a super admin to resolve the duplicate".into()));
+        }
+        Ok(rows.first().map(row_to_user))
+    }
+
     async fn list_users(&self) -> AppResult<Vec<User>> {
         let rows = sqlx::query("SELECT * FROM users ORDER BY created_at DESC")
             .fetch_all(&self.pool)
@@ -477,6 +488,48 @@ impl StorageRepo for SqliteStorage {
         sqlx::query("INSERT INTO audit_logs(id,user_id,username,action,target_type,target_id,detail,created_at) VALUES(?,?,?,?,?,?,?,?)")
             .bind(&audit.id).bind(&audit.user_id).bind(&audit.username).bind(&audit.action).bind(&audit.target_type).bind(&audit.target_id).bind(&audit.detail).bind(audit.created_at).execute(&mut *tx).await.map_err(map_err)?;
         tx.commit().await.map_err(map_err)
+    }
+
+    async fn list_telegram_group_access_requests(&self) -> AppResult<Vec<TelegramGroupAccessRequest>> {
+        let rows = sqlx::query("SELECT group_id,tg_chat_id,telegram_id,telegram_username,display_name,status,requested_at,reviewed_by,reviewed_at FROM telegram_group_access_requests WHERE status='pending' ORDER BY requested_at")
+            .fetch_all(&self.pool).await.map_err(map_err)?;
+        Ok(rows.iter().map(|r| TelegramGroupAccessRequest {
+            group_id: r.get("group_id"), tg_chat_id: r.get("tg_chat_id"), telegram_id: r.get("telegram_id"),
+            telegram_username: r.get("telegram_username"), display_name: r.get("display_name"), status: r.get("status"),
+            requested_at: r.get("requested_at"), reviewed_by: r.get("reviewed_by"), reviewed_at: r.get("reviewed_at"),
+        }).collect())
+    }
+
+    async fn upsert_telegram_group_access_request(&self, request: &TelegramGroupAccessRequest) -> AppResult<()> {
+        sqlx::query("INSERT INTO telegram_group_access_requests(group_id,tg_chat_id,telegram_id,telegram_username,display_name,status,requested_at,reviewed_by,reviewed_at) VALUES(?,?,?,?,?,'pending',?,NULL,NULL) ON CONFLICT(group_id,telegram_id) DO UPDATE SET tg_chat_id=excluded.tg_chat_id,telegram_username=excluded.telegram_username,display_name=excluded.display_name,status='pending',requested_at=excluded.requested_at,reviewed_by=NULL,reviewed_at=NULL")
+            .bind(&request.group_id).bind(request.tg_chat_id).bind(request.telegram_id).bind(&request.telegram_username).bind(&request.display_name).bind(request.requested_at)
+            .execute(&self.pool).await.map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn review_telegram_group_access_request(
+        &self, group_id: &str, telegram_id: i64, approved: bool, reviewer_id: &str,
+        reviewed_at: i64, grant: Option<&GroupAccessGrant>, audit: &AuditLog,
+    ) -> AppResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM telegram_group_access_requests WHERE group_id=? AND telegram_id=? AND status='pending'")
+            .bind(group_id).bind(telegram_id).fetch_one(&mut *tx).await.map_err(map_err)?;
+        if pending == 0 { return Ok(false); }
+        if approved {
+            let grant = grant.ok_or_else(|| AppError::BadRequest("Approval requires a group-scoped grant".into()))?;
+            if grant.group_id != group_id { return Err(AppError::BadRequest("Grant group does not match request".into())); }
+            sqlx::query("INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES(?,?,?,?) ON CONFLICT(group_id,user_id) DO NOTHING")
+                .bind(&grant.group_id).bind(&grant.user_id).bind(&grant.granted_by).bind(grant.created_at).execute(&mut *tx).await.map_err(map_err)?;
+        }
+        let status = if approved { "approved" } else { "rejected" };
+        let changed = sqlx::query("UPDATE telegram_group_access_requests SET status=?,reviewed_by=?,reviewed_at=? WHERE group_id=? AND telegram_id=? AND status='pending'")
+            .bind(status).bind(reviewer_id).bind(reviewed_at).bind(group_id).bind(telegram_id).execute(&mut *tx).await.map_err(map_err)?;
+        if changed.rows_affected() != 1 { return Ok(false); }
+        sqlx::query("INSERT INTO audit_logs(id,user_id,username,action,target_type,target_id,detail,created_at) VALUES(?,?,?,?,?,?,?,?)")
+            .bind(&audit.id).bind(&audit.user_id).bind(&audit.username).bind(&audit.action).bind(&audit.target_type).bind(&audit.target_id).bind(&audit.detail).bind(audit.created_at)
+            .execute(&mut *tx).await.map_err(map_err)?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(true)
     }
 
     async fn create_bot(&self, b: &BotRecord) -> AppResult<()> {
@@ -1277,7 +1330,7 @@ impl StorageRepo for SqliteStorage {
         if rec.is_makeup {
             let dates: Vec<String> = sqlx::query_scalar("SELECT checkin_date FROM checkin_records WHERE group_id = ? AND tg_user_id = ? ORDER BY checkin_date DESC LIMIT 365")
                 .bind(&rec.group_id).bind(rec.tg_user_id).fetch_all(&mut *tx).await.map_err(map_err)?;
-            member.checkin_streak = member.checkin_streak.max(teleops_core::engine::points::recompute_streak(&dates, today));
+            member.checkin_streak = member.checkin_streak.max(tagebot_core::engine::points::recompute_streak(&dates, today));
         } else {
             member.checkin_streak = normal_streak;
             member.last_checkin_date = today.to_string();
@@ -1988,7 +2041,7 @@ impl StorageRepo for SqliteStorage {
 
     async fn create_lottery(&self, l: &Lottery) -> AppResult<()> {
         let cond_json = serde_json::to_string(&l.conditions).unwrap_or_else(|_| "{}".into());
-        let command = teleops_core::engine::lottery::normalize_join_command(&l.conditions.join_command)?;
+        let command = tagebot_core::engine::lottery::normalize_join_command(&l.conditions.join_command)?;
         let result = sqlx::query(
             "INSERT INTO lotteries (id, bot_id, group_id, tg_chat_id, tg_message_id, title, description, prize, winner_count, cost_points, min_points, draw_type, draw_at, max_participants, conditions_json, status, created_by, created_at, drawn_at)
              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
@@ -2172,7 +2225,7 @@ impl StorageRepo for SqliteStorage {
     }
 
     async fn set_lottery_join_command(&self, id: &str, command: &str) -> AppResult<bool> {
-        let command = teleops_core::engine::lottery::normalize_join_command(command)?;
+        let command = tagebot_core::engine::lottery::normalize_join_command(command)?;
         Ok(sqlx::query("UPDATE lotteries SET conditions_json=json_set(conditions_json,'$.join_command',?) WHERE id=? AND status='active' AND (?='' OR NOT EXISTS (SELECT 1 FROM lotteries other WHERE other.group_id=lotteries.group_id AND other.id<>lotteries.id AND other.status='active' AND CASE WHEN substr(trim(COALESCE(json_extract(other.conditions_json,'$.join_command'),'')),1,1)='/' THEN lower(trim(json_extract(other.conditions_json,'$.join_command'))) ELSE trim(COALESCE(json_extract(other.conditions_json,'$.join_command'),'')) END=?))")
             .bind(&command).bind(id).bind(&command).bind(&command).execute(&self.pool).await.map_err(map_err)?.rows_affected()>0)
     }

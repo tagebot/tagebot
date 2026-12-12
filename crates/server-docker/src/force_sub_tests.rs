@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use axum::{extract::{Path, State}, Json};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
-use teleops_core::{api::{groups::{check_force_sub_target, update_group_settings, ForceSubCheckReq}, middleware::AuthUser},
+use tagebot_core::{api::{groups::{check_force_sub_target, update_group_settings, ForceSubCheckReq}, middleware::AuthUser},
     crypto::{encrypt_aes_gcm, JwtClaims}, engine::{lottery, pipeline}, error::{AppError, AppResult},
     models::*, state::AppState, telegram::Message, traits::{HttpClient, StorageRepo}};
 use uuid::Uuid;
@@ -39,7 +39,7 @@ impl HttpClient for FakeTelegram {
 struct Fixture { state: AppState, bot: BotRecord, group: GroupRecord, http: Arc<FakeTelegram>, path: std::path::PathBuf }
 impl Fixture {
     async fn new()->Self {
-        let path=std::env::temp_dir().join(format!("teleops-sub-{}.sqlite",Uuid::new_v4()));
+        let path=std::env::temp_dir().join(format!("tagebot-sub-{}.sqlite",Uuid::new_v4()));
         let storage=Arc::new(SqliteStorage::connect(&format!("sqlite://{}",path.display())).await.unwrap());
         let http=Arc::new(FakeTelegram::default());
         let bot=BotRecord{id:"bot".into(),owner_user_id:"owner".into(),name:"Test".into(),username:"TestBot".into(),tg_bot_id:555,
@@ -52,7 +52,7 @@ impl Fixture {
         let group=GroupRecord{id:"group".into(),bot_id:bot.id.clone(),tg_chat_id:-100100,title:"Group".into(),chat_type:"supergroup".into(),
             is_forum:false,is_active:true,settings,created_at:1,updated_at:1};
         storage.upsert_group(&group).await.unwrap();
-        storage.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+        storage.grant_group_access(&tagebot_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
         storage.atomic_adjust_points(&PointsLedger{id:"seed".into(),group_id:group.id.clone(),tg_user_id:42,delta:10,balance_after:0,
             source:"test".into(),remark:String::new(),created_at:1}).await.unwrap();
         http.role(-100100,42,"member",None);

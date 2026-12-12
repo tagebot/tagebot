@@ -1,9 +1,9 @@
 //! PostgreSQL implementation of the storage repository.
 use async_trait::async_trait;
 use sqlx::{postgres::PgPoolOptions, Column, PgPool, Row};
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::*;
-use teleops_core::traits::StorageRepo;
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::*;
+use tagebot_core::traits::StorageRepo;
 use uuid::Uuid;
 
 pub struct PostgresStorage {
@@ -285,6 +285,15 @@ impl StorageRepo for PostgresStorage {
         Ok(row.as_ref().map(row_to_user))
     }
 
+    async fn get_user_by_telegram_id(&self, telegram_id: i64) -> AppResult<Option<User>> {
+        let rows = sqlx::query("SELECT * FROM users WHERE telegram_id = $1 ORDER BY created_at LIMIT 2")
+            .bind(telegram_id).fetch_all(&self.pool).await.map_err(map_err)?;
+        if rows.len() > 1 {
+            return Err(AppError::Conflict("Telegram account is linked to more than one user; ask a super admin to resolve the duplicate".into()));
+        }
+        Ok(rows.first().map(row_to_user))
+    }
+
     async fn list_users(&self) -> AppResult<Vec<User>> {
         let rows = sqlx::query("SELECT * FROM users ORDER BY created_at DESC")
             .fetch_all(&self.pool)
@@ -351,6 +360,48 @@ impl StorageRepo for PostgresStorage {
         sqlx::query("INSERT INTO audit_logs(id,user_id,username,action,target_type,target_id,detail,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(&audit.id).bind(&audit.user_id).bind(&audit.username).bind(&audit.action).bind(&audit.target_type).bind(&audit.target_id).bind(&audit.detail).bind(audit.created_at).execute(&mut *tx).await.map_err(map_err)?;
         tx.commit().await.map_err(map_err)
+    }
+
+    async fn list_telegram_group_access_requests(&self) -> AppResult<Vec<TelegramGroupAccessRequest>> {
+        let rows = sqlx::query("SELECT group_id,tg_chat_id,telegram_id,telegram_username,display_name,status,requested_at,reviewed_by,reviewed_at FROM telegram_group_access_requests WHERE status='pending' ORDER BY requested_at")
+            .fetch_all(&self.pool).await.map_err(map_err)?;
+        Ok(rows.iter().map(|r| TelegramGroupAccessRequest {
+            group_id: r.get("group_id"), tg_chat_id: r.get("tg_chat_id"), telegram_id: r.get("telegram_id"),
+            telegram_username: r.get("telegram_username"), display_name: r.get("display_name"), status: r.get("status"),
+            requested_at: r.get("requested_at"), reviewed_by: r.get("reviewed_by"), reviewed_at: r.get("reviewed_at"),
+        }).collect())
+    }
+
+    async fn upsert_telegram_group_access_request(&self, request: &TelegramGroupAccessRequest) -> AppResult<()> {
+        sqlx::query("INSERT INTO telegram_group_access_requests(group_id,tg_chat_id,telegram_id,telegram_username,display_name,status,requested_at,reviewed_by,reviewed_at) VALUES($1,$2,$3,$4,$5,'pending',$6,NULL,NULL) ON CONFLICT(group_id,telegram_id) DO UPDATE SET tg_chat_id=excluded.tg_chat_id,telegram_username=excluded.telegram_username,display_name=excluded.display_name,status='pending',requested_at=excluded.requested_at,reviewed_by=NULL,reviewed_at=NULL")
+            .bind(&request.group_id).bind(request.tg_chat_id).bind(request.telegram_id).bind(&request.telegram_username).bind(&request.display_name).bind(request.requested_at)
+            .execute(&self.pool).await.map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn review_telegram_group_access_request(
+        &self, group_id: &str, telegram_id: i64, approved: bool, reviewer_id: &str,
+        reviewed_at: i64, grant: Option<&GroupAccessGrant>, audit: &AuditLog,
+    ) -> AppResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        let pending = sqlx::query("SELECT group_id FROM telegram_group_access_requests WHERE group_id=$1 AND telegram_id=$2 AND status='pending' FOR UPDATE")
+            .bind(group_id).bind(telegram_id).fetch_optional(&mut *tx).await.map_err(map_err)?;
+        if pending.is_none() { return Ok(false); }
+        if approved {
+            let grant = grant.ok_or_else(|| AppError::BadRequest("Approval requires a group-scoped grant".into()))?;
+            if grant.group_id != group_id { return Err(AppError::BadRequest("Grant group does not match request".into())); }
+            sqlx::query("INSERT INTO group_access_grants(group_id,user_id,granted_by,created_at) VALUES($1,$2,$3,$4) ON CONFLICT(group_id,user_id) DO NOTHING")
+                .bind(&grant.group_id).bind(&grant.user_id).bind(&grant.granted_by).bind(grant.created_at).execute(&mut *tx).await.map_err(map_err)?;
+        }
+        let status = if approved { "approved" } else { "rejected" };
+        let changed = sqlx::query("UPDATE telegram_group_access_requests SET status=$1,reviewed_by=$2,reviewed_at=$3 WHERE group_id=$4 AND telegram_id=$5 AND status='pending'")
+            .bind(status).bind(reviewer_id).bind(reviewed_at).bind(group_id).bind(telegram_id).execute(&mut *tx).await.map_err(map_err)?;
+        if changed.rows_affected() != 1 { return Ok(false); }
+        sqlx::query("INSERT INTO audit_logs(id,user_id,username,action,target_type,target_id,detail,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(&audit.id).bind(&audit.user_id).bind(&audit.username).bind(&audit.action).bind(&audit.target_type).bind(&audit.target_id).bind(&audit.detail).bind(audit.created_at)
+            .execute(&mut *tx).await.map_err(map_err)?;
+        tx.commit().await.map_err(map_err)?;
+        Ok(true)
     }
 
     async fn create_bot(&self, b: &BotRecord) -> AppResult<()> {
@@ -1267,7 +1318,7 @@ impl StorageRepo for PostgresStorage {
             member.checkin_streak =
                 member
                     .checkin_streak
-                    .max(teleops_core::engine::points::recompute_streak(
+                    .max(tagebot_core::engine::points::recompute_streak(
                         &dates, today,
                     ));
         } else {
@@ -2123,7 +2174,7 @@ impl StorageRepo for PostgresStorage {
 
     async fn create_lottery(&self, l: &Lottery) -> AppResult<()> {
         let cond_json = serde_json::to_string(&l.conditions).unwrap_or_else(|_| "{}".into());
-        let command = teleops_core::engine::lottery::normalize_join_command(&l.conditions.join_command)?;
+        let command = tagebot_core::engine::lottery::normalize_join_command(&l.conditions.join_command)?;
         let mut tx = self.pool.begin().await.map_err(map_err)?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
             .bind(format!("teleops-lottery-command:{}", l.group_id)).execute(&mut *tx).await.map_err(map_err)?;
@@ -2315,7 +2366,7 @@ impl StorageRepo for PostgresStorage {
     }
 
     async fn set_lottery_join_command(&self, id: &str, command: &str) -> AppResult<bool> {
-        let command = teleops_core::engine::lottery::normalize_join_command(command)?;
+        let command = tagebot_core::engine::lottery::normalize_join_command(command)?;
         let mut tx = self.pool.begin().await.map_err(map_err)?;
         let group_id: Option<String> = sqlx::query_scalar("SELECT group_id FROM lotteries WHERE id=$1")
             .bind(id).fetch_optional(&mut *tx).await.map_err(map_err)?;

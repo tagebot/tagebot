@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use axum::{extract::{Path, State}, Json};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}};
-use teleops_core::{api::{members::sync_level_tag, middleware::AuthUser},
+use tagebot_core::{api::{members::sync_level_tag, middleware::AuthUser},
     crypto::{encrypt_aes_gcm, JwtClaims}, engine::{levels, scheduler},
     error::{AppError, AppResult}, models::{BotRecord, GroupRecord, GroupSettings},
     state::AppState, traits::{HttpClient, StorageRepo}};
@@ -51,7 +51,7 @@ impl HttpClient for FakeTelegram {
 struct Fixture { state: AppState, http: Arc<FakeTelegram>, bot: BotRecord, group: GroupRecord, db: sqlx::SqlitePool, path: PathBuf }
 impl Fixture {
     async fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("teleops-level-tags-{}.db", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("tagebot-level-tags-{}.db", Uuid::new_v4()));
         let url = format!("sqlite://{}", path.display());
         let storage = Arc::new(SqliteStorage::connect(&url).await.unwrap());
         let db = sqlx::SqlitePool::connect(&url).await.unwrap();
@@ -109,8 +109,8 @@ async fn level_tags_use_current_balance_downgrade_and_avoid_redundant_writes() {
 
 #[tokio::test]
 async fn telegram_member_tag_prefers_assigned_custom_tag_and_restores_level_when_removed() {
-    use teleops_core::api::members::{set_member_custom_tags,SetMemberTagsReq};
-    use teleops_core::models::CustomUserTag;
+    use tagebot_core::api::members::{set_member_custom_tags,SetMemberTagsReq};
+    use tagebot_core::models::CustomUserTag;
     let mut f=Fixture::new().await;
     let group_id=format!("tag-test-{}",Uuid::new_v4());
     sqlx::query("UPDATE group_members SET group_id=? WHERE group_id='group'").bind(&group_id).execute(&f.db).await.unwrap();
@@ -119,7 +119,7 @@ async fn telegram_member_tag_prefers_assigned_custom_tag_and_restores_level_when
     f.group.settings.custom_user_tags=vec![CustomUserTag{id:"dealer".into(),label:"车商认证".into()},CustomUserTag{id:"verified".into(),label:"认证用户".into()}];
     f.state.storage.update_group_settings(&f.group.id,&f.group.settings).await.unwrap();
     // The configured order is stable even when assignments arrive in a different order.
-    f.state.storage.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group_id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    f.state.storage.grant_group_access(&tagebot_core::models::GroupAccessGrant{group_id:group_id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let auth=AuthUser(JwtClaims{sub:"owner".into(),username:"owner".into(),role:"tenant_admin".into(),exp:i64::MAX,iat:1,account_version:Some(1)});
     let Json(saved)=set_member_custom_tags(State(f.state.clone()),auth,Path((group_id.clone(),3)),Json(SetMemberTagsReq{tag_ids:vec!["verified".into(),"dealer".into()]})).await.unwrap();
     assert!(saved["warning"].is_null());
@@ -182,7 +182,7 @@ async fn manual_tag_api_checks_group_owner_before_calling_telegram() {
     let mut auth=AuthUser(JwtClaims {sub:"other".into(),username:"other".into(),role:"tenant_admin".into(),exp:i64::MAX,iat:1,account_version:Some(1)});
     assert!(matches!(sync_level_tag(State(f.state.clone()),auth.clone(),Path(("group".into(),3))).await,Err(AppError::Forbidden(_))));
     assert!(f.http.calls.lock().unwrap().is_empty());
-    f.state.storage.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:"group".into(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    f.state.storage.grant_group_access(&tagebot_core::models::GroupAccessGrant{group_id:"group".into(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     auth.0.sub="owner".into();
     let Json(result)=sync_level_tag(State(f.state.clone()),auth,Path(("group".into(),3))).await.unwrap();
     assert_eq!(result["ok"],true);

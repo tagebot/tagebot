@@ -4,15 +4,15 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::sync::Arc;
-use teleops_core::crypto::encrypt_aes_gcm;
-use teleops_core::engine::admin_group::handle_admin_points;
-use teleops_core::engine::process_update;
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::{BotRecord, GroupRecord, GroupSettings};
-use teleops_core::state::AppState;
-use teleops_core::telegram::Update;
-use teleops_core::telegram::{Message, TelegramClient, User};
-use teleops_core::traits::{HttpClient, StorageRepo};
+use tagebot_core::crypto::encrypt_aes_gcm;
+use tagebot_core::engine::admin_group::handle_admin_points;
+use tagebot_core::engine::process_update;
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::{BotRecord, GroupRecord, GroupSettings};
+use tagebot_core::state::AppState;
+use tagebot_core::telegram::Update;
+use tagebot_core::telegram::{Message, TelegramClient, User};
+use tagebot_core::traits::{HttpClient, StorageRepo};
 use uuid::Uuid;
 
 struct FakeTelegram;
@@ -20,9 +20,9 @@ struct FakeTelegram;
 #[tokio::test]
 async fn webhook_retries_failed_group_lifecycle_before_acknowledging() {
     use axum::{extract::{Path, State}, http::{HeaderMap, StatusCode}, response::IntoResponse, Json};
-    use teleops_core::api::webhook::telegram_webhook;
+    use tagebot_core::api::webhook::telegram_webhook;
 
-    let path = std::env::temp_dir().join(format!("teleops-webhook-retry-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-webhook-retry-{}.sqlite", Uuid::new_v4()));
     let url = format!("sqlite://{}", path.display());
     let storage = Arc::new(SqliteStorage::connect(&url).await.unwrap());
     let db = SqlitePoolOptions::new().max_connections(1)
@@ -63,7 +63,7 @@ async fn webhook_retries_failed_group_lifecycle_before_acknowledging() {
 
 #[tokio::test]
 async fn bot_membership_updates_create_suspend_and_restore_group_without_losing_settings() {
-    let path = std::env::temp_dir().join(format!("teleops-group-lifecycle-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-group-lifecycle-{}.sqlite", Uuid::new_v4()));
     let storage = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
     let secret = "test-only-application-key";
     let state = AppState { storage: storage.clone(), http: Arc::new(FakeTelegram), app_secret: secret.into(), public_url: String::new() };
@@ -174,7 +174,7 @@ fn message(id: i64, sender_id: i64, target_id: Option<i64>) -> Message {
 
 #[tokio::test]
 async fn group_points_require_real_membership_and_replayed_message_cannot_double_apply() {
-    let path = std::env::temp_dir().join(format!("teleops-admin-group-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-admin-group-{}.sqlite", Uuid::new_v4()));
     let storage = Arc::new(
         SqliteStorage::connect(&format!("sqlite://{}", path.display()))
             .await
@@ -342,7 +342,7 @@ async fn group_points_require_real_membership_and_replayed_message_cannot_double
 #[tokio::test]
 async fn dispatch_only_executes_commands_addressed_to_this_bot_and_preserves_admin_reports() {
     let path =
-        std::env::temp_dir().join(format!("teleops-admin-dispatch-{}.sqlite", Uuid::new_v4()));
+        std::env::temp_dir().join(format!("tagebot-admin-dispatch-{}.sqlite", Uuid::new_v4()));
     let storage = Arc::new(
         SqliteStorage::connect(&format!("sqlite://{}", path.display()))
             .await

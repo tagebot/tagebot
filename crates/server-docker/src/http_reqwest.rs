@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::time::Duration;
 use std::net::IpAddr;
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::traits::HttpClient;
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::traits::HttpClient;
 
 pub struct ReqwestHttpClient {
     client: reqwest::Client,

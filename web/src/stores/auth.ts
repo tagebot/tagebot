@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { apiFetch } from '../api/client'
+import { readMigratingStorageItem, removeMigratingStorageItem, writeMigratingStorageItem } from '../utils/storage'
 
 export interface UserInfo {
   id: string
@@ -7,11 +8,12 @@ export interface UserInfo {
   role: 'super_admin' | 'tenant_admin' | 'group_mod'
   totp_enabled: boolean
   is_active: boolean
+  telegram_id?: number | null
 }
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({
-    token: localStorage.getItem('teleops_token') || '',
+    token: readMigratingStorageItem('tagebot_token', 'teleops_token') || '',
     user: null as UserInfo | null,
   }),
   getters: {
@@ -22,12 +24,12 @@ export const useAuthStore = defineStore('auth', {
     setSession(token: string, user: UserInfo) {
       this.token = token
       this.user = user
-      localStorage.setItem('teleops_token', token)
+      writeMigratingStorageItem('tagebot_token', token, 'teleops_token')
     },
     logout() {
       this.token = ''
       this.user = null
-      localStorage.removeItem('teleops_token')
+      removeMigratingStorageItem('tagebot_token', 'teleops_token')
     },
     async fetchMe() {
       if (!this.token) return

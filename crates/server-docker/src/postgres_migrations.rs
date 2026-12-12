@@ -1,5 +1,5 @@
 use sqlx::PgPool;
-use teleops_core::error::{AppError, AppResult};
+use tagebot_core::error::{AppError, AppResult};
 
 // SQLx records applied versions and checksums and serializes migrations with a
 // PostgreSQL advisory lock. This directory is intentionally independent of

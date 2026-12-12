@@ -1,9 +1,9 @@
 //! Atomic PostgreSQL checkout. Telegram delivery is deliberately outside this transaction.
 
 use sqlx::{postgres::PgRow, Row, PgPool};
-use teleops_core::crypto::random_hex_token;
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::{MallRedeemOutcome, MallRedemption};
+use tagebot_core::crypto::random_hex_token;
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::{MallRedeemOutcome, MallRedemption};
 use uuid::Uuid;
 
 fn storage_error(error: sqlx::Error) -> AppError {

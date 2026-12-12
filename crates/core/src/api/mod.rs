@@ -18,7 +18,9 @@ use serde_json::json;
 
 /// The image embeds its CI build version; local builds use the first version.
 pub fn application_version() -> &'static str {
-    option_env!("TELEOPS_BUILD_VERSION").unwrap_or("0.1.1")
+    option_env!("TAGEBOT_BUILD_VERSION")
+        .or(option_env!("TELEOPS_BUILD_VERSION"))
+        .unwrap_or("0.1.1")
 }
 
 pub fn build_api_router(state: AppState) -> Router {
@@ -26,7 +28,13 @@ pub fn build_api_router(state: AppState) -> Router {
         // Health check
         .route(
             "/api/health",
-            get(|| async { Json(json!({ "ok": true, "service": "teleops", "version": application_version() })) }),
+            get(|| async {
+                Json(json!({
+                    "ok": true,
+                    "service": "tagebot",
+                    "version": application_version()
+                }))
+            }),
         )
         // Telegram Webhook
         .route("/api/webhook/:bot_id", post(webhook::telegram_webhook))
@@ -34,6 +42,9 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/auth/setup-status", get(auth::setup_status))
         .route("/api/auth/setup", post(auth::setup_admin))
         .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/telegram/config", get(auth::telegram_login_config))
+        .route("/api/auth/telegram", post(auth::telegram_login))
+        .route("/api/auth/telegram/link", post(auth::link_telegram))
         .route("/api/auth/me", get(auth::me))
         .route("/api/auth/2fa/setup", post(auth::setup_2fa))
         .route("/api/auth/2fa/enable", post(auth::enable_2fa))
@@ -161,6 +172,8 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         .route("/api/users/:id/group-grants", get(users::list_group_grants))
         .route("/api/users/:id/group-grants/:group_id", put(users::grant_group).delete(users::revoke_group))
+        .route("/api/users/telegram-group-requests", get(users::list_telegram_group_access_requests))
+        .route("/api/users/telegram-group-requests/:group_id/:telegram_id", put(users::review_telegram_group_access_request))
         .route("/api/audit-logs", get(users::list_audit_logs))
         .with_state(state)
 }

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use axum::{extract::{Path, State}, Json};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use teleops_core::{
+use tagebot_core::{
     api::{bot_group_sync::{sync_group, SyncGroupReq}, groups::{get_channel, remove_group, update_channel_title, ChannelTextReq, list_groups, ListGroupsQuery},
         lotteries::{create_lottery, preview_lottery, CreateLotteryReq, PreviewLotteryReq}, middleware::AuthUser,
         users::{grant_group, list_group_grants, revoke_group}},
@@ -166,22 +166,22 @@ async fn curfew_restores_send_permissions_without_overwriting_other_changes_and_
     group.settings.curfew.commands_enabled=true;
     let http=Arc::new(CurfewTelegram{permissions:Mutex::new(json!({"can_send_messages":true,"can_send_photos":false,"can_send_videos":true,"can_invite_users":true}))});
     state.http=http.clone();
-    assert!(teleops_core::engine::curfew::reconcile(&state,&group,Some(true)).await.unwrap());
+    assert!(tagebot_core::engine::curfew::reconcile(&state,&group,Some(true)).await.unwrap());
     assert_eq!(http.permissions.lock().unwrap()["can_send_messages"],false);
     let mut other_bot=bot.clone();other_bot.id="other-bot".into();other_bot.tg_bot_id+=1;repo.create_bot(&other_bot).await.unwrap();
     let mut other=group.clone();other.id="other-group".into();other.bot_id=other_bot.id.clone();repo.upsert_group(&other).await.unwrap();
-    assert!(matches!(teleops_core::engine::curfew::reconcile(&state,&other,Some(false)).await,Err(AppError::Conflict(_))));
+    assert!(matches!(tagebot_core::engine::curfew::reconcile(&state,&other,Some(false)).await,Err(AppError::Conflict(_))));
     http.permissions.lock().unwrap()["can_invite_users"]=json!(false);
-    assert!(!teleops_core::engine::curfew::reconcile(&state,&group,Some(false)).await.unwrap());
+    assert!(!tagebot_core::engine::curfew::reconcile(&state,&group,Some(false)).await.unwrap());
     let permissions=http.permissions.lock().unwrap().clone();
     assert_eq!(permissions["can_send_messages"],true);assert_eq!(permissions["can_send_photos"],false);assert_eq!(permissions["can_send_videos"],true);assert_eq!(permissions["can_invite_users"],false);
-    assert!(teleops_core::engine::curfew::reconcile(&state,&group,Some(true)).await.unwrap());
+    assert!(tagebot_core::engine::curfew::reconcile(&state,&group,Some(true)).await.unwrap());
     http.permissions.lock().unwrap()["can_send_photos"]=json!(true);
-    assert!(matches!(teleops_core::engine::curfew::reconcile(&state,&group,Some(false)).await,Err(AppError::Conflict(_))));
+    assert!(matches!(tagebot_core::engine::curfew::reconcile(&state,&group,Some(false)).await,Err(AppError::Conflict(_))));
     assert_eq!(http.permissions.lock().unwrap()["can_send_photos"],true);
     assert_eq!(repo.get_curfew_state(group.tg_chat_id).await.unwrap().unwrap().phase,"on");
     http.permissions.lock().unwrap()["can_send_photos"]=json!(false);
-    assert!(!teleops_core::engine::curfew::reconcile(&state,&group,Some(false)).await.unwrap());
+    assert!(!tagebot_core::engine::curfew::reconcile(&state,&group,Some(false)).await.unwrap());
     drop(state);drop(repo);let _=std::fs::remove_file(path);
 }
 #[async_trait]
@@ -211,7 +211,7 @@ impl HttpClient for FakeTelegram {
 
 #[tokio::test]
 async fn ai_settings_are_isolated_redacted_and_only_explicit_mentions_trigger_the_provider() {
-    use teleops_core::api::groups::{set_ai_settings,get_ai_settings,get_group,update_group_settings,AiSettingsReq};
+    use tagebot_core::api::groups::{set_ai_settings,get_ai_settings,get_group,update_group_settings,AiSettingsReq};
     let (state,repo,http,bot,group,path)=fixture().await;
     let make_settings=|endpoint:&str,key:Option<&str>| -> AiSettingsReq {serde_json::from_value(json!({
         "enabled":true,"endpoint":endpoint,"model":"test-model","system_prompt":"只回答汽车问题","api_key":key,"cooldown_seconds":1
@@ -219,7 +219,7 @@ async fn ai_settings_are_isolated_redacted_and_only_explicit_mentions_trigger_th
     let _=set_ai_settings(State(state.clone()),auth("owner"),Path(group.id.clone()),Json(make_settings("https://ai.example/v1/chat/completions",Some("very-secret")))).await.unwrap();
     let stored=repo.get_group(&group.id).await.unwrap().unwrap();
     assert!(!stored.settings.ai_reply.api_key_encrypted.contains("very-secret"));
-    assert_eq!(teleops_core::crypto::decrypt_aes_gcm("secret",&stored.settings.ai_reply.api_key_encrypted).unwrap(),"very-secret");
+    assert_eq!(tagebot_core::crypto::decrypt_aes_gcm("secret",&stored.settings.ai_reply.api_key_encrypted).unwrap(),"very-secret");
     let public=get_ai_settings(State(state.clone()),auth("owner"),Path(group.id.clone())).await.unwrap().0;
     assert_eq!(public["settings"]["has_api_key"],true);
     assert!(!public.to_string().contains("very-secret"));
@@ -254,7 +254,7 @@ async fn ai_settings_are_isolated_redacted_and_only_explicit_mentions_trigger_th
 async fn ai_replies_to_its_own_messages_for_members_and_anonymous_admins() {
     let (state,repo,http,bot,mut group,path)=fixture().await;
     group.id=format!("ai-replies-{}",Uuid::new_v4());group.tg_chat_id=-100999884;
-    group.settings.ai_reply=teleops_core::models::AiReplyConfig{enabled:true,endpoint:"https://ai.example/chat".into(),model:"test".into(),
+    group.settings.ai_reply=tagebot_core::models::AiReplyConfig{enabled:true,endpoint:"https://ai.example/chat".into(),model:"test".into(),
         system_prompt:"只回答汽车问题".into(),api_key_encrypted:encrypt_aes_gcm("secret","token").unwrap(),cooldown_seconds:60};
     repo.upsert_group(&group).await.unwrap();
     let make=|id:i64,user:i64,sender_chat:Option<i64>,target:i64,username:&str,text:&str| -> Update {
@@ -284,9 +284,9 @@ async fn ai_replies_to_its_own_messages_for_members_and_anonymous_admins() {
 
 #[tokio::test]
 async fn ai_connection_test_reports_when_group_feature_is_disabled() {
-    use teleops_core::api::groups::{test_ai_settings,AiTestReq};
+    use tagebot_core::api::groups::{test_ai_settings,AiTestReq};
     let (state,repo,_http,_bot,mut group,path)=fixture().await;
-    group.settings.ai_reply=teleops_core::models::AiReplyConfig{enabled:false,endpoint:"https://ai.example/chat".into(),model:"test".into(),
+    group.settings.ai_reply=tagebot_core::models::AiReplyConfig{enabled:false,endpoint:"https://ai.example/chat".into(),model:"test".into(),
         system_prompt:"test".into(),api_key_encrypted:encrypt_aes_gcm("secret","token").unwrap(),cooldown_seconds:10};
     repo.update_group_settings(&group.id,&group.settings).await.unwrap();
     let result=test_ai_settings(State(state.clone()),auth("owner"),Path(group.id.clone()),Json(AiTestReq{question:"测试".into()})).await.unwrap().0;
@@ -298,7 +298,7 @@ async fn ai_connection_test_reports_when_group_feature_is_disabled() {
 async fn ai_retries_without_reply_when_question_was_deleted() {
     let (mut state,repo,_http,bot,mut group,path)=fixture().await;
     group.id=format!("ai-missing-{}",Uuid::new_v4());group.tg_chat_id=-100999885;
-    group.settings.ai_reply=teleops_core::models::AiReplyConfig{enabled:true,endpoint:"https://ai.example/chat".into(),model:"test".into(),
+    group.settings.ai_reply=tagebot_core::models::AiReplyConfig{enabled:true,endpoint:"https://ai.example/chat".into(),model:"test".into(),
         system_prompt:"test".into(),api_key_encrypted:encrypt_aes_gcm("secret","token").unwrap(),cooldown_seconds:10};
     repo.upsert_group(&group).await.unwrap();
     let http=Arc::new(AiMissingReplyTelegram::default());state.http=http.clone();
@@ -333,7 +333,7 @@ async fn group_command_cleanup_waits_30_seconds_and_does_not_delete_other_bots_c
     assert!(jobs.iter().all(|job|job.run_at-job.created_at==30));
     assert!(!http.calls.lock().unwrap().iter().any(|(method,_)|method=="deleteMessage"));
     for job in &jobs {repo.retry_job(&job.id,chrono::Utc::now().timestamp()-1,"test").await.unwrap();}
-    teleops_core::engine::scheduler::run_due_jobs(&state).await.unwrap();
+    tagebot_core::engine::scheduler::run_due_jobs(&state).await.unwrap();
     let calls=http.calls.lock().unwrap().clone();
     let deleted:Vec<_>=calls.iter().filter(|(method,_)|method=="deleteMessage").map(|(_,body)|body["message_id"].as_i64().unwrap()).collect();
     assert_eq!(deleted.len(),2);
@@ -363,7 +363,7 @@ fn auth(id: &str) -> AuthUser {
 }
 
 async fn fixture() -> (AppState, Arc<SqliteStorage>, Arc<FakeTelegram>, BotRecord, GroupRecord, std::path::PathBuf) {
-    let path = std::env::temp_dir().join(format!("teleops-requested-{}.db", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-requested-{}.db", Uuid::new_v4()));
     let repo = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
     let http = Arc::new(FakeTelegram::default());
     let bot = BotRecord{id:"bot".into(),owner_user_id:"owner".into(),name:"Bot".into(),username:"TestBot".into(),tg_bot_id:900,
@@ -373,7 +373,7 @@ async fn fixture() -> (AppState, Arc<SqliteStorage>, Arc<FakeTelegram>, BotRecor
     let group = GroupRecord{id:"group".into(),bot_id:"bot".into(),tg_chat_id:-100,title:"Group".into(),chat_type:"supergroup".into(),
         is_forum:false,is_active:true,settings:GroupSettings::default(),created_at:1,updated_at:1};
     repo.upsert_group(&group).await.unwrap();
-    repo.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    repo.grant_group_access(&tagebot_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let state = AppState{storage:repo.clone(),http:http.clone(),app_secret:"secret".into(),public_url:String::new()};
     (state, repo, http, bot, group, path)
 }
@@ -381,7 +381,7 @@ async fn fixture() -> (AppState, Arc<SqliteStorage>, Arc<FakeTelegram>, BotRecor
 #[tokio::test]
 async fn administrator_queries_replied_members_points_with_private_feedback() {
     let (state,repo,http,bot,group,path)=fixture().await;
-    repo.atomic_adjust_points(&teleops_core::models::PointsLedger{id:"seed-query".into(),group_id:group.id.clone(),tg_user_id:2,delta:77,balance_after:77,source:"test".into(),remark:String::new(),created_at:1}).await.unwrap();
+    repo.atomic_adjust_points(&tagebot_core::models::PointsLedger{id:"seed-query".into(),group_id:group.id.clone(),tg_user_id:2,delta:77,balance_after:77,source:"test".into(),remark:String::new(),created_at:1}).await.unwrap();
     let update:Update=serde_json::from_value(json!({"update_id":25,"message":{"message_id":25,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":1,"first_name":"Admin"},"text":"查积分","reply_to_message":{"message_id":8,"date":1,"chat":{"id":-100,"type":"supergroup"},"from":{"id":2,"first_name":"Member"}}}})).unwrap();
     process_update(&state,&bot,update).await.unwrap();
     let calls=http.calls.lock().unwrap();
@@ -424,7 +424,7 @@ async fn anonymous_points_feedback_is_scheduled_for_deletion_after_thirty_second
     assert_eq!(feedback.run_at-feedback.created_at,30);
     assert!(!http.calls.lock().unwrap().iter().any(|(method,_)|method=="deleteMessage"));
     repo.retry_job(&feedback.id,chrono::Utc::now().timestamp()-1,"test").await.unwrap();
-    teleops_core::engine::scheduler::run_due_jobs(&state).await.unwrap();
+    tagebot_core::engine::scheduler::run_due_jobs(&state).await.unwrap();
     assert!(http.calls.lock().unwrap().iter().any(|(method,body)|method=="deleteMessage" && body["chat_id"]==-100 && body["message_id"]==123));
     drop(state);drop(repo);let _=std::fs::remove_file(path);
 }
@@ -544,13 +544,13 @@ async fn preview_only_reaches_group_admin_and_never_creates_or_enrolls() {
 
 #[tokio::test]
 async fn lottery_publication_uses_selected_group_and_rejects_mismatched_targets() {
-    use teleops_core::engine::lottery::publish_lottery_to_group;
+    use tagebot_core::engine::lottery::publish_lottery_to_group;
     let (state, repo, http, bot, mut group, path) = fixture().await;
     // The command lock is process-wide; independent SQLite fixtures need
     // different group IDs when cargo runs tests concurrently.
     group.id=format!("publication-{}",Uuid::new_v4()); group.tg_chat_id=-101;
     repo.upsert_group(&group).await.unwrap();
-    repo.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    repo.grant_group_access(&tagebot_core::models::GroupAccessGrant{group_id:group.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     let mut other = group.clone();
     other.id = "other".into(); other.title = "Other".into(); other.tg_chat_id = -200;
     repo.upsert_group(&other).await.unwrap();
@@ -574,7 +574,7 @@ async fn lottery_publication_uses_selected_group_and_rejects_mismatched_targets(
 
 #[tokio::test]
 async fn group_grant_management_requires_super_admin_and_is_scoped() {
-    use teleops_core::models::User;
+    use tagebot_core::models::User;
     let (state, repo, _http, _bot, group, path) = fixture().await;
     let user = User { id:"operator".into(), username:"operator".into(), password_hash:"hash".into(), role:"group_mod".into(), totp_secret:None, totp_enabled:false, telegram_id:None, is_active:true, created_at:1, updated_at:1 };
     repo.create_user(&user).await.unwrap();
@@ -600,7 +600,7 @@ async fn group_grant_management_requires_super_admin_and_is_scoped() {
 
 #[tokio::test]
 async fn shared_bot_exposes_only_granted_groups_and_revocation_takes_effect() {
-    use teleops_core::api::{bots::{create_bot, list_bots, CreateBotReq}, middleware::ensure_group_access, users::dashboard_stats};
+    use tagebot_core::api::{bots::{create_bot, list_bots, CreateBotReq}, middleware::ensure_group_access, users::dashboard_stats};
     use axum::extract::Query;
     let (state, repo, _http, _bot, group, path) = fixture().await;
     let mut other = group.clone(); other.id="other-group".into(); other.tg_chat_id=-200; other.title="Other".into();
@@ -627,8 +627,8 @@ async fn shared_bot_exposes_only_granted_groups_and_revocation_takes_effect() {
 
 #[tokio::test]
 async fn same_telegram_group_can_use_multiple_bots_with_separate_permissions_and_points() {
-    use teleops_core::models::{GroupAccessGrant, PointsLedger};
-    use teleops_core::api::middleware::ensure_group_access;
+    use tagebot_core::models::{GroupAccessGrant, PointsLedger};
+    use tagebot_core::api::middleware::ensure_group_access;
     let (state, repo, _http, bot, group, path) = fixture().await;
     let mut second = bot.clone(); second.id = "second-bot".into(); second.tg_bot_id = 901; second.username = "SecondBot".into();
     repo.create_bot(&second).await.unwrap();
@@ -656,8 +656,8 @@ async fn same_telegram_group_can_use_multiple_bots_with_separate_permissions_and
 
 #[tokio::test]
 async fn lottery_list_is_bound_to_internal_group_and_bot_for_admins_and_operators() {
-    use teleops_core::api::lotteries::{list_lotteries, LotteryQuery};
-    use teleops_core::models::{GroupAccessGrant, Lottery};
+    use tagebot_core::api::lotteries::{list_lotteries, LotteryQuery};
+    use tagebot_core::models::{GroupAccessGrant, Lottery};
     use axum::extract::Query;
     let (state, repo, _http, bot, mut group, path) = fixture().await;
     group.id=format!("lottery-scope-{}",Uuid::new_v4()); group.tg_chat_id=-101;
@@ -688,8 +688,8 @@ async fn lottery_list_is_bound_to_internal_group_and_bot_for_admins_and_operator
 
 #[tokio::test]
 async fn redemption_cannot_be_redeemed_from_a_different_selected_group() {
-    use teleops_core::api::mall::{use_redemption_code, UseCodeReq};
-    use teleops_core::models::{GroupAccessGrant, MallRedemption};
+    use tagebot_core::api::mall::{use_redemption_code, UseCodeReq};
+    use tagebot_core::models::{GroupAccessGrant, MallRedemption};
     let (state, repo, _http, _bot, group, path) = fixture().await;
     let mut other=group.clone();other.id="group-b".into();other.tg_chat_id=-200;repo.upsert_group(&other).await.unwrap();
     repo.grant_group_access(&GroupAccessGrant{group_id:other.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
@@ -708,7 +708,7 @@ async fn channels_can_be_managed_removed_and_explicitly_restored_without_erasing
     let (state, repo, http, _bot, group, path) = fixture().await;
     let mut channel = group.clone(); channel.id="channel".into(); channel.tg_chat_id=-200; channel.chat_type="channel".into();
     repo.upsert_group(&channel).await.unwrap();
-    repo.grant_group_access(&teleops_core::models::GroupAccessGrant{group_id:channel.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
+    repo.grant_group_access(&tagebot_core::models::GroupAccessGrant{group_id:channel.id.clone(),user_id:"owner".into(),granted_by:"root".into(),created_at:1}).await.unwrap();
     assert!(get_channel(State(state.clone()),auth("other"),Path(channel.id.clone())).await.is_err());
     let Json(info) = get_channel(State(state.clone()),auth("owner"),Path(channel.id.clone())).await.unwrap();
     assert_eq!(info["channel"]["description"],"Intro"); assert_eq!(info["can_edit"],true);

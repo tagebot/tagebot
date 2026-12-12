@@ -11,11 +11,11 @@ async fn fixture() -> SqlitePool {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    sqlx::raw_sql(teleops_core::INIT_SQL)
+    sqlx::raw_sql(tagebot_core::INIT_SQL)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::raw_sql(teleops_core::GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
+    sqlx::raw_sql(tagebot_core::GROUP_ACCESS_GRANTS_SQL).execute(&db).await.unwrap();
     sqlx::raw_sql(
         r#"
         INSERT INTO users(id,username,password_hash,created_at,updated_at) VALUES

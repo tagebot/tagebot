@@ -1,5 +1,5 @@
 {
-  "name": "teleops-cloudflare-worker",
+  "name": "tagebot-cloudflare-worker",
   "private": true,
   "packageManager": "npm@10.9.2",
   "engines": {

@@ -1,10 +1,11 @@
 import { defineStore } from 'pinia'
 import { apiFetch } from '../api/client'
+import { readMigratingStorageItem, removeMigratingStorageItem, writeMigratingStorageItem } from '../utils/storage'
 
 export const useGroupStore = defineStore('group', {
   state: () => ({
     groups: [] as any[],
-    currentGroupId: localStorage.getItem('teleops_current_group_id') || '',
+    currentGroupId: readMigratingStorageItem('tagebot_current_group_id', 'teleops_current_group_id') || '',
     currentGroup: null as any,
     loading: false,
     saving: false,
@@ -32,7 +33,7 @@ export const useGroupStore = defineStore('group', {
           ++this.selectVersion
           this.currentGroupId = ''
           this.currentGroup = null
-          localStorage.removeItem('teleops_current_group_id')
+          removeMigratingStorageItem('tagebot_current_group_id', 'teleops_current_group_id')
         }
       } finally {
         if (version === this.loadVersion) this.loading = false
@@ -43,10 +44,10 @@ export const useGroupStore = defineStore('group', {
       this.currentGroupId = groupId
       this.currentGroup = null
       if (!groupId) {
-        localStorage.removeItem('teleops_current_group_id')
+        removeMigratingStorageItem('tagebot_current_group_id', 'teleops_current_group_id')
         return
       }
-      localStorage.setItem('teleops_current_group_id', groupId)
+      writeMigratingStorageItem('tagebot_current_group_id', groupId, 'teleops_current_group_id')
       try {
         const res = await apiFetch(`/api/groups/${groupId}`)
         // Ignore responses for a selection that has since been cleared or changed.
@@ -58,7 +59,7 @@ export const useGroupStore = defineStore('group', {
         if (this.currentGroupId === groupId) {
           this.currentGroupId = ''
           this.currentGroup = null
-          localStorage.removeItem('teleops_current_group_id')
+          removeMigratingStorageItem('tagebot_current_group_id', 'teleops_current_group_id')
         }
         throw error
       }

@@ -369,7 +369,7 @@ async fn execute_points_adjustment(
             return Ok(true);
         }
     };
-    let event_key=if msg.message_id>0 { msg.message_id.to_string() } else if let Some(id)=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) { format!("update:{}",id) } else {
+    let event_key=if msg.message_id>0 { msg.message_id.to_string() } else if let Some(id)=msg.extra.get("__tagebot_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) { format!("update:{}",id) } else {
         reply_adjustment(state,tg,group,msg,"❌ 无法确认该指令的唯一标识，请重试。").await;return Ok(true);
     };
     let ledger = PointsLedger {

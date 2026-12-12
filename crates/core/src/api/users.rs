@@ -20,6 +20,68 @@ pub async fn list_group_grants(State(state): State<AppState>, auth: AuthUser, Pa
     Ok(Json(json!({"ok":true,"grants":grants})))
 }
 
+pub async fn list_telegram_group_access_requests(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
+    let requests = state.storage.list_telegram_group_access_requests().await?;
+    Ok(Json(json!({ "ok": true, "requests": requests })))
+}
+
+#[derive(Deserialize)]
+pub struct ReviewTelegramGroupAccessReq {
+    pub approved: bool,
+}
+
+pub async fn review_telegram_group_access_request(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((group_id, telegram_id)): Path<(String, i64)>,
+    Json(req): Json<ReviewTelegramGroupAccessReq>,
+) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
+    let group = state.storage.get_group(&group_id).await?.ok_or_else(|| AppError::NotFound("群组不存在".into()))?;
+    if !group.is_active || group.settings.removed_from_management {
+        return Err(AppError::BadRequest("群组已停用或从后台移除，不能审批访问".into()));
+    }
+    let request = state.storage.list_telegram_group_access_requests().await?.into_iter()
+        .find(|r| r.group_id == group_id && r.telegram_id == telegram_id)
+        .ok_or_else(|| AppError::NotFound("待审批申请不存在或已处理".into()))?;
+    if request.tg_chat_id != group.tg_chat_id {
+        return Err(AppError::Conflict("申请对应的 Telegram 群号已变化，请重新同步群组".into()));
+    }
+    let user = state.storage.get_user_by_telegram_id(telegram_id).await?;
+    if req.approved {
+        let user_ref = user.as_ref().ok_or_else(|| AppError::NotFound("Telegram 用户账号不存在，请让对方重新提交申请".into()))?;
+        if !user_ref.is_active || user_ref.role == "super_admin" {
+            return Err(AppError::BadRequest("该用户账号已停用或不适用于群级授权".into()));
+        }
+        let group_bot = state.storage.get_bot(&group.bot_id).await?.filter(|bot| bot.is_active)
+            .ok_or_else(|| AppError::BadRequest("群组机器人当前不可用，无法复核 Telegram 管理身份".into()))?;
+        let tg = state.tg_client(&group_bot)?;
+        let member = tg.get_chat_member(group.tg_chat_id, telegram_id).await
+            .map_err(|_| AppError::Forbidden("机器人无法复核申请人的群管理员身份；请确认机器人仍在群内并具备管理员权限".into()))?;
+        if member.user.id != telegram_id || !matches!(member.status.as_str(), "creator" | "administrator") {
+            return Err(AppError::Forbidden("申请人当前已不是该群管理员，不能批准访问".into()));
+        }
+    }
+    let username = user.as_ref().map(|u| u.username.as_str()).unwrap_or("deleted Telegram user");
+    let now = Utc::now().timestamp();
+    let grant = if req.approved {
+        let user = user.as_ref().ok_or_else(|| AppError::NotFound("Telegram 用户账号不存在，请让对方重新提交申请".into()))?;
+        Some(GroupAccessGrant { group_id: group_id.clone(), user_id: user.id.clone(), granted_by: auth.0.sub.clone(), created_at: now })
+    } else { None };
+    let decision = if req.approved { "approved" } else { "rejected" };
+    let audit = AuditLog {
+        id: Uuid::new_v4().to_string(), user_id: Some(auth.0.sub.clone()), username: auth.0.username.clone(),
+        action: format!("telegram.group_access.{decision}"), target_type: "group".into(), target_id: group_id.clone(),
+        detail: format!("{decision} Telegram group access for user {username} ({telegram_id})"), created_at: now,
+    };
+    let changed = state.storage.review_telegram_group_access_request(
+        &group_id, telegram_id, req.approved, &auth.0.sub, now, grant.as_ref(), &audit,
+    ).await?;
+    if !changed { return Err(AppError::Conflict("申请已被其他管理员处理，请刷新列表".into())); }
+    Ok(Json(json!({ "ok": true, "approved": req.approved })))
+}
+
 pub async fn grant_group(State(state): State<AppState>, auth: AuthUser, Path((user_id, group_id)): Path<(String, String)>) -> AppResult<Json<Value>> {
     auth.require_super_admin()?;
     let user = state.storage.get_user_by_id(&user_id).await?.ok_or_else(|| AppError::NotFound("账号不存在".into()))?;
@@ -208,6 +270,13 @@ pub async fn update_system_settings(
     Json(settings): Json<SystemSettings>,
 ) -> AppResult<Json<Value>> {
     auth.require_super_admin()?;
+    if settings.telegram_login_enabled {
+        let bot_id = settings.telegram_login_bot_id.as_deref().filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| AppError::BadRequest("开启 Telegram 登录前请先选择登录机器人".into()))?;
+        let bot = state.storage.get_bot(bot_id).await?.filter(|bot| bot.is_active && bot.tg_bot_id > 0 && !bot.username.trim().is_empty())
+            .ok_or_else(|| AppError::BadRequest("登录机器人必须有效、已同步 Telegram 身份且处于启用状态".into()))?;
+        let _ = bot;
+    }
     state.storage.save_system_settings(&settings).await?;
     let _ = state
         .storage
@@ -218,7 +287,12 @@ pub async fn update_system_settings(
             action: "system.settings.update".into(),
             target_type: "system".into(),
             target_id: "global".into(),
-            detail: format!("Updated global settings (site_name={})", settings.site_name),
+            detail: format!(
+                "Updated global settings (site_name={}, telegram_login_enabled={}, telegram_owner_approval_required={})",
+                settings.site_name,
+                settings.telegram_login_enabled,
+                settings.telegram_owner_approval_required,
+            ),
             created_at: Utc::now().timestamp(),
         })
         .await;

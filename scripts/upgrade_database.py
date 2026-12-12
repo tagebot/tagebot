@@ -107,7 +107,7 @@ def main():
         print("Database backup preflight passed")
         return
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    fd, name = tempfile.mkstemp(prefix="teleops-" + stamp + "-", suffix=ext, dir=output_dir)
+    fd, name = tempfile.mkstemp(prefix="tagebot-" + stamp + "-", suffix=ext, dir=output_dir)
     os.close(fd)
     os.chmod(name, 0o600)
     try:

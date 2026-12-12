@@ -5,6 +5,7 @@ import { apiFetch } from '../api/client'
 import { useGroupStore } from '../stores/group'
 import { useAuthStore } from '../stores/auth'
 import NoGroupSelected from '../components/NoGroupSelected.vue'
+import { readMigratingStorageItem, removeMigratingStorageItem, writeMigratingStorageItem } from '../utils/storage'
 
 const groupStore = useGroupStore()
 const auth = useAuthStore()
@@ -28,13 +29,14 @@ async function submit() {
     return
   }
   const payloadKey = JSON.stringify([auth.user.id, groupStore.currentGroupId, form.value.old_tg_user_id, form.value.new_tg_user_id, form.value.fee_percent])
-  const storageKey = `teleops:pending-transfer:${payloadKey}`
-  let requestId = localStorage.getItem(storageKey)
+  const storageKey = `tagebot:pending-transfer:${payloadKey}`
+  const legacyStorageKey = storageKey.replace('tagebot:', 'teleops:')
+  let requestId = readMigratingStorageItem(storageKey, legacyStorageKey)
   if (!requestId) {
     const bytes = new Uint8Array(16)
     crypto.getRandomValues(bytes)
     requestId = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
-    localStorage.setItem(storageKey, requestId)
+    writeMigratingStorageItem(storageKey, requestId, legacyStorageKey)
   }
   loading.value = true
   try {
@@ -43,7 +45,7 @@ async function submit() {
       body: JSON.stringify({ ...form.value, request_id: requestId }),
     })
     message.success(`资产迁移成功！实际到账 ${res.transferred} 积分（迁移后余额：${res.new_balance}）`)
-    localStorage.removeItem(storageKey)
+    removeMigratingStorageItem(storageKey, legacyStorageKey)
     form.value = { old_tg_user_id: null, new_tg_user_id: null, fee_percent: 0 }
   } catch (e: any) {
     message.error(e.message)

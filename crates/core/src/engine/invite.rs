@@ -111,7 +111,7 @@ async fn deliver_private_invite(
     let (invite_url, uses_count) = if let Some(existing) = existing {
         (existing.invite_url, existing.uses_count)
     } else {
-        let link_name = format!("TeleOps:{}", sender.id);
+        let link_name = format!("TageBot:{}", sender.id);
         match tg.create_chat_invite_link(group.tg_chat_id, Some(&link_name), group.settings.invite_require_approval).await {
             Ok(created) => {
                 let rec = InviteLinkRecord {

@@ -29,6 +29,7 @@ pub trait StorageRepo: Send + Sync {
     async fn create_user(&self, user: &User) -> AppResult<()>;
     async fn get_user_by_id(&self, id: &str) -> AppResult<Option<User>>;
     async fn get_user_by_username(&self, username: &str) -> AppResult<Option<User>>;
+    async fn get_user_by_telegram_id(&self, telegram_id: i64) -> AppResult<Option<User>>;
     async fn list_users(&self) -> AppResult<Vec<User>>;
     /// Update only if the caller's version is current, preventing stale account writes.
     async fn update_user(&self, user: &User, expected_updated_at: i64) -> AppResult<()>;
@@ -40,6 +41,21 @@ pub trait StorageRepo: Send + Sync {
     async fn revoke_group_access(&self, user_id: &str, group_id: &str) -> AppResult<()>;
     /// Apply a grant change and its audit record atomically.
     async fn set_group_access_audited(&self, grant: &GroupAccessGrant, enabled: bool, audit: &AuditLog) -> AppResult<()>;
+
+    // Telegram group-owner login requests. Approval and the matching exact-group
+    // grant are committed together to prevent cross-group access or review races.
+    async fn list_telegram_group_access_requests(&self) -> AppResult<Vec<TelegramGroupAccessRequest>>;
+    async fn upsert_telegram_group_access_request(&self, request: &TelegramGroupAccessRequest) -> AppResult<()>;
+    async fn review_telegram_group_access_request(
+        &self,
+        group_id: &str,
+        telegram_id: i64,
+        approved: bool,
+        reviewer_id: &str,
+        reviewed_at: i64,
+        grant: Option<&GroupAccessGrant>,
+        audit: &AuditLog,
+    ) -> AppResult<bool>;
 
     // --- Bots ---
     async fn create_bot(&self, bot: &BotRecord) -> AppResult<()>;

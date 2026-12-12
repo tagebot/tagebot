@@ -3,7 +3,7 @@ use sqlx::sqlite::SqliteConnectOptions;
 
 #[tokio::test]
 async fn duplicate_verified_bot_id_blocks_migration_without_removing_records() {
-    let path = std::env::temp_dir().join(format!("teleops-duplicate-bots-{}.db", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-duplicate-bots-{}.db", Uuid::new_v4()));
     let opts = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
     let old = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
     sqlx::raw_sql(INIT_SQL).execute(&old).await.unwrap();
@@ -21,7 +21,7 @@ async fn duplicate_verified_bot_id_blocks_migration_without_removing_records() {
 /// containing the previous five schema versions and representative old data.
 #[tokio::test]
 async fn upgrading_legacy_database_preserves_accounting_data_and_is_repeatable() {
-    let path = std::env::temp_dir().join(format!("teleops-upgrade-{}.db", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-upgrade-{}.db", Uuid::new_v4()));
     let opts = SqliteConnectOptions::new()
         .filename(&path)
         .create_if_missing(true);

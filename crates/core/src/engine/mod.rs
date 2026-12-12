@@ -214,7 +214,7 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
     if let Some(mut msg) = update.message {
         // Ephemeral message IDs can be reused. Telegram update IDs are stable
         // across retries and unique per bot, so preserve them for accounting.
-        msg.extra.insert("__teleops_update_id".into(),serde_json::json!(update.update_id));
+        msg.extra.insert("__tagebot_update_id".into(),serde_json::json!(update.update_id));
         // Telegram sends a service message on both sides of a basic-group to
         // supergroup migration. Preserve the internal group ID and settings.
         if matches!(msg.chat.chat_type.as_str(), "group" | "supergroup") {
@@ -344,7 +344,7 @@ async fn handle_private_message(
         }
 
         let welcome = format!(
-            "👋 你好 {}！我是 <b>{}</b>（TeleOps 社群运营管理机器人）。\n\n将我添加到群组并授予管理员权限，即可开启：\n• 🛡 入群人机验证与防刷风控\n• 📅 每日签到、活跃积分与排行榜\n• 🔗 邀请裂变奖励\n• 🎁 群内互动抽奖\n• 🔗 私聊发送「邀请」获取你的专属链接\n• ⚙️ 管理员私聊发送 <code>/admin</code> 管理群组",
+            "👋 你好 {}！我是 <b>{}</b>（TageBot 社群运营管理机器人）。\n\n将我添加到群组并授予管理员权限，即可开启：\n• 🛡 入群人机验证与防刷风控\n• 📅 每日签到、活跃积分与排行榜\n• 🔗 邀请裂变奖励\n• 🎁 群内互动抽奖\n• 🔗 私聊发送「邀请」获取你的专属链接\n• ⚙️ 管理员私聊发送 <code>/admin</code> 管理群组",
             sender.mention_html(),
             bot.name
         );
@@ -537,7 +537,7 @@ async fn handle_group_message(
             let _ = tg
                 .send_message(
                     group.tg_chat_id,
-                    &format!("⚙️ <b>TeleOps Web 管理后台</b>\n点击访问：{}", panel_url),
+                    &format!("⚙️ <b>TageBot Web 管理后台</b>\n点击访问：{}", panel_url),
                     Some("HTML"),
                     None,
                     Some(msg.message_id),
@@ -563,7 +563,7 @@ async fn handle_group_message(
             return Ok(());
         }
         if cmd == "/help" {
-            let help_text = "📖 <b>TeleOps 群管与运营指令</b>\n\n\
+            let help_text = "📖 <b>TageBot 群管与运营指令</b>\n\n\
                 <b>群友功能：</b>\n\
                 • <code>/checkin</code> 或发送「签到」— 每日签到领积分\n\
                 • <code>/my</code> — 查看个人积分、连签与段位\n\

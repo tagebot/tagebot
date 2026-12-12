@@ -1,5 +1,5 @@
 [package]
-name = "teleops-worker-cf"
+name = "tagebot-worker-cf"
 version = "0.1.0"
 edition = "2021"
 
@@ -7,7 +7,7 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-teleops-core = { path = "../core" }
+tagebot-core = { path = "../core" }
 async-trait = "0.1"
 axum = { version = "0.7", default-features = false, features = ["json", "query", "matched-path", "original-uri"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std", "wasmbind"] }

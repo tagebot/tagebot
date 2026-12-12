@@ -361,7 +361,7 @@ async fn handle_admin_command_inner(
     } else if !crate::engine::admin_group::is_anonymous_group_admin_message(msg) {
         return Ok(true);
     } else {
-        let event=if msg.message_id>0 {format!("message:{}",msg.message_id)} else if let Some(id)=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) {format!("update:{id}")} else {
+        let event=if msg.message_id>0 {format!("message:{}",msg.message_id)} else if let Some(id)=msg.extra.get("__tagebot_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0) {format!("update:{id}")} else {
             admin_feedback(tg,group,msg,"❌ 无法确认命令唯一标识，未执行操作。").await;return Ok(true)
         };
         let claim=format!("anon-admin:{}:{}:{}",group.bot_id,group.id,event);

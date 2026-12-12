@@ -15,19 +15,20 @@ COPY migrations-postgres ./migrations-postgres
 COPY crates/core ./crates/core
 COPY crates/server-docker ./crates/server-docker
 ARG TELEOPS_BUILD_VERSION=0.1.1
-ENV TELEOPS_BUILD_VERSION=${TELEOPS_BUILD_VERSION}
+ARG TAGEBOT_BUILD_VERSION=${TELEOPS_BUILD_VERSION}
+ENV TAGEBOT_BUILD_VERSION=${TAGEBOT_BUILD_VERSION}
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
-    cargo test --locked --lib --package teleops-core && \
-    cargo build --locked --release --bin teleops-server && \
-    cp /app/target/release/teleops-server /app/teleops-server-bin
+    cargo test --locked --lib --package tagebot-core && \
+    cargo build --locked --release --bin tagebot-server && \
+    cp /app/target/release/tagebot-server /app/tagebot-server-bin
 
 # Stage 3: Minimal Runtime Image
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
-COPY --from=rust-builder /app/teleops-server-bin /app/teleops-server
+COPY --from=rust-builder /app/tagebot-server-bin /app/tagebot-server
 COPY --from=web-builder /app/web/dist /app/web/dist
 
 RUN mkdir -p /app/data
@@ -43,4 +44,4 @@ VOLUME ["/app/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8080/api/health || exit 1
 
-CMD ["/app/teleops-server"]
+CMD ["/app/tagebot-server"]

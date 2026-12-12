@@ -1,10 +1,12 @@
+import { readMigratingStorageItem, removeMigratingStorageItem } from '../utils/storage'
+
 const API_BASE = import.meta.env.VITE_API_BASE || ''
 
 export async function apiFetch<T = any>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const token = localStorage.getItem('teleops_token')
+  const token = readMigratingStorageItem('tagebot_token', 'teleops_token')
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string> || {}),
@@ -20,7 +22,7 @@ export async function apiFetch<T = any>(
 
   const data = await resp.json().catch(() => ({ ok: false, error: resp.statusText }))
   if (resp.status === 401 && !path.startsWith('/api/auth/login')) {
-    localStorage.removeItem('teleops_token')
+    removeMigratingStorageItem('tagebot_token', 'teleops_token')
     if (window.location.pathname !== '/login') {
       window.location.href = '/login'
     }

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
-use teleops_core::{crypto::encrypt_aes_gcm, engine::{process_update, pipeline}, error::{AppError, AppResult},
+use tagebot_core::{crypto::encrypt_aes_gcm, engine::{process_update, pipeline}, error::{AppError, AppResult},
     models::{BotRecord, GroupRecord, GroupSettings}, state::AppState,
     telegram::{Message, Update}, traits::{HttpClient, StorageRepo}};
 use uuid::Uuid;
@@ -30,7 +30,7 @@ impl HttpClient for FakeTelegram {
 struct Fixture { state:AppState, bot:BotRecord, group:GroupRecord, http:Arc<FakeTelegram>, db:sqlx::SqlitePool, path:std::path::PathBuf }
 impl Fixture {
     async fn new()->Self {
-        let path=std::env::temp_dir().join(format!("teleops-reports-{}.sqlite",Uuid::new_v4()));
+        let path=std::env::temp_dir().join(format!("tagebot-reports-{}.sqlite",Uuid::new_v4()));
         let storage=Arc::new(SqliteStorage::connect(&format!("sqlite://{}",path.display())).await.unwrap());
         let db=SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
         let http=Arc::new(FakeTelegram::default());

@@ -1,11 +1,17 @@
 //! Run only against a dedicated disposable PostgreSQL database:
-//! TELEOPS_TEST_POSTGRES_URL=postgres://... cargo test postgres_tests -- --ignored
+//! TAGEBOT_TEST_POSTGRES_URL=postgres://... cargo test postgres_tests -- --ignored
 use super::*;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
+fn test_postgres_url() -> String {
+    std::env::var("TAGEBOT_TEST_POSTGRES_URL")
+        .or_else(|_| std::env::var("TELEOPS_TEST_POSTGRES_URL"))
+        .expect("TAGEBOT_TEST_POSTGRES_URL must point to a disposable test database")
+}
+
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn curfew_and_level_whitelist_are_scoped_and_curfew_claims_are_exclusive() {
     let (repo,prefix)=fixture().await;
     let group=format!("{prefix}-group");let bot=format!("{prefix}-bot");
@@ -27,8 +33,7 @@ async fn curfew_and_level_whitelist_are_scoped_and_curfew_claims_are_exclusive()
 }
 
 async fn fixture() -> (Arc<PostgresStorage>, String) {
-    let url = std::env::var("TELEOPS_TEST_POSTGRES_URL")
-        .expect("TELEOPS_TEST_POSTGRES_URL must point to a disposable test database");
+    let url = test_postgres_url();
     (
         Arc::new(PostgresStorage::connect(&url).await.unwrap()),
         Uuid::new_v4().to_string(),
@@ -36,7 +41,7 @@ async fn fixture() -> (Arc<PostgresStorage>, String) {
 }
 
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn postgres_anonymous_command_claim_is_exclusive() {
     let (repo,prefix)=fixture().await;
     let id=format!("{prefix}-anonymous-claim");
@@ -49,7 +54,7 @@ async fn postgres_anonymous_command_claim_is_exclusive() {
 }
 
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn shared_bot_group_grants_scope_lists_broadcasts_and_statistics() {
     let (repo, prefix) = fixture().await;
     let bot = format!("{prefix}-bot");
@@ -76,7 +81,7 @@ async fn shared_bot_group_grants_scope_lists_broadcasts_and_statistics() {
 }
 
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn level_tag_jobs_restore_one_cursor_and_page_by_stable_member_id() {
     let (repo, prefix) = fixture().await;
     let group = format!("{prefix}-levels");
@@ -117,7 +122,7 @@ async fn level_tag_jobs_restore_one_cursor_and_page_by_stable_member_id() {
 }
 
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn chat_charge_is_idempotent_and_never_overdraws() {
     let (repo, prefix) = fixture().await;
     let group = format!("{prefix}-group");
@@ -151,7 +156,7 @@ async fn chat_charge_is_idempotent_and_never_overdraws() {
 }
 
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn ledger_enriches_member_and_retains_unmatched_rows() {
     let (repo, prefix) = fixture().await;
     let group = format!("{prefix}-group");
@@ -172,12 +177,12 @@ async fn ledger_enriches_member_and_retains_unmatched_rows() {
 }
 
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn deleted_bot_is_excluded_from_global_groups_and_dashboard() {
-    let url = std::env::var("TELEOPS_TEST_POSTGRES_URL").unwrap();
+    let url = test_postgres_url();
     let admin = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
     // Isolate global counts from the other tests running in parallel.
-    let schema = format!("teleops_delete_test_{}", Uuid::new_v4().simple());
+    let schema = format!("tagebot_delete_test_{}", Uuid::new_v4().simple());
     sqlx::query(&format!("CREATE SCHEMA \"{schema}\"")).execute(&admin).await.unwrap();
     let selected_schema = schema.clone();
     let pool = PgPoolOptions::new().max_connections(3).after_connect(move |conn, _| {
@@ -214,7 +219,7 @@ async fn deleted_bot_is_excluded_from_global_groups_and_dashboard() {
 }
 
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn entities_settings_scope_and_bigint_ids() {
     let (repo, prefix) = fixture().await;
     let user = User {
@@ -347,7 +352,7 @@ async fn entities_settings_scope_and_bigint_ids() {
 }
 
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn concurrent_points_checkins_and_message_rewards_are_idempotent() {
     let (repo, group) = fixture().await;
     let uid = 7_000_000_001_i64;
@@ -432,7 +437,7 @@ async fn concurrent_points_checkins_and_message_rewards_are_idempotent() {
 }
 
 #[tokio::test]
-#[ignore = "requires TELEOPS_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
+#[ignore = "requires TAGEBOT_TEST_POSTGRES_URL pointing to a disposable PostgreSQL database"]
 async fn business_queries_roundtrip_and_tenant_stats() {
     let (repo, prefix) = fixture().await;
     let owner = format!("{prefix}-owner");

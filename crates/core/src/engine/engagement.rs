@@ -104,7 +104,7 @@ pub async fn handle_create_red_packet(
     let now = Utc::now().timestamp();
     let expires_at = now + 86400; // 24h expiry
     let packet_id = if msg.message_id>0 { red_packet_id(&bot.id,&group.id,msg.message_id) } else {
-        let update_id=msg.extra.get("__teleops_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0).ok_or_else(||AppError::BadRequest("无法确认红包指令的唯一标识".into()))?;
+        let update_id=msg.extra.get("__tagebot_update_id").and_then(|v|v.as_i64()).filter(|id|*id>0).ok_or_else(||AppError::BadRequest("无法确认红包指令的唯一标识".into()))?;
         red_packet_update_id(&bot.id,&group.id,update_id)
     };
 

@@ -4,9 +4,9 @@ mod storage_d1;
 use crate::http_cf::CfHttpClient;
 use crate::storage_d1::D1Storage;
 use std::sync::Arc;
-use teleops_core::api::build_api_router;
-use teleops_core::engine::scheduler::run_due_jobs;
-use teleops_core::state::AppState;
+use tagebot_core::api::build_api_router;
+use tagebot_core::engine::scheduler::run_due_jobs;
+use tagebot_core::state::AppState;
 use tower_service::Service;
 use worker::*;
 
@@ -52,13 +52,13 @@ async fn fetch(
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     if let Ok(state) = build_state(&env) {
         if let Err(e) = run_due_jobs(&state).await {
-            console_error!("TeleOps scheduled job error: {e}");
+            console_error!("TageBot scheduled job error: {e}");
         }
-        if let Err(e) = teleops_core::engine::scheduler::run_due_level_jobs(&state).await {
-            console_error!("TeleOps level tag job error: {e}");
+        if let Err(e) = tagebot_core::engine::scheduler::run_due_level_jobs(&state).await {
+            console_error!("TageBot level tag job error: {e}");
         }
-        if let Err(e) = teleops_core::engine::curfew::run_schedules(&state).await {
-            console_error!("TeleOps curfew job error: {e}");
+        if let Err(e) = tagebot_core::engine::curfew::run_schedules(&state).await {
+            console_error!("TageBot curfew job error: {e}");
         }
     }
 }

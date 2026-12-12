@@ -5,13 +5,13 @@ use async_trait::async_trait;
 use axum::{extract::{Path, State}, Json};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use teleops_core::api::bots::{create_bot, reception_status, set_webhook, sync_commands, sync_profile, update_bot, CreateBotReq, SetWebhookReq, UpdateBotReq};
-use teleops_core::api::middleware::AuthUser;
-use teleops_core::crypto::{encrypt_aes_gcm, JwtClaims};
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::BotRecord;
-use teleops_core::state::AppState;
-use teleops_core::traits::HttpClient;
+use tagebot_core::api::bots::{create_bot, reception_status, set_webhook, sync_commands, sync_profile, update_bot, CreateBotReq, SetWebhookReq, UpdateBotReq};
+use tagebot_core::api::middleware::AuthUser;
+use tagebot_core::crypto::{encrypt_aes_gcm, JwtClaims};
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::BotRecord;
+use tagebot_core::state::AppState;
+use tagebot_core::traits::HttpClient;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -135,7 +135,7 @@ fn auth() -> AuthUser { AuthUser(JwtClaims { sub:"owner".into(), username:"owner
 fn update(mode: Option<&str>) -> UpdateBotReq { UpdateBotReq { name:None, token:None, mode:mode.map(str::to_owned), is_active:None } }
 
 async fn fixture() -> (AppState, Arc<FakeTelegram>, std::path::PathBuf) {
-    let path = std::env::temp_dir().join(format!("teleops-reception-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-reception-{}.sqlite", Uuid::new_v4()));
     let repo = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
     let http = Arc::new(FakeTelegram::default());
     let state = AppState { storage:repo, http:http.clone(), app_secret:"test-only-secret".into(), public_url:"https://example.invalid".into() };

@@ -2,13 +2,15 @@
 set -Eeuo pipefail
 
 # Run from the deployment directory; Compose resolves .env and relative volumes
-# there. TELEOPS_IMAGE may be supplied by .env or as an argument.
+# there. TAGEBOT_IMAGE may be supplied by .env or as an argument. Legacy
+# TELEOPS_* variables are still accepted for existing deployments.
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT_DIR"
 compose=(docker compose --project-directory "$ROOT_DIR" -f "$ROOT_DIR/docker-compose.image.yml")
-if [[ -n ${TELEOPS_COMPOSE_OVERRIDE:-} ]]; then
-  [[ -f $TELEOPS_COMPOSE_OVERRIDE ]] || { echo 'Compose override does not exist' >&2; exit 1; }
-  compose+=(-f "$TELEOPS_COMPOSE_OVERRIDE")
+compose_override=${TAGEBOT_COMPOSE_OVERRIDE:-${TELEOPS_COMPOSE_OVERRIDE:-}}
+if [[ -n $compose_override ]]; then
+  [[ -f $compose_override ]] || { echo 'Compose override does not exist' >&2; exit 1; }
+  compose+=(-f "$compose_override")
 elif [[ -f docker-compose.override.yml ]]; then
   compose+=(-f "$ROOT_DIR/docker-compose.override.yml")
 fi
@@ -20,7 +22,7 @@ if [[ ${1:-} == rollback ]]; then
 elif (( $# > 1 )); then
   echo 'Usage: upgrade.sh [IMAGE] | rollback --schema-compatible' >&2; exit 2
 elif (( $# == 1 )); then
-  export TELEOPS_IMAGE=$1
+  export TAGEBOT_IMAGE=$1
 fi
 
 command -v docker >/dev/null
@@ -33,10 +35,10 @@ trap 'rmdir -- "$lock" 2>/dev/null || true' EXIT
 previous="$ROOT_DIR/.teleops-previous-image"
 if [[ $mode == rollback ]]; then
   [[ -r $previous ]] || { echo 'No previous image was recorded' >&2; exit 1; }
-  IFS= read -r TELEOPS_IMAGE < "$previous"
-  [[ $TELEOPS_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Invalid previous image record' >&2; exit 1; }
-  export TELEOPS_IMAGE
-  docker image inspect "$TELEOPS_IMAGE" >/dev/null || { echo 'Previous image is unavailable locally' >&2; exit 1; }
+  IFS= read -r TAGEBOT_IMAGE < "$previous"
+  [[ $TAGEBOT_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Invalid previous image record' >&2; exit 1; }
+  export TAGEBOT_IMAGE
+  docker image inspect "$TAGEBOT_IMAGE" >/dev/null || { echo 'Previous image is unavailable locally' >&2; exit 1; }
 fi
 
 "${compose[@]}" config --quiet

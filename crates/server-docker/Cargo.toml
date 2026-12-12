@@ -1,10 +1,10 @@
 [package]
-name = "teleops-server"
+name = "tagebot-server"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-teleops-core = { path = "../core" }
+tagebot-core = { path = "../core" }
 async-trait.workspace = true
 axum = { version = "0.7", features = ["json", "query", "matched-path", "original-uri", "tokio", "http1"] }
 chrono.workspace = true

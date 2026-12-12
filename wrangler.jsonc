@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "teleops-bot",
+  "name": "tagebot-bot",
   "main": "crates/worker-cf/build/worker/shim.mjs",
   "compatibility_date": "2025-05-01",
   "assets": {
@@ -12,7 +12,7 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "teleops-db",
+      "database_name": "tagebot-db",
       "database_id": "00000000000000000000000000000000",
       "migrations_dir": "migrations"
     }

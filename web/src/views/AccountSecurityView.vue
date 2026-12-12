@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, onMounted } from 'vue'
 import { NCard, NForm, NFormItem, NInput, NButton, NTag, NAlert, useMessage } from 'naive-ui'
 import { apiFetch } from '../api/client'
 import { useAuthStore } from '../stores/auth'
+import TelegramLoginWidget from '../components/TelegramLoginWidget.vue'
 
 const auth = useAuthStore()
 const message = useMessage()
@@ -11,6 +12,33 @@ const totpCode = ref('')
 const setupPassword = ref('')
 const disableForm = ref({ password: '', code: '' })
 const pwForm = ref({ old_password: '', new_password: '', totp_code: '' })
+const telegramConfig = ref<{ enabled: boolean; bot_username?: string }>({ enabled: false })
+const telegramLinkPassword = ref('')
+const telegramLinkTotp = ref('')
+
+onMounted(async () => {
+  try {
+    telegramConfig.value = await apiFetch('/api/auth/telegram/config')
+  } catch {
+    telegramConfig.value = { enabled: false }
+  }
+})
+
+async function linkTelegram(authData: Record<string, unknown>) {
+  try {
+    const res = await apiFetch('/api/auth/telegram/link', {
+      method: 'POST',
+      body: JSON.stringify({ auth_data: authData, password: telegramLinkPassword.value, totp_code: telegramLinkTotp.value || undefined }),
+    })
+    auth.setSession(res.token, res.user)
+    telegramLinkPassword.value = ''
+    telegramLinkTotp.value = ''
+    message.success('Telegram 账号已安全绑定，可用于网页登录')
+    await auth.fetchMe()
+  } catch (e: any) {
+    message.error(e.message || 'Telegram 绑定失败')
+  }
+}
 
 async function init2fa() {
   try {
@@ -118,5 +146,20 @@ async function changePassword() {
         </NForm>
       </NCard>
     </div>
+
+    <NCard v-if="telegramConfig.enabled && telegramConfig.bot_username" title="📱 Telegram 网页登录" class="rounded-xl shadow-sm max-w-4xl">
+      <div class="mb-3 text-sm text-slate-600">
+        当前绑定：<span class="font-mono">{{ auth.user?.telegram_id || '尚未绑定' }}</span>
+      </div>
+      <NAlert type="info" class="mb-4">
+        绑定时需要当前账号密码；如已启用 TOTP，也必须输入有效的两步验证码。Telegram 身份绑定后，超级管理员可按群组单独授予后台管理权限。
+      </NAlert>
+      <div v-if="!auth.user?.telegram_id" class="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <NInput v-model:value="telegramLinkPassword" type="password" show-password-on="click" placeholder="当前后台密码" />
+        <NInput v-if="auth.user?.totp_enabled" v-model:value="telegramLinkTotp" maxlength="6" placeholder="6 位 TOTP 验证码" />
+      </div>
+      <TelegramLoginWidget v-if="!auth.user?.telegram_id" class="mt-4" :bot-username="telegramConfig.bot_username" @authenticated="linkTelegram" />
+      <NAlert v-else type="success">该账号已绑定 Telegram。修改或解除绑定请联系超级管理员。</NAlert>
+    </NCard>
   </div>
 </template>

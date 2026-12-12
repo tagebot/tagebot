@@ -89,6 +89,10 @@ fn button(text: String, data: String) -> InlineKeyboardButton {
     }
 }
 
+fn url_button(text: String, url: String) -> InlineKeyboardButton {
+    InlineKeyboardButton { text, callback_data: None, url: Some(url), copy_text: None }
+}
+
 async fn show_page(
     state: &AppState,
     bot: &BotRecord,
@@ -105,6 +109,17 @@ async fn show_page(
         .storage
         .list_bot_groups_page(&bot.id, page * PAGE_SIZE, PAGE_SIZE + 1)
         .await?;
+    let settings = state.storage.get_system_settings().await?;
+    let public_base = if settings.default_public_url.trim().is_empty() {
+        state.public_url.trim()
+    } else {
+        settings.default_public_url.trim()
+    };
+    let login_base = if settings.telegram_login_enabled && public_base.starts_with("https://") {
+        Some(public_base.trim_end_matches('/'))
+    } else {
+        None
+    };
     let mut rows = Vec::new();
     for group in groups.iter().take(PAGE_SIZE as usize) {
         if group.bot_id != bot.id || !group.is_active || group.settings.removed_from_management || !valid_group_id(&group.id) {
@@ -117,7 +132,11 @@ async fn show_page(
                 } else {
                     group.title.chars().take(48).collect()
                 };
-                rows.push(vec![button(title, format!("adm:g:{}", group.id))]);
+                let mut row = vec![button(title, format!("adm:g:{}", group.id))];
+                if let Some(base) = login_base {
+                    row.push(url_button("🌐 网页管理".into(), format!("{base}/login?group_id={}", group.id)));
+                }
+                rows.push(row);
             }
         }
     }

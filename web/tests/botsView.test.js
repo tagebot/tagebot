@@ -96,14 +96,14 @@ test('robot controls open, submit only changed settings and register a webhook',
     groupStore.groups = [{ id: 'g1', bot_id: 'bot-1' }, { id: 'g2', bot_id: 'bot-2' }]
     groupStore.currentGroupId = 'g1'
     groupStore.currentGroup = groupStore.groups[0]
-    dom.window.localStorage.setItem('teleops_current_group_id', 'g1')
+    dom.window.localStorage.setItem('tagebot_current_group_id', 'g1')
     groupReloadFails = true
     button('删除').click()
     await tick()
     assert.deepEqual(groupStore.groups, [{ id: 'g2', bot_id: 'bot-2' }])
     assert.equal(groupStore.currentGroupId, '')
     assert.equal(groupStore.currentGroup, null)
-    assert.equal(dom.window.localStorage.getItem('teleops_current_group_id'), null)
+    assert.equal(dom.window.localStorage.getItem('tagebot_current_group_id'), null)
     button('检查接收状态').click()
     await tick()
     assert.match(document.querySelector('[role="dialog"]').textContent, /不一致/)

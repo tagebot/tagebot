@@ -194,7 +194,7 @@ watch(
     >
       <div class="px-4 pb-4 mb-2 border-b border-slate-100">
         <div class="flex items-center justify-between">
-          <div class="text-xl font-extrabold tracking-tight text-slate-900">⚡ TeleOps</div>
+          <div class="text-xl font-extrabold tracking-tight text-slate-900">⚡ TageBot</div>
           <NTag size="tiny" type="success" round>Pro</NTag>
         </div>
         <div class="text-xs text-slate-500 mt-0.5">Telegram 社群全栈运营中台</div>

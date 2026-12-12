@@ -1,5 +1,5 @@
 [package]
-name = "teleops-core"
+name = "tagebot-core"
 version.workspace = true
 edition.workspace = true
 

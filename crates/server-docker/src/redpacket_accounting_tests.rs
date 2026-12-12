@@ -6,15 +6,15 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use teleops_core::engine::engagement::handle_create_red_packet;
-use teleops_core::models::{BotRecord, GroupRecord, GroupSettings};
-use teleops_core::state::AppState;
-use teleops_core::telegram::{Message, User as TelegramUser};
-use teleops_core::traits::{HttpClient, StorageRepo};
-use teleops_core::{INIT_SQL, PHASE2_SQL};
+use tagebot_core::engine::engagement::handle_create_red_packet;
+use tagebot_core::models::{BotRecord, GroupRecord, GroupSettings};
+use tagebot_core::state::AppState;
+use tagebot_core::telegram::{Message, User as TelegramUser};
+use tagebot_core::traits::{HttpClient, StorageRepo};
+use tagebot_core::{INIT_SQL, PHASE2_SQL};
 
 async fn fixture() -> (SqlitePool, std::path::PathBuf) {
-    let path = std::env::temp_dir().join(format!("teleops-redpacket-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-redpacket-{}.sqlite", Uuid::new_v4()));
     let options = SqliteConnectOptions::new()
         .filename(&path)
         .create_if_missing(true)
@@ -535,10 +535,10 @@ async fn ephemeral_redpacket_commands_use_update_ids_and_publish_once() {
     let member=state.storage.get_member("group",1).await.unwrap().unwrap();
     let tg=state.tg_client_with_token("dummy-token".into());
     msg.message_id=0;msg.extra.insert("ephemeral_message_id".into(),serde_json::json!(7));
-    msg.extra.insert("__teleops_update_id".into(),serde_json::json!(501));
+    msg.extra.insert("__tagebot_update_id".into(),serde_json::json!(501));
     handle_create_red_packet(&state,&bot,&group,&tg,&msg,&sender,&member,"100 2").await.unwrap();
     handle_create_red_packet(&state,&bot,&group,&tg,&msg,&sender,&member,"100 2").await.unwrap();
-    msg.extra.insert("__teleops_update_id".into(),serde_json::json!(502));
+    msg.extra.insert("__tagebot_update_id".into(),serde_json::json!(502));
     handle_create_red_packet(&state,&bot,&group,&tg,&msg,&sender,&member,"100 2").await.unwrap();
     assert_eq!(scalar(&pool,"SELECT points FROM group_members WHERE id='creator'").await,800);
     assert_eq!(scalar(&pool,"SELECT COUNT(*) FROM red_packets").await,2);

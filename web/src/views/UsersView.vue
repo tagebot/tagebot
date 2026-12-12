@@ -13,14 +13,45 @@ const grantModal = ref({ show: false, userId: '', username: '', selected: [] as 
 const groups = ref<any[]>([])
 const bots = ref<any[]>([])
 const savingGrants = ref(false)
+const accessRequests = ref<any[]>([])
+const reviewingRequest = ref('')
 
 async function loadUsers() {
   if (!auth.isSuperAdmin) return
-  const res = await apiFetch('/api/users')
+  const [res, requestResult, groupResult] = await Promise.all([
+    apiFetch('/api/users'),
+    apiFetch('/api/users/telegram-group-requests'),
+    apiFetch('/api/groups'),
+  ])
   users.value = res.users || []
+  accessRequests.value = requestResult.requests || []
+  groups.value = groupResult.groups || []
 }
 
-onMounted(loadUsers)
+onMounted(() => loadUsers().catch((e: any) => message.error(e.message || '加载用户权限失败')))
+
+async function reviewTelegramAccess(request: any, approved: boolean) {
+  const key = `${request.group_id}:${request.telegram_id}`
+  reviewingRequest.value = key
+  try {
+    await apiFetch(`/api/users/telegram-group-requests/${encodeURIComponent(request.group_id)}/${request.telegram_id}`, {
+      method: 'PUT', body: JSON.stringify({ approved }),
+    })
+    message.success(approved ? '已批准该群的管理访问' : '已拒绝该群的访问申请')
+    await loadUsers()
+  } catch (e: any) {
+    message.error(e.message || '处理申请失败')
+  } finally { reviewingRequest.value = '' }
+}
+
+function groupTitle(groupId: string) {
+  const group = groups.value.find(item => item.id === groupId)
+  return group ? `${group.title || group.tg_chat_id} (${group.tg_chat_id})` : `群组 ${groupId}`
+}
+
+function requestDate(timestamp: number) {
+  return new Date(timestamp * 1000).toLocaleString()
+}
 
 async function createUser() {
   try {
@@ -90,10 +121,38 @@ function selectPreviouslyOwnedGroups() {
 
     <NAlert v-if="!auth.isSuperAdmin" type="error">仅超级管理员可管理平台多用户权限。</NAlert>
     <NCard v-else class="rounded-xl shadow-sm">
+      <div class="mb-3 flex items-center justify-between">
+        <div>
+          <h2 class="text-lg font-bold">Telegram 群组访问申请</h2>
+          <p class="text-xs text-slate-500">批准后只授予申请中指定的群组，不会扩展到该用户管理的其他群。</p>
+        </div>
+        <NButton size="small" @click="loadUsers">刷新</NButton>
+      </div>
+      <NAlert v-if="accessRequests.length === 0" type="success" class="mb-4">当前没有待审批申请。</NAlert>
+      <NTable v-else size="small" :bordered="false" class="mb-5">
+        <thead>
+          <tr><th>申请人</th><th>Telegram ID</th><th>申请群组</th><th>申请时间</th><th>操作</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="request in accessRequests" :key="`${request.group_id}:${request.telegram_id}`">
+            <td class="font-medium">{{ request.display_name || 'Telegram 用户' }} <span v-if="request.telegram_username" class="text-slate-500">@{{ request.telegram_username }}</span></td>
+            <td class="font-mono">{{ request.telegram_id }}</td>
+            <td>{{ groupTitle(request.group_id) }}</td>
+            <td>{{ requestDate(request.requested_at) }}</td>
+            <td class="space-x-2">
+              <NButton size="tiny" type="primary" :loading="reviewingRequest === `${request.group_id}:${request.telegram_id}`" @click="reviewTelegramAccess(request, true)">批准</NButton>
+              <NButton size="tiny" type="error" quaternary :loading="reviewingRequest === `${request.group_id}:${request.telegram_id}`" @click="reviewTelegramAccess(request, false)">拒绝</NButton>
+            </td>
+          </tr>
+        </tbody>
+      </NTable>
+
+      <h2 class="mb-3 text-lg font-bold">后台账号与群组授权</h2>
       <NTable size="small" :bordered="false">
         <thead>
           <tr>
             <th>用户名</th>
+            <th>Telegram ID</th>
             <th>角色权限</th>
             <th>2FA 保护</th>
             <th>状态</th>
@@ -103,6 +162,7 @@ function selectPreviouslyOwnedGroups() {
         <tbody>
           <tr v-for="u in users" :key="u.id">
             <td class="font-bold">{{ u.username }}</td>
+            <td class="font-mono text-xs">{{ u.telegram_id || '-' }}</td>
             <td>
               <NTag size="small" :type="u.role === 'super_admin' ? 'warning' : 'info'">
                 {{ u.role === 'super_admin' ? '超级管理员 (全局)' : '群管理员 (按群授权)' }}

@@ -41,11 +41,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use teleops_core::api::build_api_router;
-use teleops_core::engine::process_update;
-use teleops_core::engine::scheduler::run_due_jobs;
-use teleops_core::state::AppState;
-use teleops_core::traits::StorageRepo;
+use tagebot_core::api::build_api_router;
+use tagebot_core::engine::process_update;
+use tagebot_core::engine::scheduler::run_due_jobs;
+use tagebot_core::state::AppState;
+use tagebot_core::traits::StorageRepo;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::EnvFilter;
@@ -165,7 +165,7 @@ async fn main() {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
-            if let Err(error) = teleops_core::engine::scheduler::run_due_level_jobs(&tag_state).await {
+            if let Err(error) = tagebot_core::engine::scheduler::run_due_level_jobs(&tag_state).await {
                 tracing::warn!(error=%error,"Level tag worker failed");
             }
         }
@@ -174,7 +174,7 @@ async fn main() {
     let curfew_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
-        loop { interval.tick().await; if let Err(error)=teleops_core::engine::curfew::run_schedules(&curfew_state).await { tracing::warn!(error=%error,"Curfew scheduler failed"); } }
+        loop { interval.tick().await; if let Err(error)=tagebot_core::engine::curfew::run_schedules(&curfew_state).await { tracing::warn!(error=%error,"Curfew scheduler failed"); } }
     });
 
     let cors = CorsLayer::new()
@@ -195,7 +195,7 @@ async fn main() {
         api_router.layer(cors)
     };
 
-    tracing::info!(addr = %listen_addr, "TeleOps server listening");
+    tracing::info!(addr = %listen_addr, "TageBot server listening");
     let listener = tokio::net::TcpListener::bind(&listen_addr)
         .await
         .expect("Failed to bind TCP listener");

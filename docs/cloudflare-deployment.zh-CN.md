@@ -12,6 +12,8 @@
 
 点击按钮后登录 Cloudflare 与 GitHub，选择仓库名称和 Worker 名称并完成授权。Cloudflare 会将公开源码仓库复制到您的 GitHub 账号、创建 Workers Builds，并按 `wrangler.jsonc` 配置创建 D1 数据库并替换占位 ID。部署按钮仅支持公开的 GitHub 或 GitLab 仓库。
 
+已有 Workers Builds 项目升级前，请先核对项目实际部署的 Worker 名称。当前 Wrangler 默认名称为 `tagebot-bot`；从旧名称 `teleops-bot` 切换时，Cloudflare 可能创建新的 Worker，不会自动迁移自定义域名、路由或密钥。继续使用原 D1 时保留现有的非占位 `database_id`；完成新 Worker 的密钥、域名/路由和 Webhook 核对前，不要删除旧 Worker。
+
 构建命令会安装 Web 依赖并构建 Vue 页面，然后通过 `scripts/build-worker-cf.sh` 准备 Rust/Wasm 工具链并编译 Worker。Cloudflare Workers Builds 默认环境没有预装 Rust；项目脚本会安装 Rust stable、`wasm32-unknown-unknown` 目标和固定版本的 `worker-build`。
 
 部署命令先运行 `wrangler d1 migrations apply DB --remote`，再发布 Worker。这里使用 `DB` 绑定名，允许部署时自定义数据库名称。保留按钮生成的仓库和 `wrangler.jsonc` 中 Cloudflare 写入的数据库 ID，后续推送到生产分支会继续使用同一数据库。
@@ -33,7 +35,7 @@
 ```bash
 npm ci
 npx wrangler login
-npx wrangler d1 create teleops-db --update-config
+npx wrangler d1 create tagebot-db --update-config
 ```
 
 先在 `wrangler.jsonc` 中填好 `vars.PUBLIC_URL`，再进行首次发布。首次部署会创建 Worker；发布后设置密钥、应用迁移并重新发布：
@@ -72,7 +74,7 @@ npm run deploy
 
 ### D1 找不到数据库或提示缺少 `database_id`
 
-一键部署应自动创建 D1，并将数据库 ID 写入副本仓库的 `wrangler.jsonc`。手动部署时先执行 `npx wrangler d1 create teleops-db --update-config`，确认 `DB` 绑定已有正确 ID，再应用迁移并发布。
+一键部署应自动创建 D1，并将数据库 ID 写入副本仓库的 `wrangler.jsonc`。手动部署时先执行 `npx wrangler d1 create tagebot-db --update-config`，确认 `DB` 绑定已有正确 ID，再应用迁移并发布。
 
 ### 页面打开但 API 失败或提示缺少数据表
 

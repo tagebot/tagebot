@@ -1,7 +1,7 @@
 """SQLite HTTP authorization regression tests.
 
 Run against a freshly built binary, for example:
-    TELEOPS_TEST_BINARY=/path/to/teleops-server python3 -m unittest discover -s tests -p 'test_security_http.py' -v
+    TAGEBOT_TEST_BINARY=/path/to/tagebot-server python3 -m unittest discover -s tests -p 'test_security_http.py' -v
 
 The service uses a temporary database and a loopback-only listener. Bot tokens
 are deliberately made undecryptable before any broadcast request, so a broken
@@ -29,12 +29,12 @@ import urllib.request
 class SecurityHttpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        binary = os.environ.get('TELEOPS_TEST_BINARY')
+        binary = os.environ.get('TAGEBOT_TEST_BINARY') or os.environ.get('TELEOPS_TEST_BINARY')
         if not binary:
-            raise RuntimeError('Set TELEOPS_TEST_BINARY to a freshly built teleops-server executable')
+            raise RuntimeError('Set TAGEBOT_TEST_BINARY to a freshly built tagebot-server executable')
         binary_path = Path(binary).resolve(strict=True)
         cls.binary_path = binary_path
-        cls.tempdir = tempfile.TemporaryDirectory(prefix='teleops-security-test-')
+        cls.tempdir = tempfile.TemporaryDirectory(prefix='tagebot-security-test-')
         cls.addClassCleanup(cls.tempdir.cleanup)
         cls.db_path = Path(cls.tempdir.name) / 'test.sqlite'
         with socket.socket() as sock:

@@ -100,11 +100,11 @@ const router = createRouter({
 })
 
 router.beforeEach((to) => {
-  const token = localStorage.getItem('teleops_token')
+  const token = localStorage.getItem('tagebot_token')
   if (to.meta.requiresAuth && !token) {
     return '/login'
   }
-  if (to.path === '/login' && token) {
+  if (to.path === '/login' && token && !to.query.group_id) {
     return '/'
   }
   return true

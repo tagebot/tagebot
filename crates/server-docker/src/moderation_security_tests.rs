@@ -4,12 +4,12 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::sync::{Arc, Mutex};
-use teleops_core::engine::{engagement::check_and_charge_chat_cost, moderation::{check_message_filters, handle_admin_command}};
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::{GroupRecord, GroupSettings, PointsLedger};
-use teleops_core::state::AppState;
-use teleops_core::telegram::{Message, TelegramClient, User};
-use teleops_core::traits::{HttpClient, StorageRepo};
+use tagebot_core::engine::{engagement::check_and_charge_chat_cost, moderation::{check_message_filters, handle_admin_command}};
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::{GroupRecord, GroupSettings, PointsLedger};
+use tagebot_core::state::AppState;
+use tagebot_core::telegram::{Message, TelegramClient, User};
+use tagebot_core::traits::{HttpClient, StorageRepo};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -84,9 +84,9 @@ impl HttpClient for LevelTelegram {
 
 #[tokio::test]
 async fn level_whitelist_is_group_scoped_and_does_not_change_moderation_whitelist() {
-    use teleops_core::engine::level_content::{enforce,handle_whitelist};
-    use teleops_core::models::{BotRecord, LevelContentRule};
-    let path=std::env::temp_dir().join(format!("teleops-level-permissions-{}.sqlite",Uuid::new_v4()));
+    use tagebot_core::engine::level_content::{enforce,handle_whitelist};
+    use tagebot_core::models::{BotRecord, LevelContentRule};
+    let path=std::env::temp_dir().join(format!("tagebot-level-permissions-{}.sqlite",Uuid::new_v4()));
     let storage=Arc::new(SqliteStorage::connect(&format!("sqlite://{}",path.display())).await.unwrap());
     storage.atomic_adjust_points(&PointsLedger{id:"seed".into(),group_id:"group".into(),tg_user_id:101,delta:1,balance_after:1,source:"seed".into(),remark:String::new(),created_at:1}).await.unwrap();
     let http=Arc::new(LevelTelegram{status:"member",calls:Mutex::new(vec![])});
@@ -130,7 +130,7 @@ impl HttpClient for CostTelegram {
 
 #[tokio::test]
 async fn chat_cost_exempts_admin_deduplicates_and_handles_insufficient_balance() {
-    let path = std::env::temp_dir().join(format!("teleops-chat-cost-{}.sqlite",Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-chat-cost-{}.sqlite",Uuid::new_v4()));
     let storage = Arc::new(SqliteStorage::connect(&format!("sqlite://{}",path.display())).await.unwrap());
     let make = |id:&str, delta:i64| PointsLedger { id:id.into(), group_id:"group".into(), tg_user_id:101,
         delta, balance_after:0, source:"seed".into(), remark:String::new(), created_at:1 };
@@ -165,7 +165,7 @@ async fn chat_cost_exempts_admin_deduplicates_and_handles_insufficient_balance()
 
 #[tokio::test]
 async fn filters_only_query_admin_status_when_a_rule_matches() {
-    let path = std::env::temp_dir().join(format!("teleops-filter-admin-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-filter-admin-{}.sqlite", Uuid::new_v4()));
     let storage = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
     let db = SqlitePoolOptions::new().max_connections(1)
         .connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
@@ -191,7 +191,7 @@ async fn filters_only_query_admin_status_when_a_rule_matches() {
 
 #[tokio::test]
 async fn moderation_checks_permissions_and_never_reports_failed_actions_as_success() {
-    let path = std::env::temp_dir().join(format!("teleops-moderation-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-moderation-{}.sqlite", Uuid::new_v4()));
     let storage = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
     let db = SqlitePoolOptions::new().max_connections(1)
         .connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();

@@ -12,6 +12,8 @@ The repository root contains the Wrangler configuration and the `package.json` u
 
 Select the button, sign in to Cloudflare and GitHub, choose a repository and Worker name, and authorize the setup. Cloudflare copies the public source repository to your GitHub account, creates a Workers Builds project, provisions the D1 database declared in `wrangler.jsonc`, and replaces its placeholder ID. Deploy buttons require a public GitHub or GitLab repository.
 
+Before upgrading an existing Workers Builds project, confirm the Worker name it currently deploys. The Wrangler default is now `tagebot-bot`; changing from the old `teleops-bot` name may create a new Worker, and Cloudflare does not automatically move custom domains, routes, or secrets. Keep the existing non-placeholder `database_id` to continue using the same D1 database. Do not remove the old Worker until the new Worker, secrets, domain/routes, and webhook have been verified.
+
 The build command installs the web dependencies and builds the Vue app, then runs `scripts/build-worker-cf.sh` to prepare Rust/Wasm and compile the Worker. Rust is not preinstalled in the default Workers Builds image. The script installs stable Rust, the `wasm32-unknown-unknown` target, and a pinned `worker-build` release.
 
 The deploy command applies pending D1 migrations with `wrangler d1 migrations apply DB --remote` before publishing the Worker. It uses the `DB` binding name so the database can be renamed during setup. Keep the generated repository and the D1 ID that Cloudflare writes to its `wrangler.jsonc`; later pushes to the production branch will keep using that database.
@@ -33,7 +35,7 @@ You need Node.js 22.19 or a newer 22.x release, npm, Wrangler, and a Cloudflare 
 ```bash
 npm ci
 npx wrangler login
-npx wrangler d1 create teleops-db --update-config
+npx wrangler d1 create tagebot-db --update-config
 ```
 
 Set `vars.PUBLIC_URL` in `wrangler.jsonc` before the first release. The first deployment creates the Worker. After it is published, add the secret, apply the database migrations, and publish again:
@@ -72,7 +74,7 @@ Add a unique `APP_SECRET` Secret under the Worker's **Settings → Variables and
 
 ### D1 is missing or `database_id` is required
 
-One-click setup should provision D1 and write its ID into the copied `wrangler.jsonc`. For manual deployment, run `npx wrangler d1 create teleops-db --update-config`, confirm that the `DB` binding has an ID, and then apply migrations and deploy.
+One-click setup should provision D1 and write its ID into the copied `wrangler.jsonc`. For manual deployment, run `npx wrangler d1 create tagebot-db --update-config`, confirm that the `DB` binding has an ID, and then apply migrations and deploy.
 
 ### The app loads but API calls fail or report missing tables
 

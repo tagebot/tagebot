@@ -3,7 +3,7 @@ use crate::storage_sqlite::SqliteStorage;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, atomic::{AtomicU8, AtomicUsize, Ordering}};
-use teleops_core::{crypto::encrypt_aes_gcm, engine::process_update,
+use tagebot_core::{crypto::encrypt_aes_gcm, engine::process_update,
     error::{AppError, AppResult}, models::{BotRecord, GroupRecord, GroupSettings},
     state::AppState, telegram::Update, traits::{HttpClient, StorageRepo}};
 use uuid::Uuid;
@@ -62,7 +62,7 @@ fn callback(id: i64, user: i64, chat: i64, data: &str) -> Update {
 
 #[tokio::test]
 async fn calendar_callbacks_fit_telegram_limits_and_enforce_owner_and_group() {
-    let path = std::env::temp_dir().join(format!("teleops-calendar-{}.db", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-calendar-{}.db", Uuid::new_v4()));
     let repo = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
     let http = Arc::new(FakeTelegram::default());
     let secret = "test-secret";
@@ -120,7 +120,7 @@ async fn calendar_callbacks_fit_telegram_limits_and_enforce_owner_and_group() {
 
 #[tokio::test]
 async fn addressed_and_text_checkins_are_idempotent_and_errors_are_visible() {
-    let path = std::env::temp_dir().join(format!("teleops-checkin-engine-{}.db", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-checkin-engine-{}.db", Uuid::new_v4()));
     let repo = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
     let http = Arc::new(FakeTelegram::default());
     let secret = "test-secret";
@@ -130,8 +130,8 @@ async fn addressed_and_text_checkins_are_idempotent_and_errors_are_visible() {
         webhook_url:String::new(), mode:"polling".into(), is_active:true, last_error:None, created_at:1, updated_at:1 };
     let settings = GroupSettings { checkin_auto_delete_secs:0,
         checkin_success_template:"签到成功".into(), checkin_duplicate_template:"已经签到".into(),
-        points_levels: vec![teleops_core::models::PointsLevel {label:"初阶".into(), min_points:0},
-            teleops_core::models::PointsLevel {label:"进阶".into(), min_points:10}],
+        points_levels: vec![tagebot_core::models::PointsLevel {label:"初阶".into(), min_points:0},
+            tagebot_core::models::PointsLevel {label:"进阶".into(), min_points:10}],
         ..GroupSettings::default() };
     let group = GroupRecord { id:"group".into(), bot_id:"bot".into(), tg_chat_id:-1001234567890,
         title:"Group".into(), chat_type:"supergroup".into(), is_forum:false, is_active:true, settings, created_at:1, updated_at:1 };
@@ -195,7 +195,7 @@ async fn addressed_and_text_checkins_are_idempotent_and_errors_are_visible() {
     assert!(http.calls.lock().unwrap().last().unwrap()["text"].as_str().unwrap().contains("尚未开启签到"));
     assert!(repo.list_points_ledger("group",Some(15),100).await.unwrap().is_empty());
     let mut changed = group.settings.clone();
-    changed.points_levels = vec![teleops_core::models::PointsLevel {label:"新标签".into(), min_points:0}];
+    changed.points_levels = vec![tagebot_core::models::PointsLevel {label:"新标签".into(), min_points:0}];
     repo.update_group_settings("group", &changed).await.unwrap();
     process_update(&state, &bot, update(9, 11, "/level@MyBot")).await.unwrap();
     let text = http.calls.lock().unwrap().last().unwrap()["text"].as_str().unwrap().to_string();
@@ -206,7 +206,7 @@ async fn addressed_and_text_checkins_are_idempotent_and_errors_are_visible() {
 
 #[tokio::test]
 async fn keyword_rewards_support_captions_and_single_characters_with_shared_limits() {
-    let path = std::env::temp_dir().join(format!("teleops-keyword-engine-{}.db", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-keyword-engine-{}.db", Uuid::new_v4()));
     let repo = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
     let http = Arc::new(FakeTelegram::default());
     let secret = "test-secret";

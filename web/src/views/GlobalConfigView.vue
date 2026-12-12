@@ -11,11 +11,13 @@ const auth = useAuthStore()
 const message = useMessage()
 const loading = ref(false)
 const settings = ref<any>(null)
+const bots = ref<any[]>([])
 
 onMounted(async () => {
   try {
-    const res = await apiFetch('/api/system/settings')
+    const [res, botResult] = await Promise.all([apiFetch('/api/system/settings'), apiFetch('/api/bots')])
     settings.value = res.settings
+    bots.value = (botResult.bots || []).filter((bot: any) => bot.is_active && bot.tg_bot_id > 0 && bot.username)
   } catch (e: any) {
     message.error(e.message)
   }
@@ -60,6 +62,28 @@ async function save() {
         <NFormItem label="后台全局公告">
           <NInput v-model:value="settings.global_announcement" type="textarea" :rows="2" />
         </NFormItem>
+
+        <NDivider title-placement="left">Telegram 网页登录与群级授权</NDivider>
+        <NAlert type="info" class="mb-4">
+          登录身份由 Telegram Login Widget 签名验证。启用前，请在 BotFather 对所选机器人执行 /setdomain，填写站点公网域名（不带协议和路径）。群主从对应机器人的私聊群组菜单进入网页登录。
+        </NAlert>
+        <NFormItem label="启用 Telegram 登录">
+          <NSwitch v-model:value="settings.telegram_login_enabled" />
+        </NFormItem>
+        <NFormItem label="网页登录机器人">
+          <NSelect
+            v-model:value="settings.telegram_login_bot_id"
+            :options="bots.map(bot => ({ label: `${bot.name} · @${bot.username}`, value: bot.id }))"
+            placeholder="选择用于 Telegram 身份验证的机器人"
+            clearable
+          />
+        </NFormItem>
+        <NFormItem label="群主申请需超级管理员审批">
+          <NSwitch v-model:value="settings.telegram_owner_approval_required" />
+        </NFormItem>
+        <p class="mb-5 text-xs leading-5 text-slate-500">
+          开启审批时，新接入群的群主或群管理员需由超级管理员批准后才能管理。关闭审批后，仅 Telegram 当前身份为群主（creator）的用户可自动获得该群权限；普通群管理员仍需超级管理员单独授权。任何授权只绑定一个具体群组。
+        </p>
 
         <NDivider title-placement="left">新接入群组默认模板（签到/积分/验证）</NDivider>
         <NFormItem label="默认开启入群验证">

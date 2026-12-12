@@ -1,6 +1,6 @@
-# TeleOps
+# TageBot
 
-TeleOps 是面向 Telegram 群组和频道的运营管理平台，提供机器人接入、群管理、积分、商城和抽奖功能。项目使用 Rust 和 Vue 3，支持 Docker 部署，可使用 SQLite 或外部 PostgreSQL。
+TageBot 是面向 Telegram 群组和频道的运营管理平台，提供机器人接入、群管理、积分、商城和抽奖功能。项目使用 Rust 和 Vue 3，支持 Docker 部署，可使用 SQLite 或外部 PostgreSQL。
 
 查看[更新记录](CHANGELOG.md)。
 
@@ -61,6 +61,12 @@ bash scripts/upgrade.sh
 3. 在顶部选择目标群组。超级管理员可在用户管理中向后台账号授予群组管理权限。
 4. 群管理员先私聊机器人发送 `/start`，再发送 `/admin` 查看可管理的群。群内指令及其适用范围可在后台“群管与成员指令表”查看。
 
+### Telegram 网页登录与群组授权
+
+超级管理员可在“全局系统配置 → Telegram 网页登录与群级授权”选择登录机器人并开启 Telegram 登录。使用前，需在 BotFather 对该机器人执行 `/setdomain`，绑定后台站点的 HTTPS 域名。群管理员私聊对应机器人并发送 `/admin`，从具体群组行点击“网页管理”即可登录。
+
+新群主的访问申请默认需要超级管理员审批。审批后只获得申请对应群组的管理权限；普通群管理员始终需要超级管理员明确授权。关闭“群主申请需超级管理员审批”后，只有 Telegram 当前确认的群主身份可以自动获得该群权限。已有用户名密码账号可先在“账号安全”中绑定 Telegram；绑定操作要求当前密码，启用 TOTP 时还需提供动态验证码。
+
 群内管理员可回复成员消息发送 `加积分 50`、`扣积分 20` 或 `查积分`，也可使用 `/addpoints`、`/removepoints`、`/ban`、`/mute` 等命令。多机器人群建议使用 `@机器人用户名` 或 `/命令@机器人用户名` 指定机器人。成员处罚需要机器人具备相应 Telegram 权限。匿名管理员的操作结果在群内公开显示，积分调整回复约 30 秒后删除。Telegram 不提供匿名操作者个人身份及单项权限，匿名命令按群身份执行并记录，请谨慎授予管理员匿名发言权限。
 
 可在后台配置宵禁指令、等级权限白名单、举报口令和抽奖报名口令。默认宵禁指令为“下课”开启、“上课”解除，需在群宵禁管理中启用。邀请链接由成员私聊机器人发送“邀请”获取。
@@ -83,7 +89,7 @@ bash scripts/upgrade.sh
 ## 开发与测试
 
 ```bash
-cargo test -p teleops-core -p teleops-server --locked
+cargo test -p tagebot-core -p tagebot-server --locked
 cd web
 npm ci
 npm test

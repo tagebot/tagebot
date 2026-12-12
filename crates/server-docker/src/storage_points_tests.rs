@@ -16,7 +16,7 @@ fn entry(id: &str, delta: i64) -> PointsLedger {
 }
 
 async fn fixture() -> (Arc<SqliteStorage>, std::path::PathBuf) {
-    let path = std::env::temp_dir().join(format!("teleops-points-{}.db", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-points-{}.db", Uuid::new_v4()));
     let repo = SqliteStorage::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();

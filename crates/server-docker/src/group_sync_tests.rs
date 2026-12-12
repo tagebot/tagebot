@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use axum::{extract::{Path, State}, Json};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use teleops_core::{
+use tagebot_core::{
     api::{bot_group_sync::{sync_group, SyncGroupReq}, middleware::AuthUser},
     crypto::{encrypt_aes_gcm, JwtClaims},
     error::{AppError, AppResult},
@@ -37,7 +37,7 @@ async fn request(state: &AppState, owner: &str, id: &str) -> AppResult<Json<Valu
 
 #[tokio::test]
 async fn manual_group_sync_requires_ownership_and_current_membership() {
-    let path = std::env::temp_dir().join(format!("teleops-group-sync-{}.db", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-group-sync-{}.db", Uuid::new_v4()));
     let storage = Arc::new(SqliteStorage::connect(&format!("sqlite://{}", path.display())).await.unwrap());
     let secret = "test-secret";
     let bot = BotRecord {id:"bot".into(),owner_user_id:"owner".into(),name:"test".into(),username:"testbot".into(),

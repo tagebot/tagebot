@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 async fn fixture(stock: i64, users: i64, balance: i64) -> (SqlitePool, PathBuf) {
-    let path = std::env::temp_dir().join(format!("teleops-mall-test-{}.sqlite", Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("tagebot-mall-test-{}.sqlite", Uuid::new_v4()));
     let opts = SqliteConnectOptions::new()
         .filename(&path)
         .create_if_missing(true)
@@ -15,15 +15,15 @@ async fn fixture(stock: i64, users: i64, balance: i64) -> (SqlitePool, PathBuf) 
         .connect_with(opts)
         .await
         .unwrap();
-    sqlx::raw_sql(teleops_core::INIT_SQL)
+    sqlx::raw_sql(tagebot_core::INIT_SQL)
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::raw_sql(teleops_core::ENHANCEMENTS_SQL)
+    sqlx::raw_sql(tagebot_core::ENHANCEMENTS_SQL)
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::raw_sql(teleops_core::PHASE2_SQL)
+    sqlx::raw_sql(tagebot_core::PHASE2_SQL)
         .execute(&pool)
         .await
         .unwrap();

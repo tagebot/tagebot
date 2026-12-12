@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use send_wrapper::SendWrapper;
 use serde_json::Value;
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::traits::HttpClient;
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::traits::HttpClient;
 use worker::{Fetch, Headers, Method, Request, RequestInit};
 
 pub struct CfHttpClient;

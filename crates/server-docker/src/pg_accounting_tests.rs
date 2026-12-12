@@ -1,8 +1,8 @@
 //! Explicit integration test against a disposable PostgreSQL database.
 use crate::{pg_mall_accounting, pg_points_transfer, pg_redpacket_accounting, storage_postgres::PostgresStorage};
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use teleops_core::models::{MallRedeemOutcome, RedPacket, RedPacketClaim};
-use teleops_core::{error::AppError, traits::StorageRepo};
+use tagebot_core::models::{MallRedeemOutcome, RedPacket, RedPacketClaim};
+use tagebot_core::{error::AppError, traits::StorageRepo};
 use uuid::Uuid;
 
 async fn scalar(pool: &PgPool, sql: &str, group: &str) -> i64 {

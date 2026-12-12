@@ -4,8 +4,8 @@
 //! Telegram calls must happen after these functions return successfully.
 
 use sqlx::{postgres::PgRow, Row, Postgres, PgPool, Transaction};
-use teleops_core::error::{AppError, AppResult};
-use teleops_core::models::{RedPacket, RedPacketClaim};
+use tagebot_core::error::{AppError, AppResult};
+use tagebot_core::models::{RedPacket, RedPacketClaim};
 use uuid::Uuid;
 
 fn storage_error(err: sqlx::Error) -> AppError {

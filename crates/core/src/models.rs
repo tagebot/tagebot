@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSettings {
-    #[serde(default = "default_site_name")]
+    #[serde(default = "default_site_name", deserialize_with = "deserialize_site_name")]
     pub site_name: String,
     #[serde(default)]
     pub default_public_url: String,
@@ -13,14 +13,33 @@ pub struct SystemSettings {
     #[serde(default)]
     pub global_announcement: String,
     #[serde(default)]
+    pub telegram_login_enabled: bool,
+    #[serde(default)]
+    pub telegram_login_bot_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub telegram_owner_approval_required: bool,
+    #[serde(default)]
     pub default_group_settings: GroupSettings,
 }
 
 fn default_site_name() -> String {
-    "TeleOps — Telegram 社群运营管理平台".to_string()
+    "TageBot — Telegram 社群运营管理平台".to_string()
 }
+
+fn deserialize_site_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let site_name = String::deserialize(deserializer)?;
+    Ok(site_name.replace("TeleOps", "TageBot"))
+}
+
 fn default_max_bots() -> i64 {
     5
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for SystemSettings {
@@ -31,6 +50,9 @@ impl Default for SystemSettings {
             max_bots_per_tenant: default_max_bots(),
             allow_tenant_broadcast: true,
             global_announcement: String::new(),
+            telegram_login_enabled: false,
+            telegram_login_bot_id: None,
+            telegram_owner_approval_required: true,
             default_group_settings: GroupSettings::default(),
         }
     }
@@ -58,6 +80,19 @@ pub struct GroupAccessGrant {
     pub user_id: String,
     pub granted_by: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramGroupAccessRequest {
+    pub group_id: String,
+    pub tg_chat_id: i64,
+    pub telegram_id: i64,
+    pub telegram_username: String,
+    pub display_name: String,
+    pub status: String,
+    pub requested_at: i64,
+    pub reviewed_by: Option<String>,
+    pub reviewed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

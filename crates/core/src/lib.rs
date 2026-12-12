@@ -19,3 +19,4 @@ pub const CUSTOM_MEMBER_TAGS_SQL: &str = include_str!("../../../migrations/0009_
 pub const GROUP_ACCESS_GRANTS_SQL: &str = include_str!("../../../migrations/0010_group_access_grants.sql");
 pub const LEVEL_PERMISSION_WHITELIST_SQL: &str = include_str!("../../../migrations/0011_level_permission_whitelist.sql");
 pub const GROUP_CURFEW_SQL: &str = include_str!("../../../migrations/0012_group_curfew.sql");
+pub const TELEGRAM_GROUP_ACCESS_REQUESTS_SQL: &str = include_str!("../../../migrations/0013_telegram_group_access_requests.sql");

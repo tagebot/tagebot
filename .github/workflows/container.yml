@@ -19,19 +19,19 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: teleops_ci
+          POSTGRES_USER: tagebot_ci
           POSTGRES_PASSWORD: disposable-ci-password
-          POSTGRES_DB: teleops_ci
+          POSTGRES_DB: tagebot_ci
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U teleops_ci -d teleops_ci"
+          --health-cmd "pg_isready -U tagebot_ci -d tagebot_ci"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
     env:
-      TEST_POSTGRES_URL: postgres://teleops_ci:disposable-ci-password@localhost:5432/teleops_ci?sslmode=disable
-      TELEOPS_TEST_POSTGRES_URL: postgres://teleops_ci:disposable-ci-password@localhost:5432/teleops_ci?sslmode=disable
+      TEST_POSTGRES_URL: postgres://tagebot_ci:disposable-ci-password@localhost:5432/tagebot_ci?sslmode=disable
+      TAGEBOT_TEST_POSTGRES_URL: postgres://tagebot_ci:disposable-ci-password@localhost:5432/tagebot_ci?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1; SHA-256 and PR merge refs
         with:
@@ -50,9 +50,9 @@ jobs:
         run: cargo test --workspace --locked
       - name: Test PostgreSQL storage and transactions
         run: |
-          cargo test -p teleops-server --locked postgres_tests -- --ignored
-          cargo test -p teleops-server --locked pg_accounting_concurrency -- --ignored
-          cargo test -p teleops-server --locked postgres_lottery_join -- --ignored
+          cargo test -p tagebot-server --locked postgres_tests -- --ignored
+          cargo test -p tagebot-server --locked pg_accounting_concurrency -- --ignored
+          cargo test -p tagebot-server --locked postgres_lottery_join -- --ignored
       - name: Test upgrade and backup scripts
         run: |
           bash -n scripts/upgrade.sh
@@ -124,7 +124,7 @@ jobs:
             ${{ steps.meta.outputs.labels }}
             io.tagebot.application.version=${{ steps.version.outputs.version }}
           build-args: |
-            TELEOPS_BUILD_VERSION=${{ steps.version.outputs.version }}
+            TAGEBOT_BUILD_VERSION=${{ steps.version.outputs.version }}
           cache-from: type=gha
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
       - name: Record published digest

@@ -231,7 +231,7 @@ async function deleteBot(id: string) {
       if (removedGroupIds.has(groupStore.currentGroupId) || groupStore.currentGroup?.bot_id === id) {
         groupStore.currentGroupId = ''
         groupStore.currentGroup = null
-        localStorage.removeItem('teleops_current_group_id')
+        localStorage.removeItem('tagebot_current_group_id')
       }
       message.warning('机器人已删除，但群组列表刷新失败，请刷新页面重试')
     }
