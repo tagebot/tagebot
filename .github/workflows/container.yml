@@ -43,7 +43,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
       - name: Test PostgreSQL storage and transactions

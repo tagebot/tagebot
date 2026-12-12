@@ -17,8 +17,12 @@ fn build_state(env: &Env) -> Result<AppState> {
         .or_else(|_| env.var("APP_SECRET"))
         .map(|v| v.to_string())
         .map_err(|_| Error::RustError("APP_SECRET is required; existing installations must keep their current key".into()))?;
-    if app_secret.trim().is_empty() {
-        return Err(Error::RustError("APP_SECRET must not be empty".into()));
+    if app_secret.trim().is_empty()
+        || app_secret.trim() == "CHANGE_ME_TO_A_UNIQUE_RANDOM_SECRET"
+    {
+        return Err(Error::RustError(
+            "APP_SECRET must be set to a unique secret; do not use the example placeholder".into(),
+        ));
     }
     let public_url = env
         .var("PUBLIC_URL")

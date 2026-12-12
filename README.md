@@ -10,6 +10,12 @@ TeleOps 是面向 Telegram 群组和频道的运营管理平台，提供机器�
 - **商城与抽奖**：商品兑换、核销、活动条件和自定义报名口令。
 - **AI 自动回复**：按群配置兼容 Chat Completions 的第三方接口、系统设定和请求间隔，明确 @机器人或回复机器人时触发。
 
+## Cloudflare 一键部署
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2Ftagebot%2Ftagebot)
+
+Cloudflare 部署和升级步骤见[中文说明](docs/cloudflare-deployment.zh-CN.md)，以及 [English guide](docs/cloudflare-deployment.en.md)。Cloudflare 按钮会将公开仓库复制到您的 GitHub 账号，并为 Worker 配置 Workers Builds；构建流程会生成 Web 页面和 Rust/Wasm Worker，并在发布时应用 D1 数据库迁移。
+
 ## Docker 部署
 
 需要 Docker、Docker Compose 和 Python 3。从项目目录准备配置：

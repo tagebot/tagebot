@@ -3,9 +3,6 @@
   "name": "teleops-bot",
   "main": "crates/worker-cf/build/worker/shim.mjs",
   "compatibility_date": "2025-05-01",
-  "build": {
-    "command": "cargo install -q worker-build && worker-build --release crates/worker-cf"
-  },
   "assets": {
     "directory": "./web/dist",
     "binding": "ASSETS",
@@ -16,7 +13,7 @@
     {
       "binding": "DB",
       "database_name": "teleops-db",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "database_id": "00000000000000000000000000000000",
       "migrations_dir": "migrations"
     }
   ],
@@ -24,6 +21,6 @@
     "crons": ["* * * * *"]
   },
   "vars": {
-    "PUBLIC_URL": "https://teleops-bot.your-subdomain.workers.dev"
+    "PUBLIC_URL": ""
   }
 }

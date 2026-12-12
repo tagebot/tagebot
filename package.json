@@ -1,0 +1,29 @@
+{
+  "name": "teleops-cloudflare-worker",
+  "private": true,
+  "packageManager": "npm@10.9.2",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build:web": "npm --prefix web ci --no-audit --no-fund && npm --prefix web run build",
+    "build:worker": "bash scripts/build-worker-cf.sh",
+    "build": "npm run build:web && npm run build:worker",
+    "db:migrate": "wrangler d1 migrations apply DB --remote",
+    "deploy": "npm run db:migrate && wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  },
+  "cloudflare": {
+    "bindings": {
+      "APP_SECRET": {
+        "description": "Required encryption key. Generate a unique value with `openssl rand -hex 32`. Keep it safe and unchanged across upgrades."
+      },
+      "PUBLIC_URL": {
+        "description": "Optional public HTTPS origin of this Worker or its custom domain; used to build webhook and management links. Set it in wrangler.jsonc before deploying."
+      }
+    }
+  }
+}
