@@ -2144,6 +2144,49 @@ impl StorageRepo for SqliteStorage {
         Ok(())
     }
 
+    async fn delete_lottery_if_inactive(&self, id: &str) -> AppResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(map_err)?;
+        // Serialize against enrollment and draw operations before checking status.
+        sqlx::query("UPDATE lotteries SET id=id WHERE id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM lotteries WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        if status.as_deref() == Some("active") || status.is_none() {
+            tx.commit().await.map_err(map_err)?;
+            return Ok(false);
+        }
+
+        sqlx::query("DELETE FROM scheduled_jobs WHERE job_type='lottery_draw' AND json_extract(payload_json,'$.lottery_id')=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        sqlx::query("DELETE FROM lottery_entries WHERE lottery_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        sqlx::query("DELETE FROM lottery_prizes WHERE lottery_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+        let deleted = sqlx::query("DELETE FROM lotteries WHERE id=? AND status<>'active'")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?
+            .rows_affected() == 1;
+        tx.commit().await.map_err(map_err)?;
+        Ok(deleted)
+    }
+
     async fn add_lottery_prize(&self, p: &LotteryPrize) -> AppResult<()> {
         sqlx::query(
             "INSERT INTO lottery_prizes (id, lottery_id, name, quantity, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)",

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tagebot_core::{
     api::{bot_group_sync::{sync_group, SyncGroupReq}, groups::{get_channel, remove_group, update_channel_title, ChannelTextReq, list_groups, ListGroupsQuery},
-        lotteries::{create_lottery, preview_lottery, CreateLotteryReq, PreviewLotteryReq}, middleware::AuthUser,
+        lotteries::{create_lottery, delete_lottery_record, preview_lottery, CreateLotteryReq, PreviewLotteryReq}, middleware::AuthUser,
         users::{grant_group, list_group_grants, revoke_group}},
     crypto::{encrypt_aes_gcm, JwtClaims}, engine::process_update,
     error::{AppError, AppResult}, models::{BotRecord, GroupRecord, GroupSettings},
@@ -201,8 +201,9 @@ impl HttpClient for FakeTelegram {
                 Ok(json!({"ok":true,"result":{"status":if id == 1 || id == 900 {"administrator"} else {"member"},
                     "can_change_info":id == 900,"user":{"id":id,"is_bot":id == 900,"first_name":"User"}}}))
             }
+            "getChatAdministrators" => Ok(json!({"ok":true,"result":[{"status":"creator","user":{"id":1,"is_bot":false,"first_name":"Group Owner"}}]})),
             "sendMessage" => Ok(json!({"ok":true,"result":{"message_id":123,"date":1,"chat":{"id":body["chat_id"],"type":"private"}}})),
-            "answerCallbackQuery" | "setChatTitle" | "setChatDescription" | "deleteMessage" | "banChatMember" | "unbanChatMember" | "restrictChatMember" => Ok(json!({"ok":true,"result":true})),
+            "answerCallbackQuery" | "setChatTitle" | "setChatDescription" | "deleteMessage" | "banChatMember" | "unbanChatMember" | "restrictChatMember" | "pinChatMessage" => Ok(json!({"ok":true,"result":true})),
             _ => Err(AppError::Telegram(format!("unexpected test method: {method}"))),
         }
     }
@@ -543,6 +544,28 @@ async fn preview_only_reaches_group_admin_and_never_creates_or_enrolls() {
 }
 
 #[tokio::test]
+async fn lottery_preview_defaults_to_the_live_group_owner_and_sends_both_previews() {
+    let (state, repo, http, _bot, group, path) = fixture().await;
+    let request: PreviewLotteryReq = serde_json::from_value(json!({
+        "group_id":group.id,"title":"群主预览活动","prize":"礼品",
+        "conditions":{"announcement_template":"<b>{title}</b>","draw_announcement_template":"<b>{title}</b> {winnersList}"}
+    })).unwrap();
+    let Json(result) = preview_lottery(State(state.clone()), auth("owner"), Json(request)).await.unwrap();
+    assert_eq!(result["recipient"]["id"], 1);
+    assert_eq!(result["recipient"]["name"], "Group Owner");
+    let calls = http.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|(method,_)|method=="getChatAdministrators").count(),1);
+    let sends: Vec<_> = calls.iter().filter(|(method,_)|method=="sendMessage").collect();
+    assert_eq!(sends.len(),2);
+    assert!(sends[0].1["text"].as_str().unwrap().contains("群主预览活动"));
+    assert!(sends[1].1["text"].as_str().unwrap().contains("开奖公告预览"));
+    assert!(sends.iter().all(|(_,body)|body["chat_id"]==1));
+    drop(calls);
+    assert!(repo.list_lotteries(Some(&group.id),None).await.unwrap().is_empty());
+    drop(state); drop(repo); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn lottery_publication_uses_selected_group_and_rejects_mismatched_targets() {
     use tagebot_core::engine::lottery::publish_lottery_to_group;
     let (state, repo, http, bot, mut group, path) = fixture().await;
@@ -561,6 +584,8 @@ async fn lottery_publication_uses_selected_group_and_rejects_mismatched_targets(
     assert_eq!(saved.group_id, group.id);
     assert_eq!(saved.tg_chat_id, group.tg_chat_id);
     assert_eq!(http.calls.lock().unwrap().iter().find(|(method,_)|method=="sendMessage").unwrap().1["chat_id"],group.tg_chat_id);
+    assert_eq!(http.calls.lock().unwrap().iter().filter(|(method,_)|method=="pinChatMessage").count(),1);
+    assert_eq!(http.calls.lock().unwrap().iter().find(|(method,_)|method=="pinChatMessage").unwrap().1["chat_id"],group.tg_chat_id);
     http.calls.lock().unwrap().clear();
     saved.tg_chat_id = other.tg_chat_id;
     assert!(matches!(publish_lottery_to_group(&state,&bot,&mut saved).await,Err(AppError::Conflict(_))));
@@ -570,6 +595,39 @@ async fn lottery_publication_uses_selected_group_and_rejects_mismatched_targets(
     assert!(matches!(publish_lottery_to_group(&state,&bot,&mut saved).await,Err(AppError::Conflict(_))));
     assert!(http.calls.lock().unwrap().is_empty());
     drop(state); drop(repo); let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn super_admin_can_delete_inactive_lottery_without_changing_points_or_ledger() {
+    use tagebot_core::models::{LotteryEntry, ScheduledJob};
+    let (state, repo, _http, _bot, group, path) = fixture().await;
+    let req: CreateLotteryReq = serde_json::from_value(json!({"group_id":group.id,"title":"删除保护测试","prize":"礼品"})).unwrap();
+    let Json(created) = create_lottery(State(state.clone()), auth("owner"), Json(req)).await.unwrap();
+    let lottery_id = created["lottery"]["id"].as_str().unwrap().to_string();
+    let mut lottery = repo.get_lottery(&lottery_id).await.unwrap().unwrap();
+    let root = AuthUser(JwtClaims{sub:"root".into(),username:"root".into(),role:"super_admin".into(),exp:i64::MAX,iat:1,account_version:Some(1)});
+    assert!(matches!(delete_lottery_record(State(state.clone()),auth("owner"),Path(lottery_id.clone())).await,Err(AppError::Forbidden(_))));
+    assert!(matches!(delete_lottery_record(State(state.clone()),root.clone(),Path(lottery_id.clone())).await,Err(AppError::BadRequest(_))));
+
+    repo.atomic_adjust_points(&tagebot_core::models::PointsLedger{id:"lottery-delete-ledger".into(),group_id:group.id.clone(),tg_user_id:77,delta:50,balance_after:50,source:"test_award".into(),remark:"保留流水".into(),created_at:1}).await.unwrap();
+    repo.add_lottery_entry(&LotteryEntry{id:"lottery-delete-entry".into(),lottery_id:lottery_id.clone(),tg_user_id:77,username:"member".into(),display_name:"Member".into(),is_winner:false,prize_name:String::new(),redeem_code:String::new(),redeem_status:String::new(),redeemed_by:String::new(),redeemed_at:None,created_at:1}).await.unwrap();
+    let job_id = "lottery-delete-job";
+    repo.enqueue_job(&ScheduledJob{id:job_id.into(),job_type:"lottery_draw".into(),payload_json:json!({"lottery_id":lottery_id}).to_string(),run_at:chrono::Utc::now().timestamp()+3600,status:"pending".into(),last_error:None,created_at:1}).await.unwrap();
+    lottery.status="cancelled".into();
+    repo.update_lottery(&lottery).await.unwrap();
+
+    let _ = delete_lottery_record(State(state.clone()),root,Path(lottery_id.clone())).await.unwrap();
+    assert!(repo.get_lottery(&lottery_id).await.unwrap().is_none());
+    assert!(repo.list_lottery_entries(&lottery_id).await.unwrap().is_empty());
+    assert!(repo.list_lottery_prizes(&lottery_id).await.unwrap().is_empty());
+    assert_eq!(repo.get_member(&group.id,77).await.unwrap().unwrap().points,50);
+    let ledger=repo.list_points_ledger(&group.id,Some(77),20).await.unwrap();
+    assert_eq!(ledger.len(),1);
+    assert_eq!(ledger[0].id,"lottery-delete-ledger");
+    let db=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect(&format!("sqlite://{}",path.display())).await.unwrap();
+    let pending_jobs:i64=sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_jobs WHERE id=?").bind(job_id).fetch_one(&db).await.unwrap();
+    assert_eq!(pending_jobs,0);
+    drop(db);drop(state);drop(repo);let _=std::fs::remove_file(path);
 }
 
 #[tokio::test]

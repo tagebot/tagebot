@@ -3,24 +3,28 @@ import TelegramEditor from '../components/TelegramEditor.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   NCard, NButton, NModal, NForm, NFormItem, NInput, NInputNumber, NSelect,
-  NTag, NSpace, NEmpty, NTable, NDivider, NSwitch, useMessage
+  NTag, NSpace, NEmpty, NTable, NDivider, NSwitch, NPopconfirm, useMessage
 } from 'naive-ui'
+import { useRoute, useRouter } from 'vue-router'
 import { apiFetch } from '../api/client'
 import { useGroupStore } from '../stores/group'
+import { useAuthStore } from '../stores/auth'
 import { lotteryCommandError, normalizeLotteryCommand } from '../utils/lotteryCommand'
 
 const message = useMessage()
 const groupStore = useGroupStore()
+const auth = useAuthStore()
+const route = useRoute()
+const router = useRouter()
+const isCreateRoute = computed(() => route.name === 'lotteries-create')
 const groups = ref<any[]>([])
 const lotteries = ref<any[]>([])
 const loadingLotteries = ref(false)
 let lotteryRequest = 0
 let entriesRequest = 0
-const showCreate = ref(false)
 const creating = ref(false)
 const republishing = ref<string | null>(null)
 const previewing = ref(false)
-const previewAdminId = ref('')
 const showEntries = ref(false)
 const entries = ref<any[]>([])
 const entriesTitle = ref('')
@@ -48,6 +52,7 @@ const form = ref({
   conditions: {
     join_command: '',
     announcement_template: '',
+    draw_announcement_template: '',
     lottery_mode: 'basic',
     min_join_days: 0,
     min_messages: 0,
@@ -65,9 +70,26 @@ const form = ref({
 const selectedTarget = computed(() => groups.value.find(g => g.id === form.value.group_id && g.is_active))
 
 function openCreate() {
-  form.value.group_id = groups.value.some(g => g.id === groupStore.currentGroupId && g.is_active)
+  const selectedGroupId = groups.value.some(g => g.id === groupStore.currentGroupId && g.is_active)
     ? groupStore.currentGroupId : ''
-  showCreate.value = true
+  form.value = {
+    group_id: selectedGroupId,
+    title: '',
+    description: '',
+    prizes: [{ name: '', quantity: 1 }],
+    cost_points: 0,
+    min_points: 0,
+    draw_type: 'count',
+    max_participants: 20,
+    draw_minutes: 60,
+    conditions: {
+      join_command: '', announcement_template: '', draw_announcement_template: '', lottery_mode: 'basic',
+      min_join_days: 0, min_messages: 0, min_continuous_speech: 0, min_checkins: 0, min_invites: 0,
+      require_username: false, forbid_admins: false, recheck_on_draw: true, min_participants_to_draw: 0,
+      sponsor: '', required_chats: [],
+    },
+  }
+  void router.push('/lotteries/create')
 }
 
 function validTarget() {
@@ -81,7 +103,21 @@ function validTarget() {
 async function loadAll() {
   const request = ++lotteryRequest
   const groupId = groupStore.currentGroupId
-  if (!groupId) { groups.value = []; lotteries.value = []; loadingLotteries.value = false; return }
+  if (!groupId) {
+    lotteries.value = []
+    loadingLotteries.value = true
+    try {
+      const gRes = await apiFetch('/api/groups')
+      if (request === lotteryRequest && !groupStore.currentGroupId) {
+        groups.value = (gRes.groups || []).filter((g: any) => g.chat_type !== 'channel')
+      }
+    } catch (e: any) {
+      if (request === lotteryRequest && !groupStore.currentGroupId) message.error(e.message)
+    } finally {
+      if (request === lotteryRequest) loadingLotteries.value = false
+    }
+    return
+  }
   loadingLotteries.value = true
   try {
     const [gRes, lRes] = await Promise.all([apiFetch('/api/groups'), apiFetch(`/api/lotteries?group_id=${encodeURIComponent(groupId)}`)])
@@ -105,11 +141,18 @@ watch(() => groupStore.currentGroupId, () => {
   lotteries.value = []
   entries.value = []
   showEntries.value = false
-  showCreate.value = false
   commandModal.value.show = false
   prizeModal.value.show = false
+  if (isCreateRoute.value && !form.value.group_id && groupStore.currentGroupId) {
+    form.value.group_id = groupStore.currentGroupId
+  }
   void loadAll()
 }, { immediate: true, flush: 'sync' })
+watch(isCreateRoute, (creatingRoute) => {
+  if (creatingRoute && !form.value.group_id && groupStore.currentGroupId) {
+    form.value.group_id = groupStore.currentGroupId
+  }
+})
 onBeforeUnmount(() => { lotteryRequest++; entriesRequest++ })
 
 function addInitialPrize() {
@@ -151,6 +194,7 @@ function lotteryPayload() {
       conditions: {
         join_command: normalizeLotteryCommand(form.value.conditions.join_command),
         announcement_template: form.value.conditions.announcement_template,
+        draw_announcement_template: form.value.conditions.draw_announcement_template,
         lottery_mode: form.value.conditions.lottery_mode,
         min_join_days: form.value.conditions.min_join_days,
         min_messages: form.value.conditions.min_messages,
@@ -178,13 +222,13 @@ async function previewLottery() {
   if (!validTarget()) return
   const commandError = lotteryCommandError(form.value.conditions.join_command)
   if (commandError) { message.error(commandError); return }
-  if (!/^\d+$/.test(previewAdminId.value.trim())) { message.error('请输入群管理员的 Telegram 数字用户 ID'); return }
   previewing.value = true
   try {
-    await apiFetch('/api/lotteries/preview', {
-      method: 'POST', body: JSON.stringify({ ...lotteryPayload(), admin_tg_user_id: previewAdminId.value.trim() }),
+    const result = await apiFetch('/api/lotteries/preview', {
+      method: 'POST', body: JSON.stringify(lotteryPayload()),
     })
-    message.success('预览已发送，请到机器人私聊查看')
+    const recipient = result.recipient?.name || (result.recipient?.username ? `@${result.recipient.username}` : '当前群主')
+    message.success(`活动卡片和开奖公告预览已私发给群主 ${recipient}`)
   } catch (e: any) { message.error(e.message || '发送预览失败') }
   finally { previewing.value = false }
 }
@@ -210,7 +254,7 @@ async function createLottery() {
       message.success(result.lottery?.group_id && result.lottery.group_id !== groupStore.currentGroupId
         ? '抽奖活动已发布到所选目标群，请切换到该群查看。' : '抽奖活动已创建并发布，可继续管理奖品。')
     }
-    showCreate.value = false
+    await router.replace('/lotteries/list')
     await loadAll()
   } catch (e: any) {
     message.error(e.message)
@@ -223,13 +267,24 @@ async function republishLottery(id: string) {
   if (republishing.value) return
   republishing.value = id
   try {
-    await apiFetch(`/api/lotteries/${id}/publish`, { method: 'POST' })
-    message.success('活动信息已发布到群内')
+    const result = await apiFetch(`/api/lotteries/${id}/publish`, { method: 'POST' })
+    if (result.warning) message.warning(result.warning)
+    else message.success('活动信息已发布并尝试置顶，群内消息会保留')
     await loadAll()
   } catch (e: any) {
     message.error(e.message || '发布活动信息失败')
   } finally {
     republishing.value = null
+  }
+}
+
+async function deleteLottery(id: string) {
+  try {
+    await apiFetch(`/api/lotteries/${id}`, { method: 'DELETE' })
+    message.success('抽奖记录已删除；积分余额和积分流水未改动')
+    await loadAll()
+  } catch (e: any) {
+    message.error(e.message || '删除抽奖记录失败')
   }
 }
 
@@ -327,16 +382,16 @@ async function viewEntries(id: string) {
 
 <template>
   <div class="space-y-4">
-    <div class="flex items-center justify-between">
+    <div v-if="!isCreateRoute" class="flex items-center justify-between">
       <h1 class="text-2xl font-bold text-slate-900">🎁 抽奖活动中心（多奖品 &amp; 条件风控）</h1>
-      <NButton type="primary" :disabled="!groupStore.currentGroupId || loadingLotteries" @click="openCreate">+ 新建抽奖活动</NButton>
+      <NButton type="primary" :disabled="loadingLotteries" @click="openCreate">+ 新建抽奖活动</NButton>
     </div>
 
-    <div v-if="!groupStore.currentGroupId || loadingLotteries || lotteries.length === 0" class="bg-white rounded-xl p-12 shadow-sm">
+    <div v-if="!isCreateRoute && (!groupStore.currentGroupId || loadingLotteries || lotteries.length === 0)" class="bg-white rounded-xl p-12 shadow-sm">
       <NEmpty :description="!groupStore.currentGroupId ? '请先选择管理群组' : loadingLotteries ? '正在加载当前群抽奖活动' : '当前群组暂无抽奖活动'" />
     </div>
 
-    <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4">
+    <div v-else-if="!isCreateRoute" class="grid grid-cols-1 md:grid-cols-2 gap-4">
       <NCard v-for="l in lotteries" :key="l.id" class="rounded-xl shadow-sm">
         <div class="flex items-start justify-between mb-2">
           <div>
@@ -399,13 +454,26 @@ async function viewEntries(id: string) {
           <NButton v-if="l.status === 'active'" size="small" type="error" quaternary @click="cancelLottery(l.id)">
             取消并退分
           </NButton>
+          <NPopconfirm v-if="auth.isSuperAdmin && l.status !== 'active'" @positive-click="deleteLottery(l.id)">
+            <template #trigger>
+              <NButton size="small" type="error" quaternary>删除记录</NButton>
+            </template>
+            删除该活动、奖品和报名记录？群内消息会保留，积分余额与积分流水不会改动。
+          </NPopconfirm>
         </NSpace>
       </NCard>
     </div>
 
-    <!-- Create Lottery Modal -->
-    <NModal v-model:show="showCreate" preset="card" title="新建群抽奖活动" class="max-w-2xl">
+    <div v-else class="space-y-4">
+      <div class="flex items-center justify-between">
+        <h1 class="text-2xl font-bold text-slate-900">新建群抽奖活动</h1>
+        <NButton secondary @click="router.push('/lotteries/list')">返回活动列表</NButton>
+      </div>
+      <NCard class="rounded-xl shadow-sm">
       <NForm>
+        <div class="mb-4 rounded-lg bg-sky-50 p-3 text-sm text-sky-900">
+          活动卡片发布后会保留在群内并自动尝试置顶。活动卡片和开奖公告预览会实时发送给当前群主；群主更换后，下次预览自动使用新群主。群主需先私聊机器人发送 /start。
+        </div>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <NFormItem label="目标群组">
             <NSelect
@@ -537,14 +605,15 @@ async function viewEntries(id: string) {
           <TelegramEditor v-model:value="form.conditions.announcement_template" :rows="5" :maxlength="3000" placeholder="留空使用群组默认模板；支持 Telegram HTML 格式" />
         </NFormItem>
         <p class="mb-4 text-xs text-slate-500">可用变量：{title}、{desc}、{prizeList}、{conditions}、{drawRule}、{participants}、{sponsor}。报名指令说明会自动附加。</p>
-        <NFormItem label="接收预览的群管理员 Telegram 数字 ID">
-          <NInput v-model:value="previewAdminId" placeholder="例如 123456789" />
+        <NFormItem label="开奖后群内公告模板（可选）">
+          <TelegramEditor v-model:value="form.conditions.draw_announcement_template" :rows="5" :maxlength="3000" placeholder="留空继承群组抽奖配置中的开奖消息模板；支持 Telegram HTML 格式" />
         </NFormItem>
-        <p class="mb-3 text-xs text-slate-500">管理员需先私聊该机器人并发送 /start。预览不会创建活动或扣分，可反复修改后重发。</p>
-        <NButton block class="mb-3" :loading="previewing" :disabled="previewing || creating" @click="previewLottery">发送预览到管理员私聊</NButton>
+        <p class="mb-3 text-xs text-slate-500">可用变量：{title}、{total}（参与人数）、{winnerCount}、{winnersList}、{sponsor}、{sponsorLine}。预览会发送活动卡片和一条含示例中奖者的开奖公告，不会创建活动或扣分。</p>
+        <NButton block class="mb-3" :loading="previewing" :disabled="previewing || creating || !selectedTarget" @click="previewLottery">向当前群主发送活动卡片和开奖公告预览</NButton>
         <NButton type="primary" block size="large" :loading="creating" :disabled="creating || previewing" @click="createLottery">创建并发送到群组</NButton>
       </NForm>
-    </NModal>
+      </NCard>
+    </div>
 
     <NModal v-model:show="commandModal.show" preset="card" :title="`参与指令：${commandModal.title}`" class="max-w-md">
       <NForm>

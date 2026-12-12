@@ -122,6 +122,7 @@ pub fn build_api_router(state: AppState) -> Router {
             get(lotteries::list_lotteries).post(lotteries::create_lottery),
         )
         .route("/api/lotteries/preview", post(lotteries::preview_lottery))
+        .route("/api/lotteries/:id", delete(lotteries::delete_lottery_record))
         .route(
             "/api/lotteries/:id/prizes",
             post(lotteries::add_prize),

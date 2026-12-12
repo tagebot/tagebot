@@ -78,6 +78,7 @@ const router = createRouter({
 
         // 7. 抽奖活动中心
         { path: 'lotteries/list', name: 'lotteries-list', component: LotteriesView },
+        { path: 'lotteries/create', name: 'lotteries-create', component: LotteriesView },
         { path: 'lotteries/config', name: 'lotteries-config', component: LotteryGlobalConfigView },
 
         // 8. 平台与安全中心

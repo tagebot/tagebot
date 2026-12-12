@@ -20,3 +20,8 @@ uuid = { version = "1", features = ["v4", "serde", "js"] }
 wasm-bindgen = "0.2"
 worker = { version = "0.5", features = ["http", "d1"] }
 getrandom = { version = "0.2", features = ["js"] }
+
+# Resolver v2 keeps proc-macro host features separate from wasm target features.
+# worker-macros 0.5 uses syn's full AST API without enabling syn/full itself.
+[build-dependencies]
+syn = { version = "2", features = ["full"] }

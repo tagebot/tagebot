@@ -229,6 +229,9 @@ pub trait StorageRepo: Send + Sync {
     async fn get_lottery(&self, id: &str) -> AppResult<Option<Lottery>>;
     async fn list_lotteries(&self, group_id: Option<&str>, owner_user_id: Option<&str>) -> AppResult<Vec<Lottery>>;
     async fn update_lottery(&self, lottery: &Lottery) -> AppResult<()>;
+    /// Delete a completed/cancelled lottery and its entries, prizes and pending draw job.
+    /// Financial ledger rows and member balances must remain untouched.
+    async fn delete_lottery_if_inactive(&self, id: &str) -> AppResult<bool>;
     async fn add_lottery_prize(&self, prize: &LotteryPrize) -> AppResult<()>;
     async fn list_lottery_prizes(&self, lottery_id: &str) -> AppResult<Vec<LotteryPrize>>;
     async fn delete_lottery_prize(&self, prize_id: &str) -> AppResult<()>;

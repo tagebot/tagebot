@@ -533,7 +533,7 @@ impl Default for GroupLotteryConfig {
         Self {
             query_command: default_lottery_query_cmd(),
             query_delete_secs: default_delete_30(),
-            pin_lottery_message: false,
+            pin_lottery_message: true,
             pin_result_message: false,
             participant_template: default_participant_tpl(),
             join_success_template: default_join_success_tpl(),
@@ -1285,6 +1285,9 @@ pub struct LotteryConditions {
     /// Optional per-activity announcement template; empty uses the group template.
     #[serde(default)]
     pub announcement_template: String,
+    /// Optional per-lottery result announcement template; empty uses the group template.
+    #[serde(default)]
+    pub draw_announcement_template: String,
     #[serde(default)]
     pub lottery_mode: String, // basic | task | lotto | points | speech | speech_rank | invite_rank
     #[serde(default)]

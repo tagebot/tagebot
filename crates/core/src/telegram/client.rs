@@ -358,6 +358,11 @@ impl TelegramClient {
         .await
     }
 
+    pub async fn get_chat_administrators(&self, chat_id: i64) -> AppResult<Vec<ChatMember>> {
+        self.call("getChatAdministrators", json!({ "chat_id": chat_id }))
+            .await
+    }
+
     /// `getChat` returns ChatFullInfo; serde ignores its additional fields.
     pub async fn get_chat(&self, chat_id: i64) -> AppResult<Chat> {
         self.call("getChat", json!({ "chat_id": chat_id })).await

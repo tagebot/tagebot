@@ -1752,6 +1752,25 @@ impl StorageRepo for D1Storage {
         Ok(())
     }
 
+    async fn delete_lottery_if_inactive(&self, id: &str) -> AppResult<bool> {
+        let db = &self.db;
+        let statements = vec![
+            db.prepare("DELETE FROM scheduled_jobs WHERE job_type='lottery_draw' AND json_extract(payload_json,'$.lottery_id')=? AND EXISTS (SELECT 1 FROM lotteries WHERE id=? AND status<>'active')")
+                .bind(&[Self::jv_str(id), Self::jv_str(id)]).map_err(d1_err)?,
+            db.prepare("DELETE FROM lottery_entries WHERE lottery_id=? AND EXISTS (SELECT 1 FROM lotteries WHERE id=? AND status<>'active')")
+                .bind(&[Self::jv_str(id), Self::jv_str(id)]).map_err(d1_err)?,
+            db.prepare("DELETE FROM lottery_prizes WHERE lottery_id=? AND EXISTS (SELECT 1 FROM lotteries WHERE id=? AND status<>'active')")
+                .bind(&[Self::jv_str(id), Self::jv_str(id)]).map_err(d1_err)?,
+            db.prepare("DELETE FROM lotteries WHERE id=? AND status<>'active'")
+                .bind(&[Self::jv_str(id)]).map_err(d1_err)?,
+        ];
+        let results = SendWrapper::new(async move { db.batch(statements).await.map_err(d1_err) }).await?;
+        let deleted = results.last()
+            .and_then(|result| result.meta().ok().flatten())
+            .and_then(|meta| meta.changes).unwrap_or(0) == 1;
+        Ok(deleted)
+    }
+
     async fn add_lottery_prize(&self, p: &LotteryPrize) -> AppResult<()> {
         d1_exec!(
             self,

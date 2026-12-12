@@ -86,8 +86,8 @@ const templateCards: Array<{ key: string; label: string; hint: string }> = [
           <NFormItem label="指令删除时间秒（0不删）">
             <NInputNumber v-model:value="cfg.query_delete_secs" :min="0" class="w-full" />
           </NFormItem>
-          <NFormItem label="抽奖消息置顶">
-            <NSwitch v-model:value="cfg.pin_lottery_message" />
+          <NFormItem label="活动消息置顶">
+            <span class="text-sm text-slate-600">发布活动后自动置顶；机器人需要群管理员身份和置顶消息权限。</span>
           </NFormItem>
           <NFormItem label="抽奖结果置顶">
             <NSwitch v-model:value="cfg.pin_result_message" />

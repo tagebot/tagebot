@@ -77,6 +77,113 @@ fn format_sponsor_line(sponsor: &str) -> String {
     }
 }
 
+fn render_draw_announcement(
+    lottery: &Lottery,
+    cfg: &GroupLotteryConfig,
+    total: usize,
+    winner_lines: &str,
+    winner_count: usize,
+) -> String {
+    let sponsor = effective_sponsor(lottery, cfg);
+    let sponsor_line = format_sponsor_line(&sponsor);
+    let custom = lottery.conditions.draw_announcement_template.trim();
+    if !custom.is_empty() {
+        let winners_list = if winner_lines.is_empty() {
+            if total == 0 { "本场暂无参与者" } else { "本场暂无中奖者" }
+        } else {
+            winner_lines
+        };
+        return custom
+            .replace("{title}", &escape_html(&lottery.title))
+            .replace("{total}", &total.to_string())
+            .replace("{winnerCount}", &winner_count.to_string())
+            .replace("{winnersList}", winners_list)
+            .replace("{sponsorLine}", &sponsor_line)
+            .replace("{sponsor}", &escape_html(&sponsor));
+    }
+
+    if total == 0 {
+        cfg.draw_no_participants_template.replace("{title}", &escape_html(&lottery.title))
+    } else if winner_count == 0 {
+        cfg.no_winner_template.replace("{title}", &escape_html(&lottery.title))
+    } else {
+        cfg.draw_result_template
+            .replace("{title}", &escape_html(&lottery.title))
+            .replace("{total}", &total.to_string())
+            .replace("{winnersList}", winner_lines)
+            .replace("{sponsorLine}", &sponsor_line)
+            .replace("{sponsor}", &escape_html(&sponsor))
+    }
+}
+
+/// Build the actual post-draw announcement, honoring an optional per-lottery
+/// template and falling back to group-level templates when it is empty.
+pub fn format_lottery_draw_announcement(
+    lottery: &Lottery,
+    cfg: &GroupLotteryConfig,
+    total: usize,
+    winners: &[LotteryEntry],
+) -> String {
+    let winner_lines = winners.iter().map(|winner| {
+        let link = format!(
+            "<a href=\"tg://user?id={}\">{}</a>",
+            winner.tg_user_id,
+            escape_html(&winner.display_name)
+        );
+        cfg.draw_prize_template
+            .replace("{nickNameLink}", &link)
+            .replace("{prizeName}", &escape_html(&winner.prize_name))
+    }).collect::<Vec<_>>();
+    let render = |visible_count: usize| {
+        let mut visible = winner_lines.iter().take(visible_count).cloned().collect::<Vec<_>>().join("\n");
+        let omitted = winner_lines.len().saturating_sub(visible_count);
+        if omitted > 0 {
+            if !visible.is_empty() { visible.push('\n'); }
+            visible.push_str(&format!("<i>另有 {omitted} 位中奖者，完整名单请查看参与名单。</i>"));
+        }
+        render_draw_announcement(lottery, cfg, total, &visible, winners.len())
+    };
+
+    let full = render(winner_lines.len());
+    if full.chars().count() <= 4096 { return full; }
+
+    // Keep the result message within Telegram's limit while retaining the
+    // winner total and pointing members to the complete list in the dashboard.
+    let mut low = 0usize;
+    let mut high = winner_lines.len();
+    while low < high {
+        let mid = low + (high - low + 1) / 2;
+        if render(mid).chars().count() <= 4096 { low = mid; }
+        else { high = mid - 1; }
+    }
+    render(low)
+}
+
+/// Render a representative result announcement for the private preview flow.
+pub fn format_lottery_draw_preview(lottery: &Lottery, cfg: &GroupLotteryConfig) -> String {
+    let sample_winners = if lottery.prizes.is_empty() {
+        vec![("示例群友", lottery.prize.as_str())]
+    } else {
+        lottery.prizes.iter().take(3).map(|prize| ("示例群友", prize.name.as_str())).collect()
+    };
+    let winner_lines = sample_winners.iter().map(|(name, prize)| {
+        let link = format!("<b>{}</b>", escape_html(name));
+        cfg.draw_prize_template
+            .replace("{nickNameLink}", &link)
+            .replace("{prizeName}", &escape_html(prize))
+    }).collect::<Vec<_>>().join("\n");
+    let mut preview_lottery = lottery.clone();
+    preview_lottery.conditions.draw_announcement_template = if lottery.conditions.draw_announcement_template.trim().is_empty() {
+        // A preview should display the configured result format even when the
+        // activity intentionally inherits the group-level template.
+        cfg.draw_result_template.clone()
+    } else {
+        lottery.conditions.draw_announcement_template.clone()
+    };
+    let text = render_draw_announcement(&preview_lottery, cfg, 12, &winner_lines, sample_winners.len());
+    format!("<b>🎉 开奖公告预览（示例内容，不会开奖）</b>\n\n{text}")
+}
+
 pub fn format_lottery_card(
     lottery: &Lottery,
     cfg: &GroupLotteryConfig,
@@ -230,7 +337,7 @@ pub async fn publish_lottery_to_group(
     state: &AppState,
     bot: &BotRecord,
     lottery: &mut Lottery,
-) -> AppResult<()> {
+) -> AppResult<Option<String>> {
     let group = state.storage.get_group(&lottery.group_id).await?
         .ok_or_else(|| AppError::NotFound("抽奖目标群组不存在".into()))?;
     if group.bot_id != bot.id || lottery.bot_id != bot.id || group.tg_chat_id != lottery.tg_chat_id {
@@ -256,10 +363,17 @@ pub async fn publish_lottery_to_group(
     lottery.tg_message_id = sent.message_id;
     state.storage.update_lottery(lottery).await?;
 
-    // Pin lottery message if enabled
-    if cfg.pin_lottery_message {
-        let _ = tg.pin_chat_message(lottery.tg_chat_id, sent.message_id, false).await;
-    }
+    // New lottery cards are retained in chat and always pinned. Old stored
+    // group settings may still contain pin_lottery_message=false, so do not
+    // let that legacy switch silently disable the new behavior.
+    let pin_warning = match tg.pin_chat_message(lottery.tg_chat_id, sent.message_id, false).await {
+        Ok(true) => None,
+        Ok(false) => Some("活动卡片已发送并保留在群内，但 Telegram 未确认置顶；请确认机器人是群管理员且拥有置顶消息权限（can_pin_messages）。".to_string()),
+        Err(error) => {
+            tracing::warn!(%error, group_id=%group.id, lottery_id=%lottery.id, "Lottery card was published but could not be pinned");
+            Some("活动卡片已发送并保留在群内，但自动置顶失败；请确认机器人是群管理员且拥有置顶消息权限（can_pin_messages）。".to_string())
+        }
+    };
 
     if lottery.draw_type == "time" {
         if let Some(draw_at) = lottery.draw_at {
@@ -275,7 +389,7 @@ pub async fn publish_lottery_to_group(
             state.storage.enqueue_job(&job).await?;
         }
     }
-    Ok(())
+    Ok(pin_warning)
 }
 
 pub async fn refresh_lottery_card(state: &AppState, lottery_id: &str) -> AppResult<()> {
@@ -899,40 +1013,9 @@ pub async fn draw_lottery(state: &AppState, lottery_id: &str) -> AppResult<Vec<L
     lottery.drawn_at = Some(Utc::now().timestamp());
     state.storage.update_lottery(&lottery).await?;
 
-    let sponsor = effective_sponsor(&lottery, &cfg);
-    let sponsor_line = format_sponsor_line(&sponsor);
-
     if let Some(bot) = state.storage.get_bot(&lottery.bot_id).await? {
         if let Ok(tg) = state.tg_client(&bot) {
-            let announce = if total == 0 {
-                cfg.draw_no_participants_template
-                    .replace("{title}", &escape_html(&lottery.title))
-            } else if winners.is_empty() {
-                cfg.no_winner_template
-                    .replace("{title}", &escape_html(&lottery.title))
-            } else {
-                let winner_lines = winners
-                    .iter()
-                    .map(|w| {
-                        let link = format!(
-                            "<a href=\"tg://user?id={}\">{}</a>",
-                            w.tg_user_id,
-                            escape_html(&w.display_name)
-                        );
-                        cfg.draw_prize_template
-                            .replace("{nickNameLink}", &link)
-                            .replace("{prizeName}", &escape_html(&w.prize_name))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
-                cfg.draw_result_template
-                    .replace("{title}", &escape_html(&lottery.title))
-                    .replace("{total}", &total.to_string())
-                    .replace("{winnersList}", &winner_lines)
-                    .replace("{sponsorLine}", &sponsor_line)
-                    .replace("{sponsor}", &escape_html(&sponsor))
-            };
+            let announce = format_lottery_draw_announcement(&lottery, &cfg, total, &winners);
 
             if let Ok(sent_res) = tg
                 .send_message(lottery.tg_chat_id, &announce, Some("HTML"), None, None, None)
@@ -952,8 +1035,8 @@ pub async fn draw_lottery(state: &AppState, lottery_id: &str) -> AppResult<Vec<L
                     .replace("{title}", &escape_html(&lottery.title))
                     .replace("{prizeName}", &escape_html(&w.prize_name))
                     .replace("{redeemCode}", &w.redeem_code)
-                    .replace("{sponsorLine}", &sponsor_line)
-                    .replace("{sponsor}", &escape_html(&sponsor));
+                    .replace("{sponsorLine}", &format_sponsor_line(&effective_sponsor(&lottery, &cfg)))
+                    .replace("{sponsor}", &escape_html(&effective_sponsor(&lottery, &cfg)));
                 let _ = tg
                     .send_message(w.tg_user_id, &dm, Some("HTML"), None, None, None)
                     .await;
