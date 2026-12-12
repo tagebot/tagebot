@@ -1156,6 +1156,24 @@ impl StorageRepo for D1Storage {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn update_auto_reply(&self, r: &AutoReplyRule) -> AppResult<()> {
+        d1_exec!(
+            self,
+            "UPDATE auto_reply_rules SET keyword = ?, match_type = ?, reply_text = ?, delete_trigger = ?, delete_after_secs = ?, priority = ? WHERE id = ? AND group_id = ?",
+            vec![
+                Self::jv_str(&r.keyword),
+                Self::jv_str(&r.match_type),
+                Self::jv_str(&r.reply_text),
+                Self::jv_i64(if r.delete_trigger { 1 } else { 0 }),
+                Self::jv_i64(r.delete_after_secs),
+                Self::jv_i64(r.priority),
+                Self::jv_str(&r.id),
+                Self::jv_str(&r.group_id),
+            ]
+        )?;
+        Ok(())
+    }
+
     async fn delete_auto_reply(&self, id: &str) -> AppResult<()> {
         d1_exec!(self, "DELETE FROM auto_reply_rules WHERE id = ?", vec![Self::jv_str(id)])?;
         Ok(())

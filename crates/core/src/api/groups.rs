@@ -397,10 +397,7 @@ pub async fn create_auto_reply(
     Json(req): Json<CreateAutoReplyReq>,
 ) -> AppResult<Json<Value>> {
     let _ = ensure_group_access(&state, &auth, &group_id).await?;
-    if req.match_type == "regex" {
-        regex::Regex::new(&req.keyword)
-            .map_err(|e| AppError::BadRequest(format!("Invalid regex: {e}")))?;
-    }
+    validate_auto_reply_req(&req)?;
     let rule = AutoReplyRule {
         id: Uuid::new_v4().to_string(),
         group_id,
@@ -415,6 +412,53 @@ pub async fn create_auto_reply(
         created_at: Utc::now().timestamp(),
     };
     state.storage.create_auto_reply(&rule).await?;
+    Ok(Json(json!({ "ok": true, "rule": rule })))
+}
+
+fn validate_auto_reply_req(req: &CreateAutoReplyReq) -> AppResult<()> {
+    if req.keyword.trim().is_empty() {
+        return Err(AppError::BadRequest("触发关键词不能为空".into()));
+    }
+    if req.reply_text.trim().is_empty() {
+        return Err(AppError::BadRequest("回复内容不能为空".into()));
+    }
+    if !matches!(req.match_type.as_str(), "contains" | "exact" | "prefix" | "regex") {
+        return Err(AppError::BadRequest("不支持的匹配方式".into()));
+    }
+    if req.delete_after_secs < 0 {
+        return Err(AppError::BadRequest("自毁时间不能小于 0".into()));
+    }
+    if req.match_type == "regex" {
+        regex::Regex::new(&req.keyword)
+            .map_err(|e| AppError::BadRequest(format!("正则表达式无效: {e}")))?;
+    }
+    Ok(())
+}
+
+pub async fn update_auto_reply(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((group_id, rule_id)): Path<(String, String)>,
+    Json(req): Json<CreateAutoReplyReq>,
+) -> AppResult<Json<Value>> {
+    let _ = ensure_group_access(&state, &auth, &group_id).await?;
+    validate_auto_reply_req(&req)?;
+
+    let mut rule = state
+        .storage
+        .list_auto_replies(&group_id)
+        .await?
+        .into_iter()
+        .find(|rule| rule.id == rule_id)
+        .ok_or_else(|| AppError::NotFound("自动回复规则不存在".into()))?;
+    rule.keyword = req.keyword.trim().to_string();
+    rule.match_type = req.match_type;
+    rule.reply_text = req.reply_text;
+    rule.delete_trigger = req.delete_trigger;
+    rule.delete_after_secs = req.delete_after_secs;
+    rule.priority = req.priority;
+
+    state.storage.update_auto_reply(&rule).await?;
     Ok(Json(json!({ "ok": true, "rule": rule })))
 }
 

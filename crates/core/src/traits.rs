@@ -100,6 +100,7 @@ pub trait StorageRepo: Send + Sync {
     // --- Phase 1 PRD: Auto-Reply Rules & Report Logs ---
     async fn create_auto_reply(&self, rule: &AutoReplyRule) -> AppResult<()>;
     async fn list_auto_replies(&self, group_id: &str) -> AppResult<Vec<AutoReplyRule>>;
+    async fn update_auto_reply(&self, rule: &AutoReplyRule) -> AppResult<()>;
     async fn delete_auto_reply(&self, id: &str) -> AppResult<()>;
     async fn add_report_log(&self, log: &ReportLog) -> AppResult<i64>; // returns total unique reporters for this target_msg_id
 

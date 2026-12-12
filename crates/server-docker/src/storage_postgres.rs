@@ -1005,6 +1005,24 @@ impl StorageRepo for PostgresStorage {
             .collect())
     }
 
+    async fn update_auto_reply(&self, r: &AutoReplyRule) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE auto_reply_rules SET keyword = $1, match_type = $2, reply_text = $3, delete_trigger = $4, delete_after_secs = $5, priority = $6 WHERE id = $7 AND group_id = $8",
+        )
+        .bind(&r.keyword)
+        .bind(&r.match_type)
+        .bind(&r.reply_text)
+        .bind(if r.delete_trigger { 1_i64 } else { 0_i64 })
+        .bind(r.delete_after_secs)
+        .bind(r.priority)
+        .bind(&r.id)
+        .bind(&r.group_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
     async fn delete_auto_reply(&self, id: &str) -> AppResult<()> {
         sqlx::query("DELETE FROM auto_reply_rules WHERE id = $1")
             .bind(id)

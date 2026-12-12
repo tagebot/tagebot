@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import TelegramEditor from './TelegramEditor.vue'
-import { ref, onMounted, watch } from 'vue'
+import { ref, onMounted, watch, nextTick } from 'vue'
 import {
   NCard, NForm, NFormItem, NSwitch, NInput, NInputNumber, NSelect,
-  NButton, NSpace, NTag, useMessage
+  NButton, NSpace, NTag, NEmpty, useMessage
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
 import ForceSubTargets from './ForceSubTargets.vue'
@@ -19,8 +19,10 @@ const emit = defineEmits<{
 
 const message = useMessage()
 const autoReplies = ref<any[]>([])
+const editingAutoReplyId = ref<string | null>(null)
+const autoReplyForm = ref<HTMLElement | null>(null)
 let autoRepliesRequest = 0
-const newReply = ref({
+const emptyReply = () => ({
   keyword: '',
   match_type: 'contains',
   reply_text: '',
@@ -28,6 +30,7 @@ const newReply = ref({
   delete_after_secs: 0,
   priority: 0,
 })
+const newReply = ref(emptyReply())
 
 function ensureObjects() {
   const s = props.settings
@@ -56,23 +59,45 @@ async function loadAutoReplies() {
 
 watch(() => props.groupId, () => {
   ensureObjects()
-  newReply.value = { keyword: '', match_type: 'contains', reply_text: '', delete_trigger: false, delete_after_secs: 0, priority: 0 }
+  resetAutoReplyForm()
   void loadAutoReplies()
 }, { flush: 'sync' })
 onMounted(loadAutoReplies)
 
-async function addAutoReply() {
-  if (!newReply.value.keyword.trim() || !newReply.value.reply_text.trim()) return
+function resetAutoReplyForm() {
+  editingAutoReplyId.value = null
+  newReply.value = emptyReply()
+}
+
+function editAutoReply(rule: any) {
+  editingAutoReplyId.value = rule.id
+  newReply.value = {
+    keyword: rule.keyword,
+    match_type: rule.match_type,
+    reply_text: rule.reply_text,
+    delete_trigger: Boolean(rule.delete_trigger),
+    delete_after_secs: rule.delete_after_secs ?? 0,
+    priority: rule.priority ?? 0,
+  }
+  void nextTick(() => autoReplyForm.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+}
+
+async function saveAutoReply() {
+  const groupId = props.groupId
+  if (!groupId || !newReply.value.keyword.trim() || !newReply.value.reply_text.trim()) return
+  const ruleId = editingAutoReplyId.value
   try {
-    await apiFetch(`/api/groups/${props.groupId}/auto-replies`, {
-      method: 'POST',
+    await apiFetch(`/api/groups/${groupId}/auto-replies${ruleId ? `/${ruleId}` : ''}`, {
+      method: ruleId ? 'PUT' : 'POST',
       body: JSON.stringify(newReply.value),
     })
-    message.success('自动回复规则已添加')
-    newReply.value = { keyword: '', match_type: 'contains', reply_text: '', delete_trigger: false, delete_after_secs: 0, priority: 0 }
-    await loadAutoReplies()
+    message.success(ruleId ? '自动回复规则已更新' : '自动回复规则已添加')
+    if (props.groupId === groupId) {
+      resetAutoReplyForm()
+      await loadAutoReplies()
+    }
   } catch (e: any) {
-    message.error(e.message)
+    message.error(e.message || '保存自动回复规则失败')
   }
 }
 
@@ -80,6 +105,7 @@ async function deleteAutoReply(id: string) {
   try {
     await apiFetch(`/api/groups/${props.groupId}/auto-replies/${id}`, { method: 'DELETE' })
     message.success('已删除自动回复')
+    if (editingAutoReplyId.value === id) resetAutoReplyForm()
     await loadAutoReplies()
   } catch (e: any) {
     message.error(e.message)
@@ -218,7 +244,7 @@ async function deleteAutoReply(id: string) {
 
     <!-- M3-03 关键词自动回复 -->
     <NCard title="💬 关键词自动回复规则" size="small">
-      <div class="grid grid-cols-1 md:grid-cols-12 gap-2 mb-3">
+      <div ref="autoReplyForm" class="grid grid-cols-1 md:grid-cols-12 gap-2 mb-3">
         <NInput v-model:value="newReply.keyword" placeholder="触发关键词/正则" class="md:col-span-3" size="small" />
         <NSelect
           v-model:value="newReply.match_type"
@@ -231,11 +257,17 @@ async function deleteAutoReply(id: string) {
             { label: '正则', value: 'regex' },
           ]"
         />
-        <TelegramEditor v-model:value="newReply.reply_text" placeholder="回复内容（支持 HTML 与 {user}/{group}）" class="md:col-span-4" />
-        <NInputNumber v-model:value="newReply.delete_after_secs" placeholder="自毁秒" :min="0" class="md:col-span-2" size="small" />
-        <NButton type="primary" size="small" class="md:col-span-1" @click="addAutoReply">添加</NButton>
+        <TelegramEditor v-model:value="newReply.reply_text" placeholder="回复内容（支持 HTML 与 {user}/{group}）" class="md:col-span-5" />
+        <NInputNumber v-model:value="newReply.delete_after_secs" placeholder="回复自毁秒" :min="0" class="md:col-span-2" size="small" />
+        <NInputNumber v-model:value="newReply.priority" placeholder="优先级" class="md:col-span-2" size="small" />
+        <NSpace class="md:col-span-5">
+          <NSwitch v-model:value="newReply.delete_trigger" size="small"><template #checked>删原词</template><template #unchecked>留原词</template></NSwitch>
+          <NButton type="primary" size="small" @click="saveAutoReply">{{ editingAutoReplyId ? '保存修改' : '添加' }}</NButton>
+          <NButton v-if="editingAutoReplyId" size="small" @click="resetAutoReplyForm">取消</NButton>
+        </NSpace>
       </div>
-      <div class="space-y-2">
+      <NEmpty v-if="autoReplies.length === 0" description="暂无自动回复规则" />
+      <div v-else class="space-y-2">
         <div
           v-for="r in autoReplies"
           :key="r.id"
@@ -247,7 +279,10 @@ async function deleteAutoReply(id: string) {
             <NTag v-if="r.delete_after_secs > 0" size="tiny" type="warning" class="ml-1">{{ r.delete_after_secs }}s 自毁</NTag>
             <div class="text-slate-600 mt-1">{{ r.reply_text }}</div>
           </div>
-          <NButton size="tiny" type="error" quaternary @click="deleteAutoReply(r.id)">删除</NButton>
+          <NSpace>
+            <NButton size="tiny" quaternary @click="editAutoReply(r)">编辑</NButton>
+            <NButton size="tiny" type="error" quaternary @click="deleteAutoReply(r.id)">删除</NButton>
+          </NSpace>
         </div>
       </div>
     </NCard>

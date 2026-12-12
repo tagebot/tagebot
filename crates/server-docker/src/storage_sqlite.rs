@@ -1074,6 +1074,24 @@ impl StorageRepo for SqliteStorage {
             .collect())
     }
 
+    async fn update_auto_reply(&self, r: &AutoReplyRule) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE auto_reply_rules SET keyword = ?, match_type = ?, reply_text = ?, delete_trigger = ?, delete_after_secs = ?, priority = ? WHERE id = ? AND group_id = ?",
+        )
+        .bind(&r.keyword)
+        .bind(&r.match_type)
+        .bind(&r.reply_text)
+        .bind(if r.delete_trigger { 1 } else { 0 })
+        .bind(r.delete_after_secs)
+        .bind(r.priority)
+        .bind(&r.id)
+        .bind(&r.group_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_err)?;
+        Ok(())
+    }
+
     async fn delete_auto_reply(&self, id: &str) -> AppResult<()> {
         sqlx::query("DELETE FROM auto_reply_rules WHERE id = ?")
             .bind(id)

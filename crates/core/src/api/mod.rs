@@ -80,7 +80,7 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         .route(
             "/api/groups/:id/auto-replies/:rule_id",
-            delete(groups::delete_auto_reply),
+            put(groups::update_auto_reply).delete(groups::delete_auto_reply),
         )
         .route("/api/groups/:id/invites", get(groups::list_invites))
         .route("/api/groups/:id/red-packets", get(groups::list_red_packets))
