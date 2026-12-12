@@ -22,12 +22,14 @@ test('lottery editor creates, edits and disables per-activity participation comm
   const records = [{ id: 'active', group_id: 'group', bot_id: 'bot-a', title: '周年庆', status: 'active', cost_points: 20, conditions: { join_command: '周年报名' } }, { id: 'finished', group_id: 'group', bot_id: 'bot-a', title: '历史活动', status: 'drawn', conditions: {} }]
   const { reactive } = await import('vue')
   globalThis.__botUiTestGroupStore = reactive({ currentGroupId: 'group' })
+  globalThis.__botUiTestRoute = reactive({ name: 'lotteries-list' })
   const writes = []
   globalThis.__botUiTestApi = async (url, options) => {
     if (!options) return url === '/api/groups' ? { groups: [{ id: 'other', bot_id: 'bot-b', title: '其他群', tg_chat_id: -200, chat_type: 'supergroup', is_active: true }, { id: 'group', bot_id: 'bot-a', title: '测试群', tg_chat_id: -100, chat_type: 'supergroup', is_active: true }] } : { lotteries: records }
     const body = JSON.parse(options.body)
     writes.push({ url, method: options.method, body })
     if (options.method === 'PUT') records[0].conditions.join_command = body.join_command
+    if (url === '/api/lotteries/preview') return { ok: true, recipient: { id: 123, name: '测试群主' } }
     return { ok: true, lottery: records[0] }
   }
   const key = randomUUID()
@@ -40,6 +42,8 @@ test('lottery editor creates, edits and disables per-activity participation comm
     .replace("from 'naive-ui'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../api/client'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../stores/group'", "from './fixtures/bot-ui-stubs.mjs'")
+    .replace("from '../stores/auth'", "from './fixtures/bot-ui-stubs.mjs'")
+    .replace("from 'vue-router'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../utils/lotteryCommand'", `from './.lottery-util-${key}.mjs'`)
   await fs.writeFile(tempView, (await transform(script, { loader: 'ts', format: 'esm' })).code)
   let app
@@ -76,17 +80,19 @@ test('lottery editor creates, edits and disables per-activity participation comm
     assert.equal(writes[1].body.join_command, '')
     button('+ 新建抽奖活动').click()
     await flush()
-    assert.match(document.querySelector('[role="dialog"]').textContent, /发布目标：测试群（-100）/)
+    assert.equal(globalThis.__botUiTestRoute.name, 'lotteries-create')
+    assert.match(document.body.textContent, /发布目标：测试群（-100）/)
     input('例如：参加周年庆 或 /join_event', '参加新活动')
     input('留空使用群组默认模板；支持 Telegram HTML 格式', '<b>{title}</b> {conditions}')
-    input('例如 123456789', '123456789')
+    input('留空继承群组抽奖配置中的开奖消息模板；支持 Telegram HTML 格式', '<b>{title}</b> {winnersList}')
     await nextTick()
-    button('发送预览到管理员私聊').click()
+    button('向当前群主发送活动卡片和开奖公告预览').click()
     await flush()
     assert.equal(writes[2].url, '/api/lotteries/preview')
     assert.equal(writes[2].body.group_id, 'group')
-    assert.equal(writes[2].body.admin_tg_user_id, '123456789')
+    assert.equal(writes[2].body.admin_tg_user_id, undefined)
     assert.equal(writes[2].body.conditions.announcement_template, '<b>{title}</b> {conditions}')
+    assert.equal(writes[2].body.conditions.draw_announcement_template, '<b>{title}</b> {winnersList}')
     await nextTick()
     button('创建并发送到群组').click()
     await flush()
@@ -98,13 +104,15 @@ test('lottery editor creates, edits and disables per-activity participation comm
     globalThis.__botUiTestGroupStore.currentGroupId = 'other'
     button('+ 新建抽奖活动').click()
     await flush()
-    assert.match(document.querySelector('[role="dialog"]').textContent, /发布目标：其他群（-200）/)
+    assert.equal(globalThis.__botUiTestRoute.name, 'lotteries-create')
+    assert.match(document.body.textContent, /发布目标：其他群（-200）/)
   } finally {
     app?.unmount()
     await fs.unlink(tempUtil).catch(() => {})
     await fs.unlink(tempView).catch(() => {})
     delete globalThis.__botUiTestApi
     delete globalThis.__botUiTestGroupStore
+    delete globalThis.__botUiTestRoute
     dom.window.close()
   }
 })

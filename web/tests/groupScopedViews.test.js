@@ -12,6 +12,7 @@ test('lottery list follows group and Bot even when older requests finish later',
   const { createApp, reactive, nextTick } = await import('vue')
   const store = reactive({ currentGroupId: 'a' })
   globalThis.__botUiTestGroupStore = store
+  globalThis.__botUiTestRoute = reactive({ name: 'lotteries-list' })
   const pending = []
   const groups = [{ id:'a', bot_id:'bot-a', title:'共同群', tg_chat_id:-100, chat_type:'supergroup', is_active:true }, { id:'b', bot_id:'bot-b', title:'共同群', tg_chat_id:-100, chat_type:'supergroup', is_active:true }]
   globalThis.__botUiTestApi = url => url === '/api/groups' ? Promise.resolve({groups}) : new Promise(resolve => pending.push({url,resolve}))
@@ -26,6 +27,8 @@ test('lottery list follows group and Bot even when older requests finish later',
     .replace("from 'naive-ui'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../api/client'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../stores/group'", "from './fixtures/bot-ui-stubs.mjs'")
+    .replace("from '../stores/auth'", "from './fixtures/bot-ui-stubs.mjs'")
+    .replace("from 'vue-router'", "from './fixtures/bot-ui-stubs.mjs'")
     .replace("from '../utils/lotteryCommand'", `from './.scoped-util-${key}.mjs'`)
   await fs.writeFile(viewFile,(await transform(script,{loader:'ts',format:'esm'})).code)
   const lottery = (id, group, bot) => ({id,group_id:group,bot_id:bot,title:id,status:'drawn',conditions:{},prizes:[]})
@@ -45,11 +48,11 @@ test('lottery list follows group and Bot even when older requests finish later',
     assert.doesNotMatch(document.body.textContent,/旧A活动/)
     store.currentGroupId=''; await nextTick()
     assert.doesNotMatch(document.body.textContent,/B活动/)
-    assert.equal([...document.querySelectorAll('button')].find(b => b.textContent === '+ 新建抽奖活动').disabled,true)
+    assert.equal([...document.querySelectorAll('button')].find(b => b.textContent === '+ 新建抽奖活动').disabled,false)
     assert.equal(pending.length,2)
   } finally {
     app?.unmount(); await fs.unlink(viewFile).catch(()=>{}); await fs.unlink(utilFile).catch(()=>{})
-    delete globalThis.__botUiTestGroupStore; delete globalThis.__botUiTestApi; dom.window.close()
+    delete globalThis.__botUiTestGroupStore; delete globalThis.__botUiTestApi; delete globalThis.__botUiTestRoute; dom.window.close()
   }
 })
 
