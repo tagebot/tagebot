@@ -8,6 +8,7 @@ pub mod admin_group;
 pub mod admin_feedback;
 pub mod invite;
 pub mod lottery;
+pub mod service_feedback;
 pub mod mall;
 pub mod moderation;
 pub mod pipeline;
@@ -16,7 +17,7 @@ pub mod scheduler;
 pub mod verify;
 
 use crate::error::AppResult;
-use crate::models::{BotRecord, GroupMember, GroupRecord, GroupSettings, ReferralLog};
+use crate::models::{BotRecord, GroupBotCommandConfig, GroupMember, GroupRecord, GroupSettings, ReferralLog};
 use crate::state::AppState;
 use crate::telegram::{BotCommand, Chat, Message, TelegramClient, Update, User as TgUser};
 use crate::telegram::{InlineKeyboardButton, InlineKeyboardMarkup};
@@ -37,6 +38,7 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
         BotCommand { command: "removepoints".into(), description: "管理员回复群友消息扣积分：/removepoints 20".into() },
         BotCommand { command: "checkpoints".into(), description: "管理员回复群友消息查询积分".into() },
         BotCommand { command: "report".into(), description: "回复违规消息举报，可附加理由".into() },
+        BotCommand { command: "hx".into(), description: "赞助商或管理员在开奖群核销中奖码".into() },
         BotCommand { command: "help".into(), description: "查看机器人指令说明".into() },
     ];
     for (command,description) in [
@@ -45,10 +47,90 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
         ("ban","封禁群成员"),("dban","删除消息并封禁"),("unban","解除封禁"),("kick","移出群成员"),
         ("mute","禁言群成员"),("unmute","解除禁言"),("warn","警告群成员"),("unwarn","减少警告"),
         ("resetwarn","清除警告"),("wl","添加风控白名单"),("unwl","移除风控白名单"),("info","查看成员信息"),
-        ("mywins","查看中奖"),("prize","查看奖品"),("verifywin","核销中奖码"),("invite","获取邀请链接"),
+        ("mywins","查看中奖"),("prize","查看奖品"),("experience","提交服务体验报告"),("feedback","提交服务体验报告"),("invite","获取邀请链接"),
         ("invitelink","获取邀请链接"),("invitetop","邀请排行")
     ] { commands.push(BotCommand{command:command.into(),description:description.into()}); }
     commands
+}
+
+const PRIVATE_ONLY_COMMANDS: &[&str] = &[
+    "admin", "myredemptions", "invite", "invitelink", "invitetop", "mywins",
+    "experience", "feedback",
+];
+const DEFAULT_PUBLIC_GROUP_COMMANDS: &[&str] = &[
+    "checkin", "sign", "my", "me", "level", "top", "rank", "shop", "mall", "hb", "use",
+    "report", "help",
+];
+
+/// Commands offered in group chats. Private-only account and redemption
+/// actions remain available in private chat but are not advertised in groups.
+pub fn group_bot_command_catalog() -> Vec<BotCommand> {
+    default_bot_commands()
+        .into_iter()
+        .filter(|command| !PRIVATE_ONLY_COMMANDS.contains(&command.command.as_str()))
+        .collect()
+}
+
+pub fn private_bot_commands() -> Vec<BotCommand> {
+    // Preserve the existing private-chat command menu while group scopes are
+    // narrowed independently.
+    default_bot_commands()
+}
+
+pub fn group_bot_command_visibility(config: &GroupBotCommandConfig, command: &str) -> &'static str {
+    match config.visibility.get(command).map(String::as_str) {
+        Some("members") => "members",
+        Some("admins") => "admins",
+        Some("hidden") => "hidden",
+        _ if DEFAULT_PUBLIC_GROUP_COMMANDS.contains(&command) => "members",
+        _ => "admins",
+    }
+}
+
+pub fn validate_group_bot_command_visibility(config: &GroupBotCommandConfig) -> Result<(), String> {
+    let catalog: std::collections::HashSet<String> = group_bot_command_catalog()
+        .into_iter()
+        .map(|command| command.command)
+        .collect();
+    for (command, visibility) in &config.visibility {
+        if !catalog.contains(command) {
+            return Err(format!("未知的群组机器人指令：{command}"));
+        }
+        if !matches!(visibility.as_str(), "members" | "admins" | "hidden") {
+            return Err(format!("指令 /{command} 的可见范围无效"));
+        }
+    }
+    Ok(())
+}
+
+pub fn group_bot_command_lists(config: &GroupBotCommandConfig) -> (Vec<BotCommand>, Vec<BotCommand>) {
+    let mut members = Vec::new();
+    let mut administrators = Vec::new();
+    for command in group_bot_command_catalog() {
+        match group_bot_command_visibility(config, &command.command) {
+            "members" => {
+                administrators.push(command.clone());
+                members.push(command);
+            }
+            "admins" => administrators.push(command),
+            _ => {}
+        }
+    }
+    (members, administrators)
+}
+
+pub async fn sync_group_bot_commands(
+    tg: &TelegramClient,
+    chat_id: i64,
+    config: &GroupBotCommandConfig,
+) -> AppResult<()> {
+    let (members, administrators) = group_bot_command_lists(config);
+    tg.set_my_commands_scoped(&crate::telegram::BotCommandScope::Chat { chat_id }, &members).await?;
+    tg.set_my_commands_scoped(
+        &crate::telegram::BotCommandScope::ChatAdministrators { chat_id },
+        &administrators,
+    ).await?;
+    Ok(())
 }
 
 pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -> AppResult<()> {
@@ -75,6 +157,8 @@ pub async fn process_update(state: &AppState, bot: &BotRecord, update: Update) -
                     )
                     .await?;
                 }
+            } else if data.starts_with("feedback:") {
+                service_feedback::handle_callback(state,bot,&tg,&cb,data).await?;
             } else if let Some(lid) = data.strip_prefix("lottery:join:") {
                 let valid=state.storage.get_lottery(lid).await?.is_some_and(|lottery|
                     lottery.bot_id==bot.id && cb.message.as_ref().is_some_and(|msg|msg.chat.id==lottery.tg_chat_id));
@@ -267,6 +351,7 @@ async fn handle_private_message(
 ) -> AppResult<()> {
     let Some(sender) = &msg.from else { return Ok(()) };
     let text = msg.text.as_deref().unwrap_or("").trim();
+    if service_feedback::handle_private_message(state,bot,tg,msg,sender).await? {return Ok(());}
 
     let parsed = admin_group::parse_group_command(text, &bot.username);
     if text.starts_with('/') && matches!(parsed, admin_group::ParsedGroupCommand::OtherBot) {
@@ -292,20 +377,24 @@ async fn handle_private_message(
         return Ok(());
     }
 
-    if text == "/mywins" || text == "/prize" || text == "中奖码" || text == "我的中奖" {
-        lottery::handle_my_wins_dm(state, tg, sender).await?;
+    if text == "中奖码" || text == "我的中奖" || text == "中奖" || matches!(&parsed,admin_group::ParsedGroupCommand::Command{command,..} if command=="/mywins"||command=="/prize") {
+        lottery::handle_my_wins_dm(state,&bot.id,tg,sender).await?;
         return Ok(());
     }
-    if let Some(code_args) = text.strip_prefix("/verifywin") {
-        let _ = lottery::handle_sponsor_verify_win_dm(state, tg, sender, code_args).await?;
-        return Ok(());
-    }
-    if let Some(code_args) = text.strip_prefix("/use") {
-        if lottery::handle_sponsor_verify_win_dm(state, tg, sender, code_args).await? {
+    if let admin_group::ParsedGroupCommand::Command{command,args}= &parsed {
+        if command=="/verifywin" {
+            let _=lottery::handle_sponsor_verify_win_dm(state,&bot.id,tg,sender,args).await?;
             return Ok(());
         }
-        mall::handle_use_code_command(state, None, tg, msg, sender, code_args).await?;
-        return Ok(());
+        if command=="/use" {
+            let verify_args:Vec<_>=args.split_whitespace().collect();
+            if verify_args.len()==2 && verify_args[0].parse::<i64>().is_ok() {
+                let _=lottery::handle_sponsor_verify_win_dm(state,&bot.id,tg,sender,args).await?;
+                return Ok(());
+            }
+            mall::handle_use_code_command(state,None,tg,msg,sender,args).await?;
+            return Ok(());
+        }
     }
 
     if let Some(payload) = text.strip_prefix("/start") {
@@ -344,7 +433,7 @@ async fn handle_private_message(
         }
 
         let welcome = format!(
-            "👋 你好 {}！我是 <b>{}</b>（TageBot 社群运营管理机器人）。\n\n将我添加到群组并授予管理员权限，即可开启：\n• 🛡 入群人机验证与防刷风控\n• 📅 每日签到、活跃积分与排行榜\n• 🔗 邀请裂变奖励\n• 🎁 群内互动抽奖\n• 🔗 私聊发送「邀请」获取你的专属链接\n• ⚙️ 管理员私聊发送 <code>/admin</code> 管理群组",
+            "👋 你好 {}！我是 <b>{}</b>（TegetBot 社群运营管理机器人）。\n\n将我添加到群组并授予管理员权限，即可开启：\n• 🛡 入群人机验证与防刷风控\n• 📅 每日签到、活跃积分与排行榜\n• 🔗 邀请裂变奖励\n• 🎁 群内互动抽奖\n• 🔗 私聊发送「邀请」获取你的专属链接\n• ⚙️ 管理员私聊发送 <code>/admin</code> 管理群组",
             sender.mention_html(),
             bot.name
         );
@@ -370,13 +459,14 @@ async fn handle_group_message(
     // group. Other command feedback is addressed only to the initiating user.
     let text=msg.text.as_deref().unwrap_or("").trim();
     let parsed_for_privacy=admin_group::parse_group_message_command(msg,&bot.username);
+    let group_redeem_args=lottery::parse_group_redeem_request(msg,bot);
     // Only commands handled by this bot are cleaned up. Never delete messages
     // addressed to another bot or ordinary conversation.
     let cleanup_command = match &parsed_for_privacy {
         admin_group::ParsedGroupCommand::Command { command, .. } => text.starts_with('/') || !text.starts_with('@')
             || default_bot_commands().iter().any(|item|format!("/{}",item.command)==*command) || command=="/checkpoints",
         _ => false,
-    };
+    } || group_redeem_args.is_some();
     if cleanup_command
         && (msg.from.as_ref().is_some_and(|user| !user.is_bot && user.id > 0 && msg.sender_chat.is_none())
             || admin_group::is_anonymous_group_admin_message(msg)) {
@@ -430,6 +520,10 @@ async fn handle_group_message(
     }
 
     if msg.sender_chat.is_some() {
+        if let Some(code)=group_redeem_args.as_deref() {
+            lottery::handle_sponsor_verify_win_group(state,&bot.id,tg,&group,msg,None,code).await?;
+            return Ok(());
+        }
         if curfew::handle_command(state,bot,&group,tg,msg,None,true).await? { return Ok(()); }
         if level_content::handle_whitelist(state,bot,&group,tg,msg,None,true).await? { return Ok(()); }
         return handle_anonymous_group_message(state, bot, &group, tg, msg).await;
@@ -438,6 +532,11 @@ async fn handle_group_message(
         return Ok(());
     };
     if sender.is_bot {
+        return Ok(());
+    }
+
+    if let Some(code)=group_redeem_args.as_deref() {
+        lottery::handle_sponsor_verify_win_group(state,&bot.id,tg,&group,msg,Some(sender),code).await?;
         return Ok(());
     }
 
@@ -537,7 +636,7 @@ async fn handle_group_message(
             let _ = tg
                 .send_message(
                     group.tg_chat_id,
-                    &format!("⚙️ <b>TageBot Web 管理后台</b>\n点击访问：{}", panel_url),
+                    &format!("⚙️ <b>TegetBot Web 管理后台</b>\n点击访问：{}", panel_url),
                     Some("HTML"),
                     None,
                     Some(msg.message_id),
@@ -563,7 +662,7 @@ async fn handle_group_message(
             return Ok(());
         }
         if cmd == "/help" {
-            let help_text = "📖 <b>TageBot 群管与运营指令</b>\n\n\
+            let help_text = "📖 <b>TegetBot 群管与运营指令</b>\n\n\
                 <b>群友功能：</b>\n\
                 • <code>/checkin</code> 或发送「签到」— 每日签到领积分\n\
                 • <code>/my</code> — 查看个人积分、连签与段位\n\
@@ -584,7 +683,8 @@ async fn handle_group_message(
                 • <code>/ban@机器人用户名</code> 或 <code>@机器人用户名 ban</code> — 指定机器人执行\n\
                 • 回复成员并发送 <code>@机器人用户名 加积分 50</code> 或 <code>@机器人用户名 禁言 10m</code>\n\
                 • 私聊机器人发送 <code>/admin</code> — 查看和配置有权限的群组\n\
-                • <code>/use &lt;核销码&gt;</code> — 核销群友商城兑换码";
+                • <code>/use &lt;核销码&gt;</code> — 核销群友商城兑换码\n\
+                • 回复本机器人在开奖群的消息并发送 <code>核销 1234</code>，或发送 <code>/hx 1234</code> — 核销中奖奖品";
             let _ = tg
                 .send_message(
                     group.tg_chat_id,
@@ -665,6 +765,10 @@ async fn handle_anonymous_group_message(
 ) -> AppResult<()> {
     if !admin_group::is_anonymous_group_admin_message(msg) { return Ok(()); }
     let text = msg.text.as_deref().unwrap_or("").trim();
+    if let Some(code)=lottery::parse_group_redeem_request(msg,bot) {
+        lottery::handle_sponsor_verify_win_group(state,&bot.id,tg,group,msg,None,&code).await?;
+        return Ok(());
+    }
     if pipeline::report_reason(text,&group.settings.report.command,&bot.username).is_some() {
         admin_feedback::send_result(tg,group,msg,"举报需要识别举报人，请切换个人身份后重试。").await;
         return Ok(());
@@ -751,7 +855,30 @@ pub(crate) async fn sync_group_membership(
         return Ok(None);
     }
     state.storage.set_group_membership(&bot.id, chat.id, active).await?;
-    state.storage.get_group_by_chat(&bot.id, chat.id).await
+    let group = state.storage.get_group_by_chat(&bot.id, chat.id).await?;
+    if let Some(group) = group.as_ref() {
+        let sync_result = if !matches!(group.chat_type.as_str(), "group" | "supergroup") {
+            Ok(())
+        } else if active {
+            match state.tg_client(bot) {
+                Ok(tg) => sync_group_bot_commands(&tg, group.tg_chat_id, &group.settings.bot_commands).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            match state.tg_client(bot) {
+                Ok(tg) => {
+                    let member = tg.delete_my_commands_scoped(&crate::telegram::BotCommandScope::Chat { chat_id: chat.id }).await;
+                    let admins = tg.delete_my_commands_scoped(&crate::telegram::BotCommandScope::ChatAdministrators { chat_id: chat.id }).await;
+                    member.and(admins).map(|_| ())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = sync_result {
+            tracing::warn!(group_id=%group.id,error=%error,"Membership changed but Telegram command scopes could not be synchronized");
+        }
+    }
+    Ok(group)
 }
 
 pub(crate) async fn ensure_group(state: &AppState, bot: &BotRecord, chat: &Chat) -> AppResult<GroupRecord> {
@@ -788,7 +915,16 @@ pub(crate) async fn ensure_group(state: &AppState, bot: &BotRecord, chat: &Chat)
         created_at: now,
         updated_at: now,
     };
-    state.storage.upsert_group(&g).await
+    let group = state.storage.upsert_group(&g).await?;
+    if matches!(group.chat_type.as_str(), "group" | "supergroup") {
+        match state.tg_client(bot) {
+            Ok(tg) => if let Err(error) = sync_group_bot_commands(&tg, group.tg_chat_id, &group.settings.bot_commands).await {
+                tracing::warn!(group_id=%group.id,error=%error,"New group registered but Telegram command menu sync failed");
+            },
+            Err(error) => tracing::warn!(group_id=%group.id,error=%error,"New group registered but Telegram client could not be created for command sync"),
+        }
+    }
+    Ok(group)
 }
 
 async fn ensure_member(state: &AppState, group_id: &str, u: &TgUser) -> AppResult<GroupMember> {

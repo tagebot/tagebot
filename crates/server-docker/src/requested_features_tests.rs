@@ -610,7 +610,7 @@ async fn super_admin_can_delete_inactive_lottery_without_changing_points_or_ledg
     assert!(matches!(delete_lottery_record(State(state.clone()),root.clone(),Path(lottery_id.clone())).await,Err(AppError::BadRequest(_))));
 
     repo.atomic_adjust_points(&tagebot_core::models::PointsLedger{id:"lottery-delete-ledger".into(),group_id:group.id.clone(),tg_user_id:77,delta:50,balance_after:50,source:"test_award".into(),remark:"保留流水".into(),created_at:1}).await.unwrap();
-    repo.add_lottery_entry(&LotteryEntry{id:"lottery-delete-entry".into(),lottery_id:lottery_id.clone(),tg_user_id:77,username:"member".into(),display_name:"Member".into(),is_winner:false,prize_name:String::new(),redeem_code:String::new(),redeem_status:String::new(),redeemed_by:String::new(),redeemed_at:None,created_at:1}).await.unwrap();
+    repo.add_lottery_entry(&LotteryEntry{id:"lottery-delete-entry".into(),lottery_id:lottery_id.clone(),tg_user_id:77,username:"member".into(),display_name:"Member".into(),is_winner:false,prize_name:String::new(),redeem_code:String::new(),redeem_status:String::new(),redeemed_by:String::new(),redeemed_at:None,redeem_code_expires_at:None,created_at:1}).await.unwrap();
     let job_id = "lottery-delete-job";
     repo.enqueue_job(&ScheduledJob{id:job_id.into(),job_type:"lottery_draw".into(),payload_json:json!({"lottery_id":lottery_id}).to_string(),run_at:chrono::Utc::now().timestamp()+3600,status:"pending".into(),last_error:None,created_at:1}).await.unwrap();
     lottery.status="cancelled".into();

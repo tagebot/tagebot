@@ -19,11 +19,49 @@ pub struct SystemSettings {
     #[serde(default = "default_true")]
     pub telegram_owner_approval_required: bool,
     #[serde(default)]
+    pub login_security: LoginSecuritySettings,
+    #[serde(default)]
     pub default_group_settings: GroupSettings,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginSecuritySettings {
+    #[serde(default = "default_true")]
+    pub captcha_enabled: bool,
+    /// Show a challenge after this many failed attempts; zero means every login.
+    #[serde(default = "default_captcha_after_failures")]
+    pub captcha_after_failures: i64,
+    #[serde(default = "default_login_failure_limit")]
+    pub max_failed_attempts: i64,
+    #[serde(default = "default_login_window_minutes")]
+    pub failure_window_minutes: i64,
+    #[serde(default = "default_login_ban_minutes")]
+    pub ban_duration_minutes: i64,
+    #[serde(default = "default_telegram_login_link_ttl_minutes")]
+    pub telegram_link_ttl_minutes: i64,
+}
+
+impl Default for LoginSecuritySettings {
+    fn default() -> Self {
+        Self {
+            captcha_enabled: true,
+            captcha_after_failures: default_captcha_after_failures(),
+            max_failed_attempts: default_login_failure_limit(),
+            failure_window_minutes: default_login_window_minutes(),
+            ban_duration_minutes: default_login_ban_minutes(),
+            telegram_link_ttl_minutes: default_telegram_login_link_ttl_minutes(),
+        }
+    }
+}
+
+fn default_captcha_after_failures() -> i64 { 3 }
+fn default_login_failure_limit() -> i64 { 5 }
+fn default_login_window_minutes() -> i64 { 15 }
+fn default_login_ban_minutes() -> i64 { 30 }
+fn default_telegram_login_link_ttl_minutes() -> i64 { 120 }
+
 fn default_site_name() -> String {
-    "TageBot — Telegram 社群运营管理平台".to_string()
+    "TegetBot — Telegram 社群运营管理平台".to_string()
 }
 
 fn deserialize_site_name<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -31,7 +69,7 @@ where
     D: serde::Deserializer<'de>,
 {
     let site_name = String::deserialize(deserializer)?;
-    Ok(site_name.replace("TeleOps", "TageBot"))
+    Ok(site_name.replace("TeleOps", "TegetBot").replace("TageBot", "TegetBot"))
 }
 
 fn default_max_bots() -> i64 {
@@ -49,9 +87,40 @@ impl Default for SystemSettings {
             telegram_login_enabled: false,
             telegram_login_bot_id: None,
             telegram_owner_approval_required: true,
+            login_security: LoginSecuritySettings::default(),
             default_group_settings: GroupSettings::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginIpSecurityState {
+    pub ip_address: String,
+    pub failure_count: i64,
+    pub window_started_at: i64,
+    pub blocked_until: i64,
+    pub manual_block: bool,
+    pub reason: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginCaptchaChallenge {
+    pub id: String,
+    pub ip_address: String,
+    pub answer_hash: String,
+    pub question: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramLoginTicket {
+    pub token_hash: String,
+    pub bot_id: String,
+    pub group_id: String,
+    pub telegram_id: i64,
+    pub expires_at: i64,
+    pub consumed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,11 +563,11 @@ fn default_already_joined_tpl() -> String { "ℹ️ 你已经参与过本次抽�
 fn default_join_failed_tpl() -> String { "❌ 参与失败：{reason}".into() }
 fn default_draw_prize_tpl() -> String { "🎉 {nickNameLink} 获得 {prizeName}".into() }
 fn default_draw_result_tpl() -> String {
-    "🎊 <b>开奖公告：{title}</b>\n\n👥 参与总人数：<b>{total}</b>\n\n🏆 <b>中奖名单</b>：\n{winnersList}\n\n{sponsorLine}".into()
+    "🎊 <b>开奖公告：{title}</b>\n\n👥 参与总人数：<b>{total}</b>\n\n🏆 <b>中奖名单</b>：\n{winnersList}\n\n{sponsorLine}\n\n🤝 赞助商或群管理员请在本群回复机器人消息发送「核销 1234」，或使用 <code>/hx 1234</code>。".into()
 }
 fn default_no_winner_tpl() -> String { "😢 本场活动无人中奖，感谢大家参与！".into() }
 fn default_congrats_dm_tpl() -> String {
-    "🎉 <b>恭喜中奖！</b>\n\n您在抽奖「<b>{title}</b>」中获得了：<b>{prizeName}</b>\n🔑 中奖兑换码：<code>{redeemCode}</code>\n{sponsorLine}\n\n请妥善保管兑换码并联系赞助商或群管理员核销领奖！".into()
+    "🎉 <b>恭喜中奖！</b>\n\n您在抽奖「<b>{title}</b>」中获得了：<b>{prizeName}</b>\n{sponsorLine}\n\n请私聊本群机器人发送「中奖码」获取 15 分钟有效核销码，再由赞助商或群管理员核销。".into()
 }
 fn default_task_lottery_tpl() -> String {
     "🎯 <b>任务抽奖：{title}</b>\n{prizeList}\n\n📋 <b>完成条件即可参与</b>：\n{conditions}\n\n{drawRule}\n📊 当前参与：<b>{participants}</b> 人".into()
@@ -727,6 +796,13 @@ pub struct GroupSettings {
     #[serde(default)]
     pub lottery: GroupLotteryConfig,
 
+    #[serde(default)]
+    pub service_feedback: ServiceFeedbackConfig,
+
+    /// Per-chat Telegram command menu visibility (members/admins/hidden).
+    #[serde(default)]
+    pub bot_commands: GroupBotCommandConfig,
+
     // Phase 2 Engagement Configs
     #[serde(default)]
     pub random_drop: RandomDropConfig,
@@ -734,6 +810,15 @@ pub struct GroupSettings {
     pub speech_streak: SpeechStreakConfig,
     #[serde(default)]
     pub chat_cost: ChatCostConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupBotCommandConfig {
+    /// Command name -> `members`, `admins`, or `hidden`. Missing commands use
+    /// the safe default: common member commands are public, other group
+    /// commands are admin-only.
+    #[serde(default)]
+    pub visibility: std::collections::BTreeMap<String, String>,
 }
 
 fn default_true() -> bool { true }
@@ -854,9 +939,50 @@ impl Default for GroupSettings {
             referral_reward_points: default_referral_points(),
             invite_require_approval: false,
             lottery: GroupLotteryConfig::default(),
+            service_feedback: ServiceFeedbackConfig::default(),
+            bot_commands: GroupBotCommandConfig::default(),
             random_drop: RandomDropConfig::default(),
             speech_streak: SpeechStreakConfig::default(),
             chat_cost: ChatCostConfig::default(),
+        }
+    }
+}
+
+/// Reusable post-service feedback policy. Cases are sourced by a feature such
+/// as lottery redemption; reports are stored independently of that feature.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceFeedbackConfig {
+    pub enabled: bool,
+    pub due_days: i64,
+    /// none | deduct_points | mute | ban
+    pub penalty_action: String,
+    pub penalty_points: i64,
+    pub mute_seconds: i64,
+    pub service_label: String,
+    pub satisfaction_prompt: String,
+    pub service_quality_prompt: String,
+    pub staff_quality_prompt: String,
+    pub report_prompt: String,
+    pub overdue_notice_template: String,
+    pub private_prompt: String,
+}
+
+impl Default for ServiceFeedbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            due_days: 3,
+            penalty_action: "none".into(),
+            penalty_points: 50,
+            mute_seconds: 3600,
+            service_label: "老师服务体验".into(),
+            satisfaction_prompt: "请评价本次体验的整体满意度：".into(),
+            service_quality_prompt: "请评价本次服务质量：".into(),
+            staff_quality_prompt: "请评价老师/服务人员的专业度、沟通与服务态度：".into(),
+            report_prompt: "请补充文字体验报告（最多 2000 字），请勿填写身份证、住址、联系方式等敏感个人信息。".into(),
+            overdue_notice_template: "⚠️ {user} 尚未在规定时间内提交「{service}」体验报告，请私聊本群机器人发送“体验报告”补充反馈。".into(),
+            private_prompt: "请在本群机器人这里完成「{service}」体验报告。".into(),
         }
     }
 }
@@ -1278,7 +1404,7 @@ pub struct RequiredChat {
     pub invite_link: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LotteryConditions {
     #[serde(default)]
     pub join_command: String, // Exact per-activity group enrollment command; empty disables.
@@ -1286,7 +1412,7 @@ pub struct LotteryConditions {
     #[serde(default)]
     pub announcement_template: String,
     /// Optional per-lottery result announcement template; empty uses the group template.
-    #[serde(default)]
+    #[serde(default = "default_lottery_draw_announcement_template")]
     pub draw_announcement_template: String,
     #[serde(default)]
     pub lottery_mode: String, // basic | task | lotto | points | speech | speech_rank | invite_rank
@@ -1312,6 +1438,33 @@ pub struct LotteryConditions {
     pub required_chats: Vec<RequiredChat>, // 必须关注的频道或加入的群组
     #[serde(default)]
     pub sponsor: String, // 开奖赞助商（Telegram 用户名或数字 ID）
+    #[serde(default)]
+    pub require_service_feedback: bool,
+    /// Existing activities keep inheriting the group blacklist for backwards
+    /// compatibility. New activities can turn it off and use a local list.
+    #[serde(default = "default_true")]
+    pub use_group_silent_blacklist: bool,
+    /// Per-activity blacklist snapshot/additions, as comma-separated Telegram
+    /// user IDs. These IDs are always excluded for this activity.
+    #[serde(default)]
+    pub silent_blacklist_user_ids: String,
+}
+
+pub fn default_lottery_draw_announcement_template() -> String {
+    "🎉 <b>开奖结果：{title}</b>\n\n👥 参与人数：<b>{total}</b> 人 · 🏆 中奖人数：<b>{winnerCount}</b> 人\n\n{winnersList}\n{sponsorLine}\n\n📩 中奖者请私聊本群机器人发送「中奖码」获取 15 分钟有效核销码；过期后可重新获取。\n🤝 赞助商或群管理员请在本群回复机器人消息发送「核销 1234」，或使用 <code>/hx 1234</code>。".into()
+}
+
+impl Default for LotteryConditions {
+    fn default() -> Self {
+        Self {
+            join_command:String::new(),announcement_template:String::new(),
+            draw_announcement_template:default_lottery_draw_announcement_template(),lottery_mode:String::new(),
+            min_join_days:0,min_messages:0,min_continuous_speech:0,min_checkins:0,min_invites:0,
+            require_username:false,forbid_admins:false,recheck_on_draw:false,min_participants_to_draw:0,
+            required_chats:Vec::new(),sponsor:String::new(),require_service_feedback:false,
+            use_group_silent_blacklist:true,silent_blacklist_user_ids:String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1369,7 +1522,28 @@ pub struct LotteryEntry {
     #[serde(default)]
     pub redeemed_by: String,
     pub redeemed_at: Option<i64>,
+    #[serde(default)]
+    pub redeem_code_expires_at: Option<i64>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceFeedbackCase {
+    pub id:String,pub group_id:String,pub bot_id:String,pub tg_chat_id:i64,pub tg_user_id:i64,
+    pub display_name:String,pub source_type:String,pub source_id:String,pub service_name:String,pub service_provider:String,
+    pub due_at:i64,pub status:String,pub notice_sent_at:Option<i64>,pub penalty_applied_at:Option<i64>,pub created_at:i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceFeedbackReport {
+    pub id:String,pub case_id:String,pub group_id:String,pub bot_id:String,pub tg_user_id:i64,
+    pub satisfaction_rating:i64,pub service_quality_rating:i64,pub staff_quality_rating:i64,pub report_text:String,pub created_at:i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceFeedbackSession {
+    pub bot_id:String,pub group_id:String,pub tg_user_id:i64,pub case_id:String,pub satisfaction_rating:Option<i64>,
+    pub service_quality_rating:Option<i64>,pub staff_quality_rating:Option<i64>,pub updated_at:i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

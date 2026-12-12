@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod login_security;
 pub mod bots;
 pub mod bot_group_sync;
 pub mod groups;
@@ -8,6 +9,7 @@ pub mod members;
 pub mod middleware;
 pub mod users;
 pub mod webhook;
+pub mod service_feedback;
 
 use crate::state::AppState;
 use axum::{
@@ -40,10 +42,12 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/webhook/:bot_id", post(webhook::telegram_webhook))
         // Auth
         .route("/api/auth/setup-status", get(auth::setup_status))
+        .route("/api/auth/security", get(login_security::security_status))
         .route("/api/auth/setup", post(auth::setup_admin))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/telegram/config", get(auth::telegram_login_config))
         .route("/api/auth/telegram", post(auth::telegram_login))
+        .route("/api/auth/telegram/ticket-login", post(auth::telegram_ticket_login))
         .route("/api/auth/telegram/link", post(auth::link_telegram))
         .route("/api/auth/me", get(auth::me))
         .route("/api/auth/2fa/setup", post(auth::setup_2fa))
@@ -63,6 +67,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/bots/:id/sync-profile", post(bots::sync_profile))
         .route("/api/bots/:id/sync-commands", post(bots::sync_commands))
         .route("/api/bots/:id/sync-group", post(bot_group_sync::sync_group))
+        .route("/api/admin/group-settings-copy", post(groups::copy_group_settings))
         // Groups, Filters & Broadcasts
         .route("/api/groups", get(groups::list_groups))
         .route("/api/groups/:id", get(groups::get_group).delete(groups::remove_group))
@@ -70,6 +75,8 @@ pub fn build_api_router(state: AppState) -> Router {
             "/api/groups/:id/settings",
             put(groups::update_group_settings),
         )
+        .route("/api/groups/:id/commands", get(groups::get_group_commands).put(groups::update_group_commands))
+        .route("/api/groups/:id/commands/sync", post(groups::sync_group_commands))
         .route("/api/groups/:id/channel", get(groups::get_channel).delete(groups::remove_group))
         .route("/api/groups/:id/channel/title", put(groups::update_channel_title))
         .route("/api/groups/:id/channel/description", put(groups::update_channel_description))
@@ -77,6 +84,8 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/groups/:id/curfew", get(groups::get_curfew).post(groups::set_curfew))
         .route("/api/groups/:id/ai", get(groups::get_ai_settings).put(groups::set_ai_settings))
         .route("/api/groups/:id/ai/test", post(groups::test_ai_settings))
+        .route("/api/groups/:id/service-feedback", get(service_feedback::get_settings).put(service_feedback::put_settings))
+        .route("/api/groups/:id/service-feedback/reports", get(service_feedback::list_reports))
         .route(
             "/api/groups/:id/filters",
             get(groups::list_filters).post(groups::create_filter),
@@ -162,6 +171,7 @@ pub fn build_api_router(state: AppState) -> Router {
             "/api/system/settings",
             get(users::get_system_settings).put(users::update_system_settings),
         )
+        .route("/api/system/login-security/ips", get(login_security::list_blocked_ips).post(login_security::set_ip_block))
         // Multi-User & Audit
         .route(
             "/api/users",

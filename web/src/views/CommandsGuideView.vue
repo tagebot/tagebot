@@ -32,6 +32,8 @@ const adminCmds: Command[] = [
   { cmd: '/wl', desc: '回复成员加入风控白名单；/unwl 移出。此名单与等级权限白名单分别管理。' },
   { cmd: '/info', desc: '回复成员查看其在本群的运营信息。' },
   { cmd: '/use', desc: '群管理员在商品所属群发送 /use 核销码，核销商城兑换凭证。' },
+  { cmd: '核销 1234', desc: '回复本机器人在开奖群发送的任意消息，赞助商或群管理员可核销本群中奖码。' },
+  { cmd: '/hx 1234', desc: '在开奖群快速核销中奖码；仅本场赞助商和本群管理员有权限。' },
   { cmd: '/settings', desc: '获取后台入口；也可使用 /panel。需要配置 PUBLIC_URL。' },
 ]
 const privateCmds: Command[] = [
@@ -40,7 +42,6 @@ const privateCmds: Command[] = [
   { cmd: '/mywins', desc: '私聊查看本人中奖凭证；也可使用 /prize。' },
   { cmd: '/myredemptions', desc: '私聊查看本人的商城兑换凭证。' },
   { cmd: '/admin', desc: '管理员私聊查看可管理的群组；也可使用 /manage。' },
-  { cmd: '/verifywin', desc: '获授权的赞助商或管理员私聊发送 /verifywin 中奖码。' },
 ]
 
 const configuredCmds = computed(() => {

@@ -26,6 +26,13 @@ fn map_err(e: sqlx::Error) -> AppError {
     AppError::Storage(e.to_string())
 }
 
+fn lottery_entry_from_row(r:&sqlx::postgres::PgRow)->LotteryEntry {
+    LotteryEntry{id:r.get("id"),lottery_id:r.get("lottery_id"),tg_user_id:r.get("tg_user_id"),username:r.get("username"),display_name:r.get("display_name"),is_winner:r.get::<i64,_>("is_winner")!=0,prize_name:r.try_get("prize_name").unwrap_or_default(),redeem_code:r.try_get::<String,_>("current_redeem_code").or_else(|_|r.try_get("redeem_code")).unwrap_or_default(),redeem_status:r.try_get("redeem_status").unwrap_or_default(),redeemed_by:r.try_get("redeemed_by").unwrap_or_default(),redeemed_at:r.try_get("redeemed_at").ok().flatten(),redeem_code_expires_at:r.try_get("redeem_code_expires_at").ok().flatten(),created_at:r.get("created_at")}
+}
+fn feedback_case_from_row(r:&sqlx::postgres::PgRow)->ServiceFeedbackCase {ServiceFeedbackCase{id:r.get("id"),group_id:r.get("group_id"),bot_id:r.get("bot_id"),tg_chat_id:r.get("tg_chat_id"),tg_user_id:r.get("tg_user_id"),display_name:r.get("display_name"),source_type:r.get("source_type"),source_id:r.get("source_id"),service_name:r.get("service_name"),service_provider:r.get("service_provider"),due_at:r.get("due_at"),status:r.get("status"),notice_sent_at:r.try_get("notice_sent_at").ok().flatten(),penalty_applied_at:r.try_get("penalty_applied_at").ok().flatten(),created_at:r.get("created_at")}}
+fn feedback_report_from_row(r:&sqlx::postgres::PgRow)->ServiceFeedbackReport {ServiceFeedbackReport{id:r.get("id"),case_id:r.get("case_id"),group_id:r.get("group_id"),bot_id:r.get("bot_id"),tg_user_id:r.get("tg_user_id"),satisfaction_rating:r.get("satisfaction_rating"),service_quality_rating:r.get("service_quality_rating"),staff_quality_rating:r.get("staff_quality_rating"),report_text:r.get("report_text"),created_at:r.get("created_at")}}
+fn feedback_session_from_row(r:&sqlx::postgres::PgRow)->ServiceFeedbackSession {ServiceFeedbackSession{bot_id:r.get("bot_id"),group_id:r.get("group_id"),tg_user_id:r.get("tg_user_id"),case_id:r.get("case_id"),satisfaction_rating:r.try_get("satisfaction_rating").ok().flatten(),service_quality_rating:r.try_get("service_quality_rating").ok().flatten(),staff_quality_rating:r.try_get("staff_quality_rating").ok().flatten(),updated_at:r.get("updated_at")}}
+
 fn row_to_user(r: &sqlx::postgres::PgRow) -> User {
     User {
         id: r.get("id"),
@@ -236,6 +243,105 @@ impl StorageRepo for PostgresStorage {
         .await
         .map_err(map_err)?;
         Ok(())
+    }
+
+    async fn get_login_ip_security(&self, ip: &str) -> AppResult<Option<LoginIpSecurityState>> {
+        let row = sqlx::query("SELECT * FROM login_ip_security WHERE ip_address=$1")
+            .bind(ip).fetch_optional(&self.pool).await.map_err(map_err)?;
+        Ok(row.map(|r| LoginIpSecurityState {
+            ip_address: r.get("ip_address"), failure_count: r.get("failure_count"),
+            window_started_at: r.get("window_started_at"), blocked_until: r.get("blocked_until"),
+            manual_block: r.get::<i64, _>("manual_block") != 0, reason: r.get("reason"), updated_at: r.get("updated_at"),
+        }))
+    }
+
+    async fn record_login_ip_failure(&self, ip: &str, now: i64, window: i64, max_failures: i64, ban: i64) -> AppResult<LoginIpSecurityState> {
+        sqlx::query("DELETE FROM login_captcha_challenges WHERE expires_at<=$1").bind(now).execute(&self.pool).await.map_err(map_err)?;
+        sqlx::query("DELETE FROM login_ip_security WHERE manual_block=0 AND updated_at<$1 AND blocked_until<$2")
+            .bind(now.saturating_sub(30 * 86400)).bind(now).execute(&self.pool).await.map_err(map_err)?;
+        sqlx::query("INSERT INTO login_ip_security(ip_address,failure_count,window_started_at,blocked_until,manual_block,reason,updated_at) VALUES($1,1,$2,CASE WHEN $3<=1 THEN $4+$5 ELSE 0 END,0,'',$6) ON CONFLICT(ip_address) DO UPDATE SET failure_count=CASE WHEN login_ip_security.window_started_at<=$7-$8 THEN 1 ELSE login_ip_security.failure_count+1 END, window_started_at=CASE WHEN login_ip_security.window_started_at<=$9-$10 THEN excluded.window_started_at ELSE login_ip_security.window_started_at END, blocked_until=CASE WHEN login_ip_security.manual_block=1 THEN login_ip_security.blocked_until WHEN login_ip_security.window_started_at<=$11-$12 THEN CASE WHEN $13<=1 THEN $14+$15 ELSE 0 END WHEN login_ip_security.failure_count+1>=$16 THEN GREATEST(login_ip_security.blocked_until,$17+$18) ELSE login_ip_security.blocked_until END, updated_at=excluded.updated_at")
+            .bind(ip).bind(now).bind(max_failures).bind(now).bind(ban).bind(now)
+            .bind(now).bind(window).bind(now).bind(window).bind(now).bind(window)
+            .bind(max_failures).bind(now).bind(ban).bind(max_failures).bind(now).bind(ban)
+            .execute(&self.pool).await.map_err(map_err)?;
+        self.get_login_ip_security(ip).await?.ok_or_else(|| AppError::Storage("Login IP state was not persisted".into()))
+    }
+
+    async fn clear_login_ip_failures(&self, ip: &str, _now: i64) -> AppResult<()> {
+        sqlx::query("DELETE FROM login_ip_security WHERE ip_address=$1 AND manual_block=0").bind(ip).execute(&self.pool).await.map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn list_login_ip_security(&self, limit: i64) -> AppResult<Vec<LoginIpSecurityState>> {
+        let rows = sqlx::query("SELECT * FROM login_ip_security ORDER BY manual_block DESC, blocked_until DESC, updated_at DESC LIMIT $1")
+            .bind(limit.clamp(1, 500)).fetch_all(&self.pool).await.map_err(map_err)?;
+        Ok(rows.into_iter().map(|r| LoginIpSecurityState {
+            ip_address: r.get("ip_address"), failure_count: r.get("failure_count"),
+            window_started_at: r.get("window_started_at"), blocked_until: r.get("blocked_until"),
+            manual_block: r.get::<i64, _>("manual_block") != 0, reason: r.get("reason"), updated_at: r.get("updated_at"),
+        }).collect())
+    }
+
+    async fn set_login_ip_block(&self, ip: &str, blocked: bool, reason: &str, now: i64) -> AppResult<()> {
+        if blocked {
+            sqlx::query("INSERT INTO login_ip_security(ip_address,manual_block,reason,updated_at) VALUES($1,1,$2,$3) ON CONFLICT(ip_address) DO UPDATE SET manual_block=1,reason=excluded.reason,updated_at=excluded.updated_at")
+                .bind(ip).bind(reason).bind(now).execute(&self.pool).await.map_err(map_err)?;
+        } else {
+            sqlx::query("UPDATE login_ip_security SET manual_block=0,reason='',failure_count=0,window_started_at=0,blocked_until=0,updated_at=$1 WHERE ip_address=$2")
+                .bind(now).bind(ip).execute(&self.pool).await.map_err(map_err)?;
+        }
+        Ok(())
+    }
+
+    async fn create_login_captcha(&self, challenge: &LoginCaptchaChallenge) -> AppResult<()> {
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query("DELETE FROM login_captcha_challenges WHERE expires_at<=$1").bind(now).execute(&self.pool).await.map_err(map_err)?;
+        sqlx::query("INSERT INTO login_captcha_challenges(id,ip_address,answer_hash,question,expires_at) VALUES($1,$2,$3,$4,$5)")
+            .bind(&challenge.id).bind(&challenge.ip_address).bind(&challenge.answer_hash).bind(&challenge.question).bind(challenge.expires_at)
+            .execute(&self.pool).await.map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_active_login_captcha(&self, ip: &str, now: i64) -> AppResult<Option<LoginCaptchaChallenge>> {
+        let row = sqlx::query("SELECT id,ip_address,answer_hash,question,expires_at FROM login_captcha_challenges WHERE ip_address=$1 AND expires_at>$2 AND consumed_at IS NULL ORDER BY expires_at DESC LIMIT 1")
+            .bind(ip).bind(now).fetch_optional(&self.pool).await.map_err(map_err)?;
+        Ok(row.map(|r| LoginCaptchaChallenge {
+            id: r.get("id"), ip_address: r.get("ip_address"), answer_hash: r.get("answer_hash"),
+            question: r.get("question"), expires_at: r.get("expires_at"),
+        }))
+    }
+
+    async fn consume_login_captcha(&self, id: &str, ip: &str, answer_hash: &str, now: i64) -> AppResult<bool> {
+        let row = sqlx::query("UPDATE login_captcha_challenges SET consumed_at=$1 WHERE id=$2 AND ip_address=$3 AND answer_hash=$4 AND expires_at>$1 AND consumed_at IS NULL RETURNING id")
+            .bind(now).bind(id).bind(ip).bind(answer_hash).fetch_optional(&self.pool).await.map_err(map_err)?;
+        Ok(row.is_some())
+    }
+
+    async fn create_telegram_login_ticket(&self, ticket: &TelegramLoginTicket) -> AppResult<()> {
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query("DELETE FROM telegram_login_tickets WHERE expires_at<=$1 OR consumed_at IS NOT NULL").bind(now).execute(&self.pool).await.map_err(map_err)?;
+        sqlx::query("INSERT INTO telegram_login_tickets(token_hash,bot_id,group_id,telegram_id,expires_at,consumed_at) VALUES($1,$2,$3,$4,$5,NULL)")
+            .bind(&ticket.token_hash).bind(&ticket.bot_id).bind(&ticket.group_id).bind(ticket.telegram_id).bind(ticket.expires_at)
+            .execute(&self.pool).await.map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn get_telegram_login_ticket(&self, token_hash: &str, now: i64) -> AppResult<Option<TelegramLoginTicket>> {
+        let row = sqlx::query("SELECT * FROM telegram_login_tickets WHERE token_hash=$1 AND expires_at>$2 AND consumed_at IS NULL")
+            .bind(token_hash).bind(now).fetch_optional(&self.pool).await.map_err(map_err)?;
+        Ok(row.map(|r| TelegramLoginTicket {
+            token_hash: r.get("token_hash"), bot_id: r.get("bot_id"), group_id: r.get("group_id"),
+            telegram_id: r.get("telegram_id"), expires_at: r.get("expires_at"), consumed_at: r.get("consumed_at"),
+        }))
+    }
+
+    async fn consume_telegram_login_ticket(&self, token_hash: &str, now: i64) -> AppResult<Option<TelegramLoginTicket>> {
+        let row = sqlx::query("UPDATE telegram_login_tickets SET consumed_at=$1 WHERE token_hash=$2 AND expires_at>$1 AND consumed_at IS NULL RETURNING token_hash,bot_id,group_id,telegram_id,expires_at,consumed_at")
+            .bind(now).bind(token_hash).fetch_optional(&self.pool).await.map_err(map_err)?;
+        Ok(row.map(|r| TelegramLoginTicket {
+            token_hash: r.get("token_hash"), bot_id: r.get("bot_id"), group_id: r.get("group_id"),
+            telegram_id: r.get("telegram_id"), expires_at: r.get("expires_at"), consumed_at: r.get("consumed_at"),
+        }))
     }
 
     async fn count_users(&self) -> AppResult<i64> {
@@ -2442,115 +2548,27 @@ impl StorageRepo for PostgresStorage {
         .fetch_all(&self.pool)
         .await
         .map_err(map_err)?;
-        Ok(rows
-            .iter()
-            .map(|r| LotteryEntry {
-                id: r.get("id"),
-                lottery_id: r.get("lottery_id"),
-                tg_user_id: r.get("tg_user_id"),
-                username: r.get("username"),
-                display_name: r.get("display_name"),
-                is_winner: r.get::<i64, _>("is_winner") != 0,
-                prize_name: r.try_get("prize_name").unwrap_or_default(),
-                redeem_code: r.try_get("redeem_code").unwrap_or_default(),
-                redeem_status: r.try_get("redeem_status").unwrap_or_default(),
-                redeemed_by: r.try_get("redeemed_by").unwrap_or_default(),
-                redeemed_at: r.try_get("redeemed_at").ok().flatten(),
-                created_at: r.get("created_at"),
-            })
-            .collect())
+        Ok(rows.iter().map(lottery_entry_from_row).collect())
     }
 
-    async fn mark_lottery_winners(
-        &self,
-        lottery_id: &str,
-        winners: &[(i64, String, String)],
-    ) -> AppResult<()> {
-        for (uid, prize_name, redeem_code) in winners {
-            sqlx::query("UPDATE lottery_entries SET is_winner = 1, prize_name = $1, redeem_code = $2, redeem_status = 'pending' WHERE lottery_id = $3 AND tg_user_id = $4")
-                .bind(prize_name)
-                .bind(redeem_code)
-                .bind(lottery_id)
-                .bind(uid)
-                .execute(&self.pool)
-                .await
-                .map_err(map_err)?;
-        }
-        Ok(())
-    }
-
-    async fn list_user_winning_entries(
-        &self,
-        tg_user_id: i64,
-        limit: i64,
-    ) -> AppResult<Vec<LotteryEntry>> {
-        let rows = sqlx::query("SELECT * FROM lottery_entries WHERE tg_user_id = $1 AND is_winner = 1 ORDER BY created_at DESC LIMIT $2")
-            .bind(tg_user_id)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_err)?;
-        Ok(rows
-            .iter()
-            .map(|r| LotteryEntry {
-                id: r.get("id"),
-                lottery_id: r.get("lottery_id"),
-                tg_user_id: r.get("tg_user_id"),
-                username: r.get("username"),
-                display_name: r.get("display_name"),
-                is_winner: true,
-                prize_name: r.try_get("prize_name").unwrap_or_default(),
-                redeem_code: r.try_get("redeem_code").unwrap_or_default(),
-                redeem_status: r.try_get("redeem_status").unwrap_or_default(),
-                redeemed_by: r.try_get("redeemed_by").unwrap_or_default(),
-                redeemed_at: r.try_get("redeemed_at").ok().flatten(),
-                created_at: r.get("created_at"),
-            })
-            .collect())
-    }
-
-    async fn get_lottery_entry_by_redeem_code(
-        &self,
-        code: &str,
-    ) -> AppResult<Option<LotteryEntry>> {
-        let row = sqlx::query(
-            "SELECT * FROM lottery_entries WHERE redeem_code = $1 AND is_winner = 1 LIMIT 1",
-        )
-        .bind(code)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_err)?;
-        Ok(row.map(|r| LotteryEntry {
-            id: r.get("id"),
-            lottery_id: r.get("lottery_id"),
-            tg_user_id: r.get("tg_user_id"),
-            username: r.get("username"),
-            display_name: r.get("display_name"),
-            is_winner: true,
-            prize_name: r.try_get("prize_name").unwrap_or_default(),
-            redeem_code: r.try_get("redeem_code").unwrap_or_default(),
-            redeem_status: r.try_get("redeem_status").unwrap_or_default(),
-            redeemed_by: r.try_get("redeemed_by").unwrap_or_default(),
-            redeemed_at: r.try_get("redeemed_at").ok().flatten(),
-            created_at: r.get("created_at"),
-        }))
-    }
-
-    async fn mark_lottery_entry_redeemed(
-        &self,
-        entry_id: &str,
-        redeemed_by: &str,
-        redeemed_at: i64,
-    ) -> AppResult<()> {
-        sqlx::query("UPDATE lottery_entries SET redeem_status = 'used', redeemed_by = $1, redeemed_at = $2 WHERE id = $3")
-            .bind(redeemed_by)
-            .bind(redeemed_at)
-            .bind(entry_id)
-            .execute(&self.pool)
-            .await
-            .map_err(map_err)?;
-        Ok(())
-    }
+    async fn mark_lottery_winners(&self,lottery_id:&str,winners:&[(i64,String)])->AppResult<()> {for(uid,prize)in winners{sqlx::query("UPDATE lottery_entries SET is_winner=1,prize_name=$1,redeem_code='',redeem_status='pending',redeemed_by='',redeemed_at=NULL WHERE lottery_id=$2 AND tg_user_id=$3").bind(prize).bind(lottery_id).bind(uid).execute(&self.pool).await.map_err(map_err)?;}Ok(())}
+    async fn list_user_winning_entries(&self,bot_id:&str,user_id:i64,limit:i64)->AppResult<Vec<LotteryEntry>> {let rows=sqlx::query("SELECT e.*,COALESCE(c.code,'') AS current_redeem_code,c.expires_at AS redeem_code_expires_at FROM lottery_entries e JOIN lotteries l ON l.id=e.lottery_id LEFT JOIN lottery_redeem_codes c ON c.entry_id=e.id AND c.bot_id=l.bot_id AND c.group_id=l.group_id WHERE l.bot_id=$1 AND e.tg_user_id=$2 AND e.is_winner=1 ORDER BY e.created_at DESC LIMIT $3").bind(bot_id).bind(user_id).bind(limit).fetch_all(&self.pool).await.map_err(map_err)?;Ok(rows.iter().map(lottery_entry_from_row).collect())}
+    async fn get_current_lottery_redeem_code(&self,bot_id:&str,group_id:&str,entry_id:&str,now:i64)->AppResult<Option<(String,i64)>> {sqlx::query_as::<_,(String,i64)>("SELECT code,expires_at FROM lottery_redeem_codes WHERE bot_id=$1 AND group_id=$2 AND entry_id=$3 AND expires_at>$4 AND redeemed_at IS NULL").bind(bot_id).bind(group_id).bind(entry_id).bind(now).fetch_optional(&self.pool).await.map_err(map_err)}
+    async fn issue_lottery_redeem_code(&self,bot_id:&str,group_id:&str,entry_id:&str,code:&str,now:i64,expires_at:i64)->AppResult<bool>{let mut tx=self.pool.begin().await.map_err(map_err)?;sqlx::query("DELETE FROM lottery_redeem_codes WHERE bot_id=$1 AND group_id=$2 AND entry_id=$3 AND redeemed_at IS NULL AND expires_at<=$4").bind(bot_id).bind(group_id).bind(entry_id).bind(now).execute(&mut *tx).await.map_err(map_err)?;let res=sqlx::query("INSERT INTO lottery_redeem_codes(bot_id,group_id,code,entry_id,expires_at,created_at) SELECT l.bot_id,l.group_id,$3,$4,$5,$6 FROM lottery_entries e JOIN lotteries l ON l.id=e.lottery_id WHERE e.id=$4 AND e.is_winner=1 AND e.redeem_status='pending' AND l.bot_id=$1 AND l.group_id=$2 ON CONFLICT DO NOTHING").bind(bot_id).bind(group_id).bind(code).bind(entry_id).bind(expires_at).bind(now).execute(&mut *tx).await.map_err(map_err)?;tx.commit().await.map_err(map_err)?;Ok(res.rows_affected()==1)}
+    async fn get_lottery_entry_by_redeem_code(&self,bot_id:&str,group_id:&str,code:&str)->AppResult<Option<LotteryEntry>>{let row=sqlx::query("SELECT e.*,c.code AS current_redeem_code,c.expires_at AS redeem_code_expires_at FROM lottery_redeem_codes c JOIN lottery_entries e ON e.id=c.entry_id JOIN lotteries l ON l.id=e.lottery_id AND l.bot_id=c.bot_id AND l.group_id=c.group_id WHERE c.bot_id=$1 AND c.group_id=$2 AND c.code=$3 LIMIT 1").bind(bot_id).bind(group_id).bind(code).fetch_optional(&self.pool).await.map_err(map_err)?;Ok(row.as_ref().map(lottery_entry_from_row))}
+    async fn mark_lottery_entry_redeemed(&self,bot_id:&str,group_id:&str,entry_id:&str,code:&str,operator:&str,now:i64)->AppResult<bool>{let mut tx=self.pool.begin().await.map_err(map_err)?;let res=sqlx::query("UPDATE lottery_entries SET redeem_status='used',redeemed_by=$1,redeemed_at=$2 WHERE id=$3 AND is_winner=1 AND redeem_status='pending' AND EXISTS(SELECT 1 FROM lotteries l JOIN lottery_redeem_codes c ON c.bot_id=l.bot_id AND c.group_id=l.group_id WHERE l.id=lottery_entries.lottery_id AND l.bot_id=$4 AND l.group_id=$5 AND c.entry_id=lottery_entries.id AND c.code=$6 AND c.expires_at>$2 AND c.redeemed_at IS NULL)").bind(operator).bind(now).bind(entry_id).bind(bot_id).bind(group_id).bind(code).execute(&mut *tx).await.map_err(map_err)?;if res.rows_affected()==1{sqlx::query("UPDATE lottery_redeem_codes SET redeemed_at=$1 WHERE bot_id=$2 AND group_id=$3 AND entry_id=$4 AND code=$5 AND redeemed_at IS NULL").bind(now).bind(bot_id).bind(group_id).bind(entry_id).bind(code).execute(&mut *tx).await.map_err(map_err)?;}tx.commit().await.map_err(map_err)?;Ok(res.rows_affected()==1)}
+    async fn create_service_feedback_case(&self,c:&ServiceFeedbackCase)->AppResult<()> {sqlx::query("INSERT INTO service_feedback_cases(id,group_id,bot_id,tg_chat_id,tg_user_id,display_name,source_type,source_id,service_name,service_provider,due_at,status,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending',$12) ON CONFLICT DO NOTHING").bind(&c.id).bind(&c.group_id).bind(&c.bot_id).bind(c.tg_chat_id).bind(c.tg_user_id).bind(&c.display_name).bind(&c.source_type).bind(&c.source_id).bind(&c.service_name).bind(&c.service_provider).bind(c.due_at).bind(c.created_at).execute(&self.pool).await.map_err(map_err)?;Ok(())}
+    async fn get_service_feedback_case(&self,id:&str)->AppResult<Option<ServiceFeedbackCase>>{let r=sqlx::query("SELECT * FROM service_feedback_cases WHERE id=$1").bind(id).fetch_optional(&self.pool).await.map_err(map_err)?;Ok(r.as_ref().map(feedback_case_from_row))}
+    async fn list_service_feedback_cases(&self,bot_id:&str,group_id:&str,user_id:Option<i64>,limit:i64)->AppResult<Vec<ServiceFeedbackCase>>{let rows=if let Some(uid)=user_id{sqlx::query("SELECT * FROM service_feedback_cases WHERE bot_id=$1 AND group_id=$2 AND tg_user_id=$3 ORDER BY due_at ASC LIMIT $4").bind(bot_id).bind(group_id).bind(uid).bind(limit).fetch_all(&self.pool).await.map_err(map_err)?}else{sqlx::query("SELECT * FROM service_feedback_cases WHERE bot_id=$1 AND group_id=$2 ORDER BY created_at DESC LIMIT $3").bind(bot_id).bind(group_id).bind(limit).fetch_all(&self.pool).await.map_err(map_err)?};Ok(rows.iter().map(feedback_case_from_row).collect())}
+    async fn list_due_service_feedback_cases(&self,now:i64,limit:i64)->AppResult<Vec<ServiceFeedbackCase>>{let rows=sqlx::query("SELECT * FROM service_feedback_cases WHERE status='pending' AND due_at<=$1 ORDER BY due_at ASC LIMIT $2").bind(now).bind(limit).fetch_all(&self.pool).await.map_err(map_err)?;Ok(rows.iter().map(feedback_case_from_row).collect())}
+    async fn claim_service_feedback_case(&self,id:&str,bot_id:&str,group_id:&str,now:i64)->AppResult<bool>{let r=sqlx::query("UPDATE service_feedback_cases SET status='processing' WHERE id=$1 AND bot_id=$2 AND group_id=$3 AND status='pending' AND due_at<=$4").bind(id).bind(bot_id).bind(group_id).bind(now).execute(&self.pool).await.map_err(map_err)?;Ok(r.rows_affected()==1)}
+    async fn mark_service_feedback_penalty_applied(&self,id:&str,bot_id:&str,group_id:&str,at:i64)->AppResult<()>{sqlx::query("UPDATE service_feedback_cases SET penalty_applied_at=$1 WHERE id=$2 AND bot_id=$3 AND group_id=$4 AND status='processing' AND penalty_applied_at IS NULL").bind(at).bind(id).bind(bot_id).bind(group_id).execute(&self.pool).await.map_err(map_err)?;Ok(())}
+    async fn release_service_feedback_case(&self,id:&str,bot_id:&str,group_id:&str)->AppResult<()>{sqlx::query("UPDATE service_feedback_cases SET status='pending' WHERE id=$1 AND bot_id=$2 AND group_id=$3 AND status='processing'").bind(id).bind(bot_id).bind(group_id).execute(&self.pool).await.map_err(map_err)?;Ok(())}
+    async fn finish_service_feedback_overdue(&self,id:&str,bot_id:&str,group_id:&str,notice_at:i64,penalty_at:Option<i64>)->AppResult<()>{sqlx::query("UPDATE service_feedback_cases SET status='overdue',notice_sent_at=$1,penalty_applied_at=COALESCE($2,penalty_applied_at) WHERE id=$3 AND bot_id=$4 AND group_id=$5 AND status='processing'").bind(notice_at).bind(penalty_at).bind(id).bind(bot_id).bind(group_id).execute(&self.pool).await.map_err(map_err)?;Ok(())}
+    async fn get_service_feedback_session(&self,bot_id:&str,user_id:i64)->AppResult<Option<ServiceFeedbackSession>>{let r=sqlx::query("SELECT * FROM service_feedback_sessions WHERE bot_id=$1 AND tg_user_id=$2").bind(bot_id).bind(user_id).fetch_optional(&self.pool).await.map_err(map_err)?;Ok(r.as_ref().map(feedback_session_from_row))}
+    async fn save_service_feedback_session(&self,s:&ServiceFeedbackSession)->AppResult<()>{sqlx::query("INSERT INTO service_feedback_sessions(bot_id,group_id,tg_user_id,case_id,satisfaction_rating,service_quality_rating,staff_quality_rating,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(bot_id,tg_user_id) DO UPDATE SET group_id=excluded.group_id,case_id=excluded.case_id,satisfaction_rating=excluded.satisfaction_rating,service_quality_rating=excluded.service_quality_rating,staff_quality_rating=excluded.staff_quality_rating,updated_at=excluded.updated_at").bind(&s.bot_id).bind(&s.group_id).bind(s.tg_user_id).bind(&s.case_id).bind(s.satisfaction_rating).bind(s.service_quality_rating).bind(s.staff_quality_rating).bind(s.updated_at).execute(&self.pool).await.map_err(map_err)?;Ok(())}
+    async fn submit_service_feedback_report(&self,r:&ServiceFeedbackReport)->AppResult<bool>{let mut tx=self.pool.begin().await.map_err(map_err)?;let ins=sqlx::query("INSERT INTO service_feedback_reports(id,case_id,group_id,bot_id,tg_user_id,satisfaction_rating,service_quality_rating,staff_quality_rating,report_text,created_at) SELECT $1,c.id,c.group_id,c.bot_id,c.tg_user_id,$2,$3,$4,$5,$6 FROM service_feedback_cases c JOIN service_feedback_sessions s ON s.case_id=c.id AND s.bot_id=c.bot_id AND s.group_id=c.group_id AND s.tg_user_id=c.tg_user_id WHERE c.id=$7 AND c.tg_user_id=$8 AND c.bot_id=$9 AND c.group_id=$10 ON CONFLICT(case_id) DO NOTHING").bind(&r.id).bind(r.satisfaction_rating).bind(r.service_quality_rating).bind(r.staff_quality_rating).bind(&r.report_text).bind(r.created_at).bind(&r.case_id).bind(r.tg_user_id).bind(&r.bot_id).bind(&r.group_id).execute(&mut *tx).await.map_err(map_err)?;if ins.rows_affected()==1{sqlx::query("UPDATE service_feedback_cases SET status=CASE WHEN due_at<$1 THEN 'submitted_late' ELSE 'submitted' END WHERE id=$2 AND tg_user_id=$3 AND bot_id=$4 AND group_id=$5 AND status IN ('pending','processing','overdue')").bind(r.created_at).bind(&r.case_id).bind(r.tg_user_id).bind(&r.bot_id).bind(&r.group_id).execute(&mut *tx).await.map_err(map_err)?;sqlx::query("DELETE FROM service_feedback_sessions WHERE bot_id=$1 AND tg_user_id=$2").bind(&r.bot_id).bind(r.tg_user_id).execute(&mut *tx).await.map_err(map_err)?;}tx.commit().await.map_err(map_err)?;Ok(ins.rows_affected()==1)}
+    async fn list_service_feedback_reports(&self,bot_id:&str,group_id:&str,limit:i64)->AppResult<Vec<ServiceFeedbackReport>>{let rows=sqlx::query("SELECT * FROM service_feedback_reports WHERE bot_id=$1 AND group_id=$2 ORDER BY created_at DESC LIMIT $3").bind(bot_id).bind(group_id).bind(limit).fetch_all(&self.pool).await.map_err(map_err)?;Ok(rows.iter().map(feedback_report_from_row).collect())}
 
     async fn save_level_sync_job(&self, group_id: &str, after_user_id: i64, run_at: i64, error: Option<&str>) -> AppResult<()> {
         let payload = serde_json::json!({"group_id":group_id,"after_user_id":after_user_id}).to_string();

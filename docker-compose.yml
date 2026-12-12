@@ -12,6 +12,7 @@ services:
       - DATABASE_URL=${DATABASE_URL:-sqlite:///app/data/teleops.db}
       - APP_SECRET=${APP_SECRET:?APP_SECRET must be set to the existing key or a new random key}
       - PUBLIC_URL=${PUBLIC_URL:-}
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-false}
       - RUST_LOG=${RUST_LOG:-info}
     volumes:
       - ./data:/app/data

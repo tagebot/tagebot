@@ -144,7 +144,7 @@ async fn draw_does_not_disqualify_people_on_unavailable_membership_checks() {
     assert_eq!(f.state.storage.get_member("group",42).await.unwrap().unwrap().points,10);
     assert!(f.http.calls().iter().any(|(method,body)|method=="sendMessage" && body["text"].as_str().unwrap().contains("暂时无法核验")));
     let e=LotteryEntry{id:"entry".into(),lottery_id:l.id.clone(),tg_user_id:42,username:String::new(),display_name:"User".into(),
-        is_winner:false,prize_name:String::new(),redeem_code:String::new(),redeem_status:String::new(),redeemed_by:String::new(),redeemed_at:None,created_at:1};
+        is_winner:false,prize_name:String::new(),redeem_code:String::new(),redeem_status:String::new(),redeemed_by:String::new(),redeemed_at:None,redeem_code_expires_at:None,created_at:1};
     f.state.storage.add_lottery_entry(&e).await.unwrap();
     assert!(lottery::draw_lottery(&f.state,&l.id).await.is_err());
     assert_eq!(f.state.storage.get_lottery(&l.id).await.unwrap().unwrap().status,"active");

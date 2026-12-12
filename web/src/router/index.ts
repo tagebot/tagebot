@@ -31,6 +31,7 @@ import GlobalConfigView from '../views/GlobalConfigView.vue'
 import UsersView from '../views/UsersView.vue'
 import AuditLogsView from '../views/AuditLogsView.vue'
 import AccountSecurityView from '../views/AccountSecurityView.vue'
+import ServiceFeedbackView from '../views/ServiceFeedbackView.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -80,6 +81,7 @@ const router = createRouter({
         { path: 'lotteries/list', name: 'lotteries-list', component: LotteriesView },
         { path: 'lotteries/create', name: 'lotteries-create', component: LotteriesView },
         { path: 'lotteries/config', name: 'lotteries-config', component: LotteryGlobalConfigView },
+        { path: 'service-feedback', name: 'service-feedback', component: ServiceFeedbackView },
 
         // 8. 平台与安全中心
         { path: 'system/global', name: 'system-global', component: GlobalConfigView },

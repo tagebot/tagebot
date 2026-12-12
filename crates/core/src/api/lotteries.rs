@@ -123,6 +123,17 @@ fn validate_announcement_template(conditions: &LotteryConditions) -> AppResult<(
     if conditions.draw_announcement_template.chars().count() > 3000 {
         return Err(AppError::BadRequest("开奖后消息模板最多 3000 个字符".into()));
     }
+    if conditions.silent_blacklist_user_ids.chars().count() > 10_000 {
+        return Err(AppError::BadRequest("本场静默黑名单最多 10000 个字符".into()));
+    }
+    let blacklist_ids: Vec<&str> = conditions.silent_blacklist_user_ids
+        .split(|c| matches!(c, ',' | '，' | ';' | '；' | '\n' | ' ' | '\t'))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    if blacklist_ids.len() > 500 || blacklist_ids.iter().any(|value| value.parse::<i64>().map_or(true, |id| id <= 0)) {
+        return Err(AppError::BadRequest("本场静默黑名单只接受最多 500 个正数 Telegram User ID".into()));
+    }
     Ok(())
 }
 

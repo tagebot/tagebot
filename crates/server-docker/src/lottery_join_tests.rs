@@ -24,7 +24,7 @@ fn activity(id: &str, group: &str, cost: i64) -> Lottery {
 }
 fn entry(id: &str, user: i64) -> LotteryEntry {
     LotteryEntry {id:Uuid::new_v4().to_string(),lottery_id:id.into(),tg_user_id:user,username:format!("user{user}"),display_name:"Member".into(),
-        is_winner:false,prize_name:String::new(),redeem_code:String::new(),redeem_status:String::new(),redeemed_by:String::new(),redeemed_at:None,created_at:1}
+        is_winner:false,prize_name:String::new(),redeem_code:String::new(),redeem_status:String::new(),redeemed_by:String::new(),redeemed_at:None,redeem_code_expires_at:None,created_at:1}
 }
 async fn seed(repo: &dyn StorageRepo, group: &str, user: i64, amount: i64) {
     repo.atomic_adjust_points(&PointsLedger {id:Uuid::new_v4().to_string(),group_id:group.into(),tg_user_id:user,delta:amount,

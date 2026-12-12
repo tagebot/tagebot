@@ -10,6 +10,7 @@ import CheckinConfigPanel from '../components/CheckinConfigPanel.vue'
 import LotteryConfigPanel from '../components/LotteryConfigPanel.vue'
 import PipelineConfigPanel from '../components/PipelineConfigPanel.vue'
 import EngagementConfigPanel from '../components/EngagementConfigPanel.vue'
+import GroupBotCommandsPanel from '../components/GroupBotCommandsPanel.vue'
 
 const message = useMessage()
 const groups = ref<any[]>([])
@@ -206,6 +207,9 @@ async function testBroadcast() {
 
     <NCard v-else class="rounded-xl shadow-sm">
       <NTabs type="line" animated>
+        <NTabPane name="bot_commands" tab="🤖 群内指令可见范围">
+          <GroupBotCommandsPanel :group-id="currentGroup.id" />
+        </NTabPane>
         <NTabPane name="verify" tab="🛡 入群验证与欢迎语">
           <NForm label-placement="left" label-width="160" class="max-w-2xl mt-2">
             <NFormItem label="开启入群人机验证">

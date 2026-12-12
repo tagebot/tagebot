@@ -1,6 +1,6 @@
 use crate::api::middleware::{ensure_group_access, AuthUser};
 use crate::error::{AppError, AppResult};
-use crate::models::{AutoReplyRule, BroadcastTask, FilterRule, GroupSettings};
+use crate::models::{AuditLog, AutoReplyRule, BroadcastTask, FilterRule, GroupBotCommandConfig, GroupSettings};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -11,6 +11,173 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use uuid::Uuid;
+
+pub async fn get_group_commands(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let (group, _) = ensure_group_access(&state, &auth, &id).await?;
+    let commands = crate::engine::group_bot_command_catalog()
+        .into_iter()
+        .map(|command| {
+            let visibility = crate::engine::group_bot_command_visibility(&group.settings.bot_commands, &command.command);
+            json!({"command":command.command,"description":command.description,"visibility":visibility})
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"ok":true,"commands":commands})))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateGroupCommandsReq {
+    #[serde(default)]
+    pub visibility: std::collections::BTreeMap<String, String>,
+}
+
+pub async fn update_group_commands(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateGroupCommandsReq>,
+) -> AppResult<Json<Value>> {
+    let command_lock = crate::engine::lottery::acquire_command_config_lock(&id)?;
+    let (mut group, bot) = ensure_group_access(&state, &auth, &id).await?;
+    let config = GroupBotCommandConfig { visibility: req.visibility };
+    crate::engine::validate_group_bot_command_visibility(&config)
+        .map_err(|message| AppError::BadRequest(message.into()))?;
+    group.settings.bot_commands = config;
+    state.storage.update_group_settings(&id, &group.settings).await?;
+    drop(command_lock);
+
+    let warning = match state.tg_client(&bot) {
+        Ok(tg) => match crate::engine::sync_group_bot_commands(&tg, group.tg_chat_id, &group.settings.bot_commands).await {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(group_id=%id,error=%error,"Group command visibility saved but Telegram sync failed");
+                Some("指令可见范围已保存，但 Telegram 菜单同步失败；可点击“同步指令菜单”重试。")
+            }
+        },
+        Err(error) => {
+            tracing::warn!(group_id=%id,error=%error,"Group command visibility saved but Telegram client could not be created");
+            Some("指令可见范围已保存，但 Telegram 菜单同步失败；请检查机器人配置后重试。")
+        }
+    };
+    let _ = state.storage.add_audit_log(&AuditLog {
+        id: Uuid::new_v4().to_string(), user_id: Some(auth.0.sub.clone()), username: auth.0.username.clone(),
+        action: "group.commands.update".into(), target_type: "group".into(), target_id: id,
+        detail: "Updated Telegram command visibility scopes".into(), created_at: Utc::now().timestamp(),
+    }).await;
+    Ok(Json(json!({"ok":true,"warning":warning})))
+}
+
+pub async fn sync_group_commands(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let (group, bot) = ensure_group_access(&state, &auth, &id).await?;
+    let tg = state.tg_client(&bot)?;
+    crate::engine::sync_group_bot_commands(&tg, group.tg_chat_id, &group.settings.bot_commands).await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GroupSettingsCopyMapping {
+    pub source_group_id: String,
+    pub target_group_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct CopyGroupSettingsReq {
+    pub source_bot_id: String,
+    pub target_bot_id: String,
+    pub mappings: Vec<GroupSettingsCopyMapping>,
+}
+
+pub async fn copy_group_settings(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<CopyGroupSettingsReq>,
+) -> AppResult<Json<Value>> {
+    auth.require_super_admin()?;
+    if req.mappings.is_empty() || req.mappings.len() > 50 {
+        return Err(AppError::BadRequest("请选择 1 到 50 组群配置映射".into()));
+    }
+    let _source_bot = state.storage.get_bot(&req.source_bot_id).await?
+        .ok_or_else(|| AppError::NotFound("源机器人不存在".into()))?;
+    let target_bot = state.storage.get_bot(&req.target_bot_id).await?
+        .ok_or_else(|| AppError::NotFound("目标机器人不存在".into()))?;
+
+    let mut target_ids = HashSet::new();
+    let mut prepared = Vec::with_capacity(req.mappings.len());
+    for mapping in req.mappings {
+        if mapping.source_group_id == mapping.target_group_id || !target_ids.insert(mapping.target_group_id.clone()) {
+            return Err(AppError::BadRequest("目标群不可重复，且不能将群配置复制到自身".into()));
+        }
+        let source = state.storage.get_group(&mapping.source_group_id).await?
+            .ok_or_else(|| AppError::NotFound("源群组不存在".into()))?;
+        let target = state.storage.get_group(&mapping.target_group_id).await?
+            .ok_or_else(|| AppError::NotFound("目标群组不存在".into()))?;
+        if source.bot_id != req.source_bot_id || target.bot_id != req.target_bot_id {
+            return Err(AppError::Forbidden("群组与所选源/目标机器人不匹配".into()));
+        }
+        if !matches!(source.chat_type.as_str(), "group" | "supergroup") || !matches!(target.chat_type.as_str(), "group" | "supergroup") {
+            return Err(AppError::BadRequest("配置复制仅支持 Telegram 群组，不支持频道".into()));
+        }
+        if !target.is_active || target.settings.removed_from_management {
+            return Err(AppError::BadRequest(format!("目标群「{}」尚未纳入管理或机器人不在群内", target.title)));
+        }
+        let mut settings = source.settings.clone();
+        // Keep target credentials, active curfew policy, and custom-tag IDs
+        // stable because these are tied to local secrets, Telegram state, and
+        // existing member assignments.
+        settings.ai_reply = target.settings.ai_reply.clone();
+        settings.removed_from_management = false;
+        settings.custom_user_tags = target.settings.custom_user_tags.clone();
+        for tag in &source.settings.custom_user_tags {
+            if !settings.custom_user_tags.iter().any(|existing| existing.id == tag.id) {
+                settings.custom_user_tags.push(tag.clone());
+            }
+        }
+        if state.storage.get_curfew_state(target.tg_chat_id).await?
+            .is_some_and(|curfew| curfew.group_id == target.id && curfew.phase != "off")
+        {
+            settings.curfew = target.settings.curfew.clone();
+        }
+        settings.validate_points_levels().map_err(|message| AppError::BadRequest(message.into()))?;
+        settings.validate_level_content_permissions().map_err(|message| AppError::BadRequest(message.into()))?;
+        settings.validate_custom_user_tags().map_err(|message| AppError::BadRequest(message.into()))?;
+        crate::engine::validate_group_bot_command_visibility(&settings.bot_commands)
+            .map_err(|message| AppError::BadRequest(message.into()))?;
+        prepared.push((source, target, settings));
+    }
+
+    let now = Utc::now().timestamp();
+    let mut copied = Vec::new();
+    let mut failures = Vec::new();
+    for (source, mut target, settings) in prepared {
+        target.settings = settings;
+        match state.storage.update_group_settings(&target.id, &target.settings).await {
+            Ok(()) => {
+                let warning = match state.tg_client(&target_bot) {
+                    Ok(tg) => crate::engine::sync_group_bot_commands(&tg, target.tg_chat_id, &target.settings.bot_commands).await.err().map(|e| e.to_string()),
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(ref detail) = warning {
+                    tracing::warn!(group_id=%target.id,error=%detail,"Copied group settings but Telegram command sync failed");
+                }
+                let _ = state.storage.add_audit_log(&AuditLog {
+                    id: Uuid::new_v4().to_string(), user_id: Some(auth.0.sub.clone()), username: auth.0.username.clone(),
+                    action: "group.settings.copy".into(), target_type: "group".into(), target_id: target.id.clone(),
+                    detail: format!("Copied settings from group {} to {}", source.id, target.id), created_at: now,
+                }).await;
+                copied.push(json!({"source_group_id":source.id,"source_title":source.title,"target_group_id":target.id,"target_title":target.title,"command_sync_warning":warning}));
+            }
+            Err(error) => failures.push(json!({"source_group_id":source.id,"source_title":source.title,"target_group_id":target.id,"target_title":target.title,"error":error.to_string()})),
+        }
+    }
+    Ok(Json(json!({"ok":failures.is_empty(),"copied":copied,"failures":failures})))
+}
 
 #[derive(Deserialize)]
 pub struct ListGroupsQuery {
@@ -197,9 +364,11 @@ pub async fn update_group_settings(
 ) -> AppResult<Json<Value>> {
     ensure_group_access(&state, &auth, &id).await?;
     let command_lock = crate::engine::lottery::acquire_command_config_lock(&id)?;
-    let (existing_group, _) = ensure_group_access(&state, &auth, &id).await?;
+    let (existing_group, bot) = ensure_group_access(&state, &auth, &id).await?;
     // AI credentials and policy can only be changed through their dedicated API.
     settings.ai_reply = existing_group.settings.ai_reply.clone();
+    crate::engine::validate_group_bot_command_visibility(&settings.bot_commands)
+        .map_err(|message| AppError::BadRequest(message.into()))?;
     // The removal flag is controlled exclusively by channel management.
     settings.removed_from_management = false;
     settings.validate_points_levels().map_err(|message| AppError::BadRequest(message.into()))?;
@@ -258,14 +427,27 @@ pub async fn update_group_settings(
     }
     state.storage.update_group_settings(&id, &settings).await?;
     drop(command_lock);
-    let mut warning = None;
+    let mut warnings: Vec<String> = Vec::new();
+    if settings.bot_commands != existing_group.settings.bot_commands {
+        match state.tg_client(&bot) {
+            Ok(tg) => if let Err(error) = crate::engine::sync_group_bot_commands(&tg, existing_group.tg_chat_id, &settings.bot_commands).await {
+                tracing::warn!(group_id=%id,error=%error,"Group settings saved but Telegram command menu sync failed");
+                warnings.push("群组配置已保存，但 Telegram 指令菜单同步失败；可在指令设置中重试。".to_string());
+            },
+            Err(error) => {
+                tracing::warn!(group_id=%id,error=%error,"Group settings saved but Telegram client initialization failed");
+                warnings.push("群组配置已保存，但 Telegram 指令菜单同步失败；请检查机器人配置后重试。".to_string());
+            }
+        }
+    }
     if settings.telegram_level_tags_enabled {
         if let Err(error) = state.storage.save_level_sync_job(&id, 0, Utc::now().timestamp(), None).await {
             tracing::warn!(group_id=%id,error=%error,"Level settings saved but tag sync could not be scheduled");
-            warning = Some("等级规则已保存，但标签同步任务未能启动，请重新保存或使用成员单独同步。");
+            warnings.push("等级规则已保存，但标签同步任务未能启动，请重新保存或使用成员单独同步。".to_string());
         }
     }
     settings.ai_reply.api_key_encrypted.clear();
+    let warning = if warnings.is_empty() { None } else { Some(warnings.join("；")) };
     Ok(Json(json!({ "ok": true, "settings": settings, "warning":warning })))
 }
 

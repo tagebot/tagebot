@@ -78,6 +78,7 @@ export const useGroupStore = defineStore('group', {
       s.speech_streak ??= { enabled: true, milestone_3_bonus: 10, milestone_7_bonus: 30, milestone_30_bonus: 150 }
       s.chat_cost ??= { enabled: false, cost_per_message: 0, cost_with_link: 0 }
       s.lottery ??= {}
+      s.service_feedback ??= { enabled: false, due_days: 3, penalty_action: 'none', penalty_points: 50, mute_seconds: 3600, service_label: '老师服务体验' }
     },
     async saveSettings() {
       if (!this.currentGroup) return

@@ -28,6 +28,8 @@ mod level_tag_tests;
 #[cfg(test)]
 mod lottery_join_tests;
 #[cfg(test)]
+mod lottery_redemption_tests;
+#[cfg(test)]
 mod report_engine_tests;
 #[cfg(test)]
 mod force_sub_tests;
@@ -49,6 +51,29 @@ use tagebot_core::traits::StorageRepo;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::EnvFilter;
+
+fn forwarded_client_ip(headers: &axum::http::HeaderMap) -> Option<String> {
+    for name in ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"] {
+        let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) else { continue; };
+        let Some(ip) = value.split(',').next().unwrap_or_default().trim().parse::<std::net::IpAddr>().ok() else { continue; };
+        return Some(ip.to_string());
+    }
+    None
+}
+
+async fn attach_client_ip(
+    mut request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let trust_proxy = std::env::var("TRUST_PROXY_HEADERS")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    let forwarded = trust_proxy.then(|| forwarded_client_ip(request.headers())).flatten();
+    let peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|address| address.0.ip().to_string());
+    let ip = forwarded.or(peer).unwrap_or_else(|| "unknown".into());
+    request.extensions_mut().insert(tagebot_core::api::login_security::ClientIp(ip));
+    next.run(request).await
+}
 
 #[tokio::main]
 async fn main() {
@@ -182,7 +207,7 @@ async fn main() {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let api_router = build_api_router(state);
+    let api_router = build_api_router(state).layer(axum::middleware::from_fn(attach_client_ip));
 
     let index_file = PathBuf::from(&static_dir).join("index.html");
     let app = if index_file.exists() {
@@ -195,9 +220,11 @@ async fn main() {
         api_router.layer(cors)
     };
 
-    tracing::info!(addr = %listen_addr, "TageBot server listening");
+    tracing::info!(addr = %listen_addr, "TegetBot server listening");
     let listener = tokio::net::TcpListener::bind(&listen_addr)
         .await
         .expect("Failed to bind TCP listener");
-    axum::serve(listener, app).await.expect("Server error");
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .await
+        .expect("Server error");
 }

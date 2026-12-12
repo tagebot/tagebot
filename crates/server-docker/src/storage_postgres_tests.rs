@@ -471,6 +471,7 @@ async fn business_queries_roundtrip_and_tenant_stats() {
         redeem_status: String::new(),
         redeemed_by: String::new(),
         redeemed_at: None,
+        redeem_code_expires_at: None,
         created_at: 1,
     };
     assert!(repo.add_lottery_entry(&draw_entry).await.unwrap());
@@ -486,12 +487,12 @@ async fn business_queries_roundtrip_and_tenant_stats() {
         .await
         .unwrap()
         .is_empty());
-    repo.mark_lottery_winners(&lottery, &[(uid, "prize".into(), format!("{prefix}-code"))])
+    repo.mark_lottery_winners(&lottery, &[(uid, "prize".into())])
         .await
         .unwrap();
     assert!(repo.list_lottery_entries(&lottery).await.unwrap()[0].is_winner);
     assert!(repo
-        .list_user_winning_entries(uid, 1000)
+        .list_user_winning_entries(&bot,uid, 1000)
         .await
         .unwrap()
         .iter()

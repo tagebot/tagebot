@@ -15,7 +15,7 @@ const auth = useAuthStore()
 const groupStore = useGroupStore()
 // Recreate group-specific pages when the selected group changes. This closes
 // dialogs and clears unsent forms that were opened for the previous group.
-const groupScopedPrefixes = ['/onboarding/', '/moderation/', '/members/', '/engagement/', '/points/', '/mall/', '/lotteries/']
+const groupScopedPrefixes = ['/onboarding/', '/moderation/', '/members/', '/engagement/', '/points/', '/mall/', '/lotteries/', '/service-feedback']
 const pageKey = computed(() => {
   const scoped = groupScopedPrefixes.some(prefix => route.path.startsWith(prefix)) || route.path === '/growth/invites' || route.path === '/growth/broadcast'
   return scoped ? `${route.fullPath}:${groupStore.currentGroupId || 'none'}` : route.fullPath
@@ -131,6 +131,7 @@ const menuOptions = computed(() => {
       children: [
         { label: '🎟️ 抽奖活动管理 (7玩法)', key: '/lotteries/list' },
         { label: '🎨 抽奖全局模板配置', key: '/lotteries/config' },
+        { label: '📝 老师服务体验报告', key: '/service-feedback' },
       ],
     },
     {
@@ -194,7 +195,7 @@ watch(
     >
       <div class="px-4 pb-4 mb-2 border-b border-slate-100">
         <div class="flex items-center justify-between">
-          <div class="text-xl font-extrabold tracking-tight text-slate-900">⚡ TageBot</div>
+          <div class="text-xl font-extrabold tracking-tight text-slate-900">⚡ TegetBot</div>
           <NTag size="tiny" type="success" round>Pro</NTag>
         </div>
         <div class="text-xs text-slate-500 mt-0.5">Telegram 社群全栈运营中台</div>

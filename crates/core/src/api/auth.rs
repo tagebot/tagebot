@@ -1,4 +1,5 @@
 use crate::api::middleware::{validate_account, AuthUser};
+use crate::api::login_security::{self, ClientIp};
 use crate::crypto::{
     decrypt_aes_gcm, generate_totp_secret, hash_password, sign_jwt, verify_password, verify_totp,
     JwtClaims,
@@ -137,14 +138,41 @@ pub struct TelegramLoginReq {
     pub totp_code: Option<String>,
 }
 
-pub async fn telegram_login(State(state): State<AppState>, Json(req): Json<TelegramLoginReq>) -> AppResult<Json<Value>> {
+pub async fn telegram_login(State(state): State<AppState>, ClientIp(ip): ClientIp, Json(req): Json<TelegramLoginReq>) -> AppResult<Json<Value>> {
+    login_security::enforce_ip_access(&state, &ip).await?;
     let (login_bot, login_token) = telegram_login_bot(&state).await?;
-    let identity = verify_telegram_login_data(&req.auth_data, &login_token, Utc::now().timestamp())?;
+    let identity = match verify_telegram_login_data(&req.auth_data, &login_token, Utc::now().timestamp()) {
+        Ok(identity) => identity,
+        Err(error) => {
+            if matches!(error, AppError::Unauthorized(_)) { login_security::record_failure(&state, &ip).await?; }
+            return Err(error);
+        }
+    };
+    let result = telegram_login_identity(&state, identity, req.group_id.as_deref(), req.totp_code.as_deref(), &login_bot.username).await;
+    match result {
+        Ok(response) => {
+            if response.0.get("token").is_some() { login_security::record_success(&state, &ip).await?; }
+            Ok(response)
+        }
+        Err(error) => {
+            if matches!(error, AppError::Unauthorized(_)) { login_security::record_failure(&state, &ip).await?; }
+            Err(error)
+        }
+    }
+}
+
+async fn telegram_login_identity(
+    state: &AppState,
+    identity: TelegramIdentity,
+    group_id: Option<&str>,
+    totp_code: Option<&str>,
+    login_source: &str,
+) -> AppResult<Json<Value>> {
     let existing = state.storage.get_user_by_telegram_id(identity.id).await?;
     if let Some(user) = existing.as_ref() {
         if !user.is_active { return Err(AppError::Forbidden("该后台账号已停用".into())); }
         if user.totp_enabled {
-            let code = req.totp_code.as_deref().unwrap_or("");
+            let code = totp_code.unwrap_or("");
             if code.is_empty() { return Ok(Json(json!({ "ok": false, "require_2fa": true }))); }
             if !verify_totp(user.totp_secret.as_deref().unwrap_or(""), code, Utc::now().timestamp()) {
                 return Err(AppError::Unauthorized("两步验证码不正确".into()));
@@ -155,7 +183,7 @@ pub async fn telegram_login(State(state): State<AppState>, Json(req): Json<Teleg
     let settings = state.storage.get_system_settings().await?;
     let mut user = existing;
     let mut pending_group_approval = false;
-    if let Some(group_id) = req.group_id.as_deref().filter(|id| !id.trim().is_empty()) {
+    if let Some(group_id) = group_id.filter(|id| !id.trim().is_empty()) {
         let group = state.storage.get_group(group_id).await?.filter(|g| g.is_active && !g.settings.removed_from_management)
             .ok_or_else(|| AppError::NotFound("指定群组不存在、未同步或已移除".into()))?;
         let existing_grants = match user.as_ref() {
@@ -227,9 +255,81 @@ pub async fn telegram_login(State(state): State<AppState>, Json(req): Json<Teleg
     let token = issue_token(&state.app_secret, &user)?;
     let _ = state.storage.add_audit_log(&AuditLog {
         id: Uuid::new_v4().to_string(), user_id: Some(user.id.clone()), username: user.username.clone(), action: "auth.telegram_login".into(),
-        target_type: "user".into(), target_id: user.id.clone(), detail: format!("Telegram login via bot {}", login_bot.username), created_at: Utc::now().timestamp(),
+        target_type: "user".into(), target_id: user.id.clone(), detail: format!("Telegram login via {}", login_source), created_at: Utc::now().timestamp(),
     }).await;
     Ok(Json(json!({ "ok": true, "token": token, "user": user, "pending_group_approval": pending_group_approval })))
+}
+
+#[derive(Deserialize)]
+pub struct TelegramTicketLoginReq {
+    pub ticket: String,
+    pub totp_code: Option<String>,
+}
+
+pub async fn telegram_ticket_login(
+    State(state): State<AppState>, ClientIp(ip): ClientIp, Json(req): Json<TelegramTicketLoginReq>,
+) -> AppResult<Json<Value>> {
+    login_security::enforce_ip_access(&state, &ip).await?;
+    if !state.storage.get_system_settings().await?.telegram_login_enabled {
+        return Err(AppError::Forbidden("Telegram 网页登录当前已关闭".into()));
+    }
+    let now = Utc::now().timestamp();
+    let Some(token_hash) = login_security::hash_telegram_login_ticket(&req.ticket) else {
+        login_security::record_failure(&state, &ip).await?;
+        return Err(AppError::Unauthorized("登录链接无效或已过期，请返回机器人重新获取".into()));
+    };
+    let Some(ticket) = state.storage.get_telegram_login_ticket(&token_hash, now).await? else {
+        login_security::record_failure(&state, &ip).await?;
+        return Err(AppError::Unauthorized("登录链接无效、已使用或已过期，请返回机器人重新获取".into()));
+    };
+    let Some(group) = state.storage.get_group(&ticket.group_id).await?.filter(|group| {
+        group.bot_id == ticket.bot_id && group.is_active && !group.settings.removed_from_management
+    }) else {
+        login_security::record_failure(&state, &ip).await?;
+        return Err(AppError::Unauthorized("该群已停止管理，请返回机器人重新获取登录链接".into()));
+    };
+    let Some(bot) = state.storage.get_bot(&ticket.bot_id).await?.filter(|bot| bot.is_active) else {
+        login_security::record_failure(&state, &ip).await?;
+        return Err(AppError::Unauthorized("该群管理机器人已停用".into()));
+    };
+    let tg = state.tg_client(&bot)?;
+    let member = match tg.get_chat_member(group.tg_chat_id, ticket.telegram_id).await {
+        Ok(member) if member.user.id == ticket.telegram_id && !member.user.is_bot && matches!(member.status.as_str(), "creator" | "administrator") => member,
+        _ => {
+            login_security::record_failure(&state, &ip).await?;
+            return Err(AppError::Forbidden("登录链接所属 Telegram 账号已不是该群管理员".into()));
+        }
+    };
+    let identity = TelegramIdentity {
+        id: member.user.id,
+        username: member.user.username.clone().unwrap_or_default(),
+        display_name: member.user.display_name(),
+    };
+    if let Some(user) = state.storage.get_user_by_telegram_id(identity.id).await? {
+        if user.totp_enabled {
+            let code = req.totp_code.as_deref().unwrap_or("");
+            if code.is_empty() { return Ok(Json(json!({"ok": false, "require_2fa": true, "ticket_login": true}))); }
+            if !verify_totp(user.totp_secret.as_deref().unwrap_or(""), code, now) {
+                login_security::record_failure(&state, &ip).await?;
+                return Err(AppError::Unauthorized("两步验证码不正确".into()));
+            }
+        }
+    }
+    let Some(_consumed) = state.storage.consume_telegram_login_ticket(&token_hash, now).await? else {
+        login_security::record_failure(&state, &ip).await?;
+        return Err(AppError::Unauthorized("登录链接已使用，请返回机器人重新获取".into()));
+    };
+    let result = telegram_login_identity(&state, identity, Some(&ticket.group_id), req.totp_code.as_deref(), "Telegram 私聊群管理入口").await;
+    match result {
+        Ok(response) => {
+            if response.0.get("token").is_some() { login_security::record_success(&state, &ip).await?; }
+            Ok(response)
+        }
+        Err(error) => {
+            if matches!(error, AppError::Unauthorized(_)) { login_security::record_failure(&state, &ip).await?; }
+            Err(error)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -277,12 +377,18 @@ pub async fn setup_status(State(state): State<AppState>) -> AppResult<Json<Value
 pub struct SetupReq {
     pub username: String,
     pub password: String,
+    pub captcha_id: Option<String>,
+    pub captcha_answer: Option<String>,
 }
 
 pub async fn setup_admin(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<SetupReq>,
 ) -> AppResult<Json<Value>> {
+    let current = login_security::enforce_ip_access(&state, &ip).await?;
+    let settings = state.storage.get_system_settings().await?;
+    login_security::require_captcha(&state, &ip, &settings.login_security, current.as_ref(), req.captcha_id.as_deref(), req.captcha_answer.as_deref()).await?;
     let count = state.storage.count_users().await?;
     if count > 0 {
         return Err(AppError::Conflict("System already initialized".into()));
@@ -321,23 +427,33 @@ pub struct LoginReq {
     pub username: String,
     pub password: String,
     pub totp_code: Option<String>,
+    pub captcha_id: Option<String>,
+    pub captcha_answer: Option<String>,
 }
 
 pub async fn login(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<LoginReq>,
 ) -> AppResult<Json<Value>> {
-    let user = state
-        .storage
-        .get_user_by_username(req.username.trim())
-        .await?
-        .ok_or_else(|| AppError::Unauthorized("Invalid username or password".into()))?;
+    let current = login_security::enforce_ip_access(&state, &ip).await?;
+    let settings = state.storage.get_system_settings().await?;
+    login_security::require_captcha(&state, &ip, &settings.login_security, current.as_ref(), req.captcha_id.as_deref(), req.captcha_answer.as_deref()).await?;
+    let user = match state.storage.get_user_by_username(req.username.trim()).await? {
+        Some(user) => user,
+        None => {
+            login_security::record_failure(&state, &ip).await?;
+            return Err(AppError::Unauthorized("用户名或密码错误".into()));
+        }
+    };
 
     if !user.is_active {
+        login_security::record_failure(&state, &ip).await?;
         return Err(AppError::Forbidden("Account is disabled".into()));
     }
     if !verify_password(&req.password, &user.password_hash) {
-        return Err(AppError::Unauthorized("Invalid username or password".into()));
+        login_security::record_failure(&state, &ip).await?;
+        return Err(AppError::Unauthorized("用户名或密码错误".into()));
     }
 
     if user.totp_enabled {
@@ -351,10 +467,12 @@ pub async fn login(
         }
         let secret = user.totp_secret.as_deref().unwrap_or("");
         if !verify_totp(secret, code, Utc::now().timestamp()) {
+            login_security::record_failure(&state, &ip).await?;
             return Err(AppError::Unauthorized("Invalid 2FA code".into()));
         }
     }
 
+    login_security::record_success(&state, &ip).await?;
     let token = issue_token(&state.app_secret, &user)?;
     let _ = state
         .storage
@@ -413,7 +531,7 @@ pub async fn setup_2fa(State(state): State<AppState>, auth: AuthUser, Json(req):
     let token = issue_token(&state.app_secret, &user)?;
 
     let otpauth = format!(
-        "otpauth://totp/TageBot:{}?secret={}&issuer=TageBot",
+        "otpauth://totp/TegetBot:{}?secret={}&issuer=TegetBot",
         user.username, secret
     );
     Ok(Json(json!({

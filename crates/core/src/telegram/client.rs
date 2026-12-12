@@ -146,9 +146,24 @@ impl TelegramClient {
     }
 
     pub async fn set_my_commands(&self, commands: &[BotCommand]) -> AppResult<bool> {
-        let commands:Vec<Value>=commands.iter().map(|command|json!({"command":command.command,"description":command.description,"is_ephemeral":true})).collect();
-        self.call("setMyCommands", json!({ "commands": commands }))
+        self.set_my_commands_scoped(&BotCommandScope::Default, commands).await
+    }
+
+    pub async fn set_my_commands_scoped(
+        &self,
+        scope: &BotCommandScope,
+        commands: &[BotCommand],
+    ) -> AppResult<bool> {
+        let commands: Vec<Value> = commands
+            .iter()
+            .map(|command| json!({"command":command.command,"description":command.description,"is_ephemeral":true}))
+            .collect();
+        self.call("setMyCommands", json!({ "scope": scope, "commands": commands }))
             .await
+    }
+
+    pub async fn delete_my_commands_scoped(&self, scope: &BotCommandScope) -> AppResult<bool> {
+        self.call("deleteMyCommands", json!({ "scope": scope })).await
     }
 
     /// Keep bot feedback visible only to a real user in the originating group.

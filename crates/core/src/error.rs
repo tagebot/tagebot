@@ -18,6 +18,8 @@ pub enum AppError {
     BadRequest(String),
     #[error("Conflict: {0}")]
     Conflict(String),
+    #[error("Too many requests: {0}")]
+    RateLimited(String, u64),
     #[error("Storage error: {0}")]
     Storage(String),
     #[error("Telegram API error: {0}")]
@@ -38,6 +40,13 @@ impl IntoResponse for AppError {
             AppError::NotFound(m) => (StatusCode::NOT_FOUND, "NOT_FOUND", m.clone()),
             AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", m.clone()),
             AppError::Conflict(m) => (StatusCode::CONFLICT, "CONFLICT", m.clone()),
+            AppError::RateLimited(m, retry_after) => {
+                let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "ok": false, "code": "RATE_LIMITED", "error": m }))).into_response();
+                if let Ok(value) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+                    response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
+                }
+                return response;
+            }
             AppError::Telegram(m) => (StatusCode::BAD_GATEWAY, "TELEGRAM_ERROR", m.clone()),
             AppError::Storage(m) | AppError::Crypto(m) | AppError::Internal(m) => {
                 tracing::error!(error = %self, "Internal server error");

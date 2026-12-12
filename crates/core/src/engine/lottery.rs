@@ -1,4 +1,3 @@
-use crate::crypto::random_hex_token;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     BotRecord, GroupLotteryConfig, GroupRecord, Lottery, LotteryEntry, ScheduledJob,
@@ -9,7 +8,7 @@ use crate::telegram::{
     User as TgUser,
 };
 use chrono::{DateTime, FixedOffset, Utc};
-use rand::seq::SliceRandom;
+use rand::{seq::SliceRandom, Rng};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -542,13 +541,49 @@ pub fn normalize_join_command(command: &str) -> AppResult<String> {
     Ok(if command.starts_with('/') {command.to_ascii_lowercase()} else {command.into()})
 }
 
+/// Recognize sponsor redemption actions only in a group served by this bot.
+/// `/hx <code>` can be sent directly; the Chinese form must reply to this
+/// bot's own message so ordinary discussion cannot accidentally redeem a prize.
+pub fn parse_group_redeem_request(msg: &Message, bot: &BotRecord) -> Option<String> {
+    if !matches!(msg.chat.chat_type.as_str(), "group" | "supergroup") {
+        return None;
+    }
+    let text = msg.text.as_deref()?.trim();
+    if let crate::engine::admin_group::ParsedGroupCommand::Command { command, args } =
+        crate::engine::admin_group::parse_group_command(text, &bot.username)
+    {
+        if command == "/hx" {
+            return Some(args);
+        }
+    }
+
+    let mut parts = text.splitn(2, char::is_whitespace);
+    if parts.next()? != "核销" {
+        return None;
+    }
+    let reply = msg.reply_to_message.as_deref()?;
+    if reply.chat.id != msg.chat.id || reply.sender_chat.is_some() {
+        return None;
+    }
+    let replied_bot = reply.from.as_ref().filter(|user| user.is_bot)?;
+    let is_this_bot = if bot.tg_bot_id > 0 {
+        replied_bot.id == bot.tg_bot_id
+    } else {
+        replied_bot.username.as_deref().is_some_and(|username| {
+            !bot.username.is_empty()
+                && username.trim_start_matches('@').eq_ignore_ascii_case(bot.username.trim_start_matches('@'))
+        })
+    };
+    is_this_bot.then(|| parts.next().unwrap_or("").trim().to_string())
+}
+
 pub async fn validate_join_command(state: &AppState, group: &GroupRecord, command: &str, except_id: Option<&str>) -> AppResult<String> {
     let normalized=normalize_join_command(command)?;
     if normalized.is_empty() { return Ok(normalized); }
-    let reserved=["/start","/checkin","/sign","/my","/me","/level","/top","/rank","/help","/shop","/mall","/use","/invite","/invitelink","/invitetop","/settings","/panel","/hb","/redpacket","/report","/admin","/manage","/addpoints","/removepoints","/ban","/dban","/unban","/kick","/mute","/unmute","/warn","/unwarn","/resetwarn","/wl","/unwl","/info","/myredemptions","/mywins","/prize","/verifywin"];
+    let reserved=["/start","/checkin","/sign","/my","/me","/level","/top","/rank","/help","/shop","/mall","/use","/invite","/invitelink","/invitetop","/settings","/panel","/hb","/redpacket","/report","/admin","/manage","/addpoints","/removepoints","/ban","/dban","/unban","/kick","/mute","/unmute","/warn","/unwarn","/resetwarn","/wl","/unwl","/info","/myredemptions","/mywins","/prize","/verifywin","/hx"];
     let lower=normalized.to_ascii_lowercase();
     let built_in=reserved.iter().any(|name|*name==lower || name.trim_start_matches('/')==lower)
-        || ["加分","加积分","增加积分","减分","扣分","扣积分","减少积分","查积分","封禁","解封","禁言","解除禁言","踢出","警告","查询信息","管理"].contains(&normalized.as_str());
+        || ["加分","加积分","增加积分","减分","扣分","扣积分","减少积分","查积分","封禁","解封","禁言","解除禁言","踢出","警告","查询信息","管理","核销"].contains(&normalized.as_str());
     if built_in || (group.settings.curfew.commands_enabled && [&group.settings.curfew.start_command,&group.settings.curfew.end_command].iter().any(|s|normalize_join_command(s).ok().as_deref()==Some(normalized.as_str()))) || (group.settings.level_content_permissions.enabled && [&group.settings.level_content_permissions.whitelist_add_command, &group.settings.level_content_permissions.whitelist_remove_command].iter().any(|s|normalize_join_command(s).ok().as_deref()==Some(normalized.as_str()))) || [&group.settings.checkin_keyword,&group.settings.checkin_rank_command,
         &group.settings.checkin_calendar_command,&group.settings.lottery.query_command,&group.settings.report.command].iter().any(|s|normalize_join_command(s).ok().as_deref()==Some(normalized.as_str())) {
         return Err(AppError::BadRequest("报名口令不能与签到或机器人已有指令重复".into()));
@@ -813,6 +848,7 @@ async fn handle_lottery_join_inner(
         redeem_status: String::new(),
         redeemed_by: String::new(),
         redeemed_at: None,
+        redeem_code_expires_at: None,
         created_at: now,
     };
     // Coordinate enrollment with the existing draw/cancel snapshot in this
@@ -902,11 +938,11 @@ pub async fn draw_lottery(state: &AppState, lottery_id: &str) -> AppResult<Vec<L
     let all_entries = state.storage.list_lottery_entries(&lottery.id).await?;
     let total = all_entries.len();
 
-    let blacklist = if cfg.silent_blacklist_enabled {
-        parse_blacklist(&cfg.silent_blacklist_user_ids)
-    } else {
-        HashSet::new()
-    };
+    let mut blacklist = HashSet::new();
+    if lottery.conditions.use_group_silent_blacklist && cfg.silent_blacklist_enabled {
+        blacklist.extend(parse_blacklist(&cfg.silent_blacklist_user_ids));
+    }
+    blacklist.extend(parse_blacklist(&lottery.conditions.silent_blacklist_user_ids));
 
     let mut eligible: Vec<LotteryEntry> = all_entries
         .into_iter()
@@ -969,7 +1005,7 @@ pub async fn draw_lottery(state: &AppState, lottery_id: &str) -> AppResult<Vec<L
     let tg_opt = bot_opt.as_ref().and_then(|b| state.tg_client(b).ok());
 
     let mut winners: Vec<LotteryEntry> = Vec::new();
-    let mut winner_triples: Vec<(i64, String, String)> = Vec::new();
+    let mut winner_triples: Vec<(i64, String)> = Vec::new();
     let mut slot_idx = 0usize;
 
     for entry in eligible {
@@ -992,13 +1028,12 @@ pub async fn draw_lottery(state: &AppState, lottery_id: &str) -> AppResult<Vec<L
         }
         let prize_name = prize_slots[slot_idx].clone();
         slot_idx += 1;
-        let code = format!("WIN-{}", random_hex_token(4).to_uppercase());
         let mut w = entry;
         w.is_winner = true;
         w.prize_name = prize_name.clone();
-        w.redeem_code = code.clone();
+        w.redeem_code.clear();
         w.redeem_status = "pending".to_string();
-        winner_triples.push((w.tg_user_id, prize_name, code));
+        winner_triples.push((w.tg_user_id, prize_name));
         winners.push(w);
     }
 
@@ -1028,13 +1063,13 @@ pub async fn draw_lottery(state: &AppState, lottery_id: &str) -> AppResult<Vec<L
                 }
             }
 
-            // DM each winner with their unique redeem code!
+            // Issue a short-lived code only when a winner requests one in DM.
             for w in &winners {
                 let dm = cfg
                     .congrats_dm_template
                     .replace("{title}", &escape_html(&lottery.title))
                     .replace("{prizeName}", &escape_html(&w.prize_name))
-                    .replace("{redeemCode}", &w.redeem_code)
+                    .replace("{redeemCode}", "请私聊机器人发送「中奖码」获取 15 分钟有效码")
                     .replace("{sponsorLine}", &format_sponsor_line(&effective_sponsor(&lottery, &cfg)))
                     .replace("{sponsor}", &escape_html(&effective_sponsor(&lottery, &cfg)));
                 let _ = tg
@@ -1120,10 +1155,11 @@ pub async fn cancel_lottery(state: &AppState, lottery_id: &str) -> AppResult<()>
 /// Winner private DM: `/mywins` or `中奖码` to view their lottery redeem codes
 pub async fn handle_my_wins_dm(
     state: &AppState,
+    bot_id: &str,
     tg: &TelegramClient,
     sender: &TgUser,
 ) -> AppResult<()> {
-    let wins = state.storage.list_user_winning_entries(sender.id, 20).await?;
+    let wins = state.storage.list_user_winning_entries(bot_id, sender.id, 20).await?;
     if wins.is_empty() {
         let _ = tg
             .send_message(
@@ -1138,30 +1174,51 @@ pub async fn handle_my_wins_dm(
         return Ok(());
     }
 
-    let mut lines = vec!["🏆 <b>我的中奖兑换码清单</b>\n".to_string()];
+    let now=Utc::now().timestamp();
+    let mut lines = vec!["🏆 <b>我的中奖记录</b>\n".to_string()];
     for (idx, w) in wins.iter().enumerate() {
-        let status = if w.redeem_status == "used" {
-            "✅ 已核销"
-        } else {
-            "⏳ 待核销"
+        let lottery = state.storage.get_lottery(&w.lottery_id).await?;
+        let Some(lottery) = lottery.filter(|l| l.bot_id == bot_id) else {
+            lines.push(format!("{}. <b>{}</b> — ⚠️ 活动信息暂不可用",idx+1,escape_html(&w.prize_name)));
+            continue;
         };
-        let mut sponsor_hint = String::new();
-        if let Ok(Some(l)) = state.storage.get_lottery(&w.lottery_id).await {
-            let s = l.conditions.sponsor.trim();
-            if !s.is_empty() {
-                sponsor_hint = format!(" | 赞助商：{}", escape_html(s));
-            }
+        let group = state.storage.get_group(&lottery.group_id).await?;
+        if !group.as_ref().is_some_and(|g|g.bot_id==bot_id&&g.id==lottery.group_id&&g.tg_chat_id==lottery.tg_chat_id) {
+            tracing::error!(lottery_id=%lottery.id,group_id=%lottery.group_id,"Lottery group ownership mismatch; refusing to issue a redeem code");
+            lines.push(format!("{}. <b>{}</b> — ⚠️ 群组信息不匹配，暂不能生成核销码",idx+1,escape_html(&w.prize_name)));
+            continue;
         }
+        let group_label = group.as_ref().filter(|g| g.bot_id == bot_id && g.id == lottery.group_id)
+            .map(|g| format!("{} (<code>{}</code>)",escape_html(&g.title),lottery.tg_chat_id))
+            .unwrap_or_else(||format!("群 <code>{}</code>",lottery.tg_chat_id));
+        let status = if w.redeem_status == "used" {
+            format!("✅ 已兑奖{}",w.redeemed_at.map(|ts|format!("（{}）",chrono::DateTime::<Utc>::from_timestamp(ts,0).map(|d|d.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default())).unwrap_or_default())
+        } else {
+            let code_info=if let Some(active)=state.storage.get_current_lottery_redeem_code(bot_id,&lottery.group_id,&w.id,now).await? {Some(active)} else {
+                let mut issued=None;
+                for _ in 0..100 {
+                    let code=format!("{:04}",rand::thread_rng().gen_range(0..10_000));let expires=now+15*60;
+                    if state.storage.issue_lottery_redeem_code(bot_id,&lottery.group_id,&w.id,&code,now,expires).await? {issued=Some((code,expires));break;}
+                    if let Some(active)=state.storage.get_current_lottery_redeem_code(bot_id,&lottery.group_id,&w.id,now).await? {issued=Some(active);break;}
+                }
+                issued
+            };
+            let Some((code,expires))=code_info else {lines.push(format!("{}. <b>{}</b> — ⚠️ 暂时无法生成核销码，请稍后重试",idx+1,escape_html(&w.prize_name)));continue;};
+            format!("⏳ 待核销：<code>{}</code>（有效至 {} UTC）",code,chrono::DateTime::<Utc>::from_timestamp(expires,0).map(|d|d.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default())
+        };
+        let cfg=group.as_ref().filter(|g|g.bot_id==bot_id).map(|g|g.settings.lottery.clone()).unwrap_or_default();
+        let sponsor=effective_sponsor(&lottery,&cfg);let s=sponsor.trim();
+        let sponsor_hint = if !s.is_empty() {format!(" | 赞助商：{}",escape_html(s))} else {String::new()};
         lines.push(format!(
-            "{}. <b>{}</b> — <code>{}</code> [{}]{}",
+            "{}. <b>{}</b> — {}\n   群组：{}{}",
             idx + 1,
             escape_html(&w.prize_name),
-            w.redeem_code,
             status,
+            group_label,
             sponsor_hint
         ));
     }
-    lines.push("\n💡 将兑换码发给对应开奖赞助商，赞助商私信机器人发送 <code>/verifywin 兑换码</code> 即可完成核销。".to_string());
+    lines.push("\n💡 核销方式：赞助商或群管理员在活动所属群回复机器人任意消息发送「核销 1234」，或在该群使用 <code>/hx 1234</code>。核销码 15 分钟有效，过期后重新发送「中奖码」即可换新码。".to_string());
 
     let _ = tg
         .send_message(sender.id, &lines.join("\n"), Some("HTML"), None, None, None)
@@ -1169,119 +1226,176 @@ pub async fn handle_my_wins_dm(
     Ok(())
 }
 
-/// Sponsor private DM: `/verifywin <WIN-XXXXXXXX>` to verify & redeem a winner's prize!
+/// Sponsor or administrator verifies a prize strictly within the selected group.
 pub async fn handle_sponsor_verify_win_dm(
     state: &AppState,
+    bot_id: &str,
     tg: &TelegramClient,
     sender: &TgUser,
+    args_raw: &str,
+) -> AppResult<bool> {
+    let args: Vec<_> = args_raw.split_whitespace().collect();
+    if args.len() != 2 {
+        let _ = tg.send_message(sender.id,"核销已简化：请在活动所属群回复机器人任意消息发送「核销 1234」，或直接使用 <code>/hx 1234</code>。",Some("HTML"),None,None,None).await;
+        return Ok(true);
+    }
+    let Ok(tg_chat_id)=args[0].parse::<i64>() else {
+        let _ = tg.send_message(sender.id,"群ID格式不正确，请从中奖记录中复制群ID。",None,None,None,None).await;
+        return Ok(true);
+    };
+    let Some(group)=state.storage.get_group_by_chat(bot_id,tg_chat_id).await? else {
+        let _ = tg.send_message(sender.id,"该群未由当前机器人管理，无法核销。",None,None,None,None).await;
+        return Ok(true);
+    };
+    verify_win_in_group(
+        state, bot_id, tg, Some(sender), false, &group, args[1],
+        VerifyWinResponse { chat_id: sender.id, reply_to_message_id: None, message_thread_id: None },
+    ).await
+}
+
+/// Sponsor/admin redemption from the lottery's own group. An anonymous admin
+/// is allowed only when Telegram identifies the sender as this exact group.
+pub async fn handle_sponsor_verify_win_group(
+    state: &AppState,
+    bot_id: &str,
+    tg: &TelegramClient,
+    group: &crate::models::GroupRecord,
+    msg: &Message,
+    sender: Option<&TgUser>,
     code_raw: &str,
 ) -> AppResult<bool> {
-    let code = code_raw.trim().to_uppercase();
-    if !code.starts_with("WIN-") {
-        return Ok(false);
+    let response = VerifyWinResponse {
+        chat_id: msg.chat.id,
+        reply_to_message_id: (msg.message_id > 0).then_some(msg.message_id),
+        message_thread_id: msg.message_thread_id,
+    };
+    let anonymous_admin = crate::engine::admin_group::is_anonymous_group_admin_message(msg)
+        && msg.chat.id == group.tg_chat_id;
+    let sender = if anonymous_admin {
+        None
+    } else {
+        sender.filter(|user| !user.is_bot && user.id > 0 && msg.sender_chat.is_none())
+    };
+    if group.bot_id != bot_id || group.tg_chat_id != msg.chat.id || !group.is_active
+        || (!anonymous_admin && sender.is_none())
+    {
+        send_verify_win_response(tg, response, "❌ 只能在本机器人管理的开奖群内操作。", None).await;
+        return Ok(true);
     }
+    verify_win_in_group(state, bot_id, tg, sender, anonymous_admin, group, code_raw, response).await
+}
 
-    let Some(entry) = state.storage.get_lottery_entry_by_redeem_code(&code).await? else {
-        let _ = tg
-            .send_message(sender.id, "❌ 未找到该中奖兑换码，请检查输入是否正确。", None, None, None, None)
-            .await;
+#[derive(Clone, Copy)]
+struct VerifyWinResponse {
+    chat_id: i64,
+    reply_to_message_id: Option<i64>,
+    message_thread_id: Option<i64>,
+}
+
+async fn send_verify_win_response(
+    tg: &TelegramClient,
+    response: VerifyWinResponse,
+    text: &str,
+    parse_mode: Option<&str>,
+) {
+    let _ = tg.send_message(
+        response.chat_id, text, parse_mode, None,
+        response.reply_to_message_id, response.message_thread_id,
+    ).await;
+}
+
+async fn verify_win_in_group(
+    state: &AppState,
+    bot_id: &str,
+    tg: &TelegramClient,
+    sender: Option<&TgUser>,
+    anonymous_admin: bool,
+    group: &crate::models::GroupRecord,
+    code_raw: &str,
+    response: VerifyWinResponse,
+) -> AppResult<bool> {
+    let code=code_raw.trim();
+    if code.len()!=4||!code.bytes().all(|byte|byte.is_ascii_digit()){
+        send_verify_win_response(tg,response,"用法：在开奖群回复机器人消息发送「核销 1234」，或发送 <code>/hx 1234</code>。",Some("HTML")).await;
+        return Ok(true);
+    }
+    let Some(entry)=state.storage.get_lottery_entry_by_redeem_code(bot_id,&group.id,code).await? else{
+        send_verify_win_response(tg,response,"❌ 核销失败：核销码无效，或您无权核销本群奖品。",None).await;
         return Ok(true);
     };
-
-    let Some(lottery) = state.storage.get_lottery(&entry.lottery_id).await? else {
+    let Some(lottery)=state.storage.get_lottery(&entry.lottery_id).await? else{return Ok(true)};
+    if lottery.bot_id!=bot_id||lottery.group_id!=group.id||lottery.tg_chat_id!=group.tg_chat_id{
+        tracing::error!(lottery_id=%lottery.id,group_id=%group.id,bot_id=%bot_id,"Lottery redemption record does not belong to the selected group or bot");
+        send_verify_win_response(tg,response,"❌ 核销失败：该中奖记录不属于本群。",None).await;
         return Ok(true);
-    };
-    let cfg = state
-        .storage
-        .get_group(&lottery.group_id)
-        .await?
-        .map(|g| g.settings.lottery)
-        .unwrap_or_default();
-    let sponsor = effective_sponsor(&lottery, &cfg);
+    }
+    let cfg=group.settings.lottery.clone();
+    let sponsor=effective_sponsor(&lottery,&cfg);
 
-    // Authorize sponsor (match numeric ID or @username) OR group admin
-    let mut authorized = false;
-    if !sponsor.is_empty() {
-        let clean_sponsor = sponsor.trim_start_matches('@').to_lowercase();
-        if clean_sponsor == sender.id.to_string() {
-            authorized = true;
-        } else if let Some(uname) = &sender.username {
-            if uname.to_lowercase() == clean_sponsor {
-                authorized = true;
+    // Authorize sponsor (match numeric ID or @username) OR admin of this exact group.
+    let mut authorized=false;
+    if !sponsor.is_empty(){
+        let clean_sponsor=sponsor.trim_start_matches('@').to_lowercase();
+        if let Some(sender)=sender {
+            if clean_sponsor==sender.id.to_string(){authorized=true;}else if let Some(uname)=&sender.username{if uname.to_lowercase()==clean_sponsor{authorized=true;}}
+        }
+    }
+    if !authorized && anonymous_admin { authorized=true; }
+    if !authorized {
+        if let Some(sender)=sender {
+            if let Ok(cm)=tg.get_chat_member(lottery.tg_chat_id,sender.id).await {
+                if cm.user.id==sender.id && (cm.status=="creator"||cm.status=="administrator") {authorized=true;}
             }
         }
     }
-    if !authorized {
-        // Also allow group admin to verify
-        if let Ok(cm) = tg.get_chat_member(lottery.tg_chat_id, sender.id).await {
-            if cm.status == "creator" || cm.status == "administrator" {
-                authorized = true;
-            }
-        }
-    }
-
-    if !authorized {
-        let _ = tg
-            .send_message(
-                sender.id,
-                "🚫 核销失败：您不是本场抽奖配置的开奖赞助商或群管理员。",
-                None,
-                None,
-                None,
-                None,
-            )
-            .await;
+    if !authorized{
+        send_verify_win_response(tg,response,"❌ 核销失败：核销码无效，或您无权核销本群奖品。",None).await;
         return Ok(true);
     }
-
-    if entry.redeem_status == "used" {
-        let _ = tg
-            .send_message(
-                sender.id,
-                &format!(
-                    "⚠️ 兑换码 <code>{}</code> 已被核销（核销人：{}）。",
-                    escape_html(&code),
-                    escape_html(&entry.redeemed_by)
-                ),
-                Some("HTML"),
-                None,
-                None,
-                None,
-            )
-            .await;
+    if entry.redeem_status=="used"{
+        ensure_redemption_feedback_case(state,tg,&lottery,&entry,&sponsor,entry.redeemed_at.unwrap_or_else(||Utc::now().timestamp())).await?;
+        send_verify_win_response(tg,response,&format!("⚠️ 兑换码 <code>{}</code> 已在本群核销（核销人：{}）。",escape_html(code),escape_html(&entry.redeemed_by)),Some("HTML")).await;
         return Ok(true);
     }
-
-    let now = Utc::now().timestamp();
-    let operator = sender
-        .username
-        .as_ref()
-        .map(|u| format!("@{u}"))
-        .unwrap_or_else(|| sender.display_name());
-    state
-        .storage
-        .mark_lottery_entry_redeemed(&entry.id, &operator, now)
-        .await?;
-
-    let _ = tg
-        .send_message(
-            sender.id,
-            &format!(
-                "✅ <b>赞助商奖品核销成功！</b>\n\n🎉 活动：<b>{}</b>\n🎁 奖品：<b>{}</b>\n🔑 兑换码：<code>{}</code>\n👤 中奖人：{} (<code>{}</code>)\n🤝 核销人：{}",
-                escape_html(&lottery.title),
-                escape_html(&entry.prize_name),
-                escape_html(&code),
-                escape_html(&entry.display_name),
-                entry.tg_user_id,
-                escape_html(&operator)
-            ),
-            Some("HTML"),
-            None,
-            None,
-            None,
-        )
-        .await;
+    if entry.redeem_code_expires_at.map_or(true,|expires|expires<=Utc::now().timestamp()){
+        send_verify_win_response(tg,response,"⌛ 该核销码已过期，请中奖用户私聊机器人发送「中奖码」重新获取。",None).await;
+        return Ok(true);
+    }
+    let now=Utc::now().timestamp();
+    let operator=if anonymous_admin { "Telegram 匿名管理员".to_string() } else {
+        sender.map(|sender|sender.username.as_ref().map(|u|format!("@{u}")).unwrap_or_else(||sender.display_name()))
+            .unwrap_or_else(||"未知管理员".into())
+    };
+    let redeemed=state.storage.mark_lottery_entry_redeemed(bot_id,&group.id,&entry.id,code,&operator,now).await?;
+    if !redeemed{
+        send_verify_win_response(tg,response,"⚠️ 该核销码已被使用、已失效或不属于当前群组，请核对后再试。",None).await;
+        return Ok(true);
+    }
+    ensure_redemption_feedback_case(state,tg,&lottery,&entry,&sponsor,now).await?;
+    send_verify_win_response(tg,response,&format!("✅ <b>赞助商奖品核销成功！</b>\n\n🎉 活动：<b>{}</b>\n🎁 奖品：<b>{}</b>\n🔑 兑换码：<code>{}</code>\n👤 中奖人：{} (<code>{}</code>)\n🤝 核销人：{}\n🏘 群组：{}",escape_html(&lottery.title),escape_html(&entry.prize_name),escape_html(code),escape_html(&entry.display_name),entry.tg_user_id,escape_html(&operator),escape_html(&group.title)),Some("HTML")).await;
     Ok(true)
+}
+
+async fn ensure_redemption_feedback_case(state:&AppState,tg:&TelegramClient,lottery:&Lottery,entry:&LotteryEntry,sponsor:&str,redeemed_at:i64)->AppResult<()> {
+    let Some(group)=state.storage.get_group(&lottery.group_id).await? else{return Ok(())};
+    if group.bot_id!=lottery.bot_id||group.tg_chat_id!=lottery.tg_chat_id||!lottery.conditions.require_service_feedback||!group.settings.service_feedback.enabled{return Ok(())}
+    let cfg=&group.settings.service_feedback;let due_days=cfg.due_days.clamp(1,365);
+    let service_name=format!("{} · {}",cfg.service_label.trim(),entry.prize_name);
+    let case_id=format!("lottery-redemption:{}",entry.id);
+    if let Some(existing)=state.storage.get_service_feedback_case(&case_id).await? {
+        if existing.bot_id==lottery.bot_id&&existing.group_id==lottery.group_id&&existing.tg_user_id==entry.tg_user_id{return Ok(())}
+        tracing::error!(case_id=%case_id,expected_group=%lottery.group_id,actual_group=%existing.group_id,"Feedback case ownership mismatch; refusing to send or mutate cross-group case");
+        return Ok(());
+    }
+    state.storage.create_service_feedback_case(&crate::models::ServiceFeedbackCase{
+        id:case_id,group_id:lottery.group_id.clone(),bot_id:lottery.bot_id.clone(),
+        tg_chat_id:lottery.tg_chat_id,tg_user_id:entry.tg_user_id,display_name:entry.display_name.clone(),
+        source_type:"lottery_redemption".into(),source_id:entry.id.clone(),service_name:service_name.clone(),service_provider:sponsor.to_string(),
+        due_at:redeemed_at+due_days*86_400,status:"pending".into(),notice_sent_at:None,penalty_applied_at:None,created_at:redeemed_at,
+    }).await?;
+    let prompt=cfg.private_prompt.replace("{service}",&escape_html(&service_name));
+    let _=tg.send_message(entry.tg_user_id,&format!("{}\n请在 {} 天内私聊本群机器人发送「体验报告」提交。",prompt,due_days),Some("HTML"),None,None,None).await;
+    Ok(())
 }
 
 pub fn sort_entries_by_score(entries: &mut [LotteryEntry], scores: &HashMap<i64, i64>) {
@@ -1308,6 +1422,70 @@ mod tests {
         assert!(normalize_join_command(&"a".repeat(33)).is_err());
     }
 
+    fn redemption_test_bot() -> BotRecord {
+        BotRecord {
+            id: "bot-1".into(), owner_user_id: "owner".into(), name: "TegetBot".into(),
+            username: "ExampleBot".into(), tg_bot_id: 777, token_encrypted: String::new(),
+            webhook_secret: String::new(), webhook_url: String::new(), mode: "webhook".into(),
+            is_active: true, last_error: None, created_at: 1, updated_at: 1,
+        }
+    }
+
+    fn redemption_test_message(text: &str, reply_bot_id: Option<i64>, reply_chat_id: i64, chat_type: &str) -> Message {
+        let mut value = serde_json::json!({
+            "message_id": 10,
+            "chat": {"id": -1001, "type": chat_type, "is_forum": false},
+            "date": 1,
+            "text": text
+        });
+        if let Some(bot_id) = reply_bot_id {
+            value["reply_to_message"] = serde_json::json!({
+                "message_id": 7,
+                "chat": {"id": reply_chat_id, "type": chat_type, "is_forum": false},
+                "date": 1,
+                "from": {"id": bot_id, "is_bot": true, "first_name": "TegetBot"}
+            });
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn group_redemption_accepts_hx_and_reply_to_this_bot_only() {
+        let bot = redemption_test_bot();
+        assert_eq!(
+            parse_group_redeem_request(&redemption_test_message("/hx 1234", None, -1001, "supergroup"), &bot),
+            Some("1234".into())
+        );
+        assert_eq!(
+            parse_group_redeem_request(&redemption_test_message("/hx@ExampleBot 9876", None, -1001, "supergroup"), &bot),
+            Some("9876".into())
+        );
+        assert_eq!(
+            parse_group_redeem_request(&redemption_test_message("/hx@OtherBot 1234", None, -1001, "supergroup"), &bot),
+            None
+        );
+        assert_eq!(
+            parse_group_redeem_request(&redemption_test_message("核销 1234", Some(777), -1001, "supergroup"), &bot),
+            Some("1234".into())
+        );
+        assert_eq!(
+            parse_group_redeem_request(&redemption_test_message("核销 1234", Some(778), -1001, "supergroup"), &bot),
+            None
+        );
+        assert_eq!(
+            parse_group_redeem_request(&redemption_test_message("核销 1234", Some(777), -1002, "supergroup"), &bot),
+            None
+        );
+        assert_eq!(
+            parse_group_redeem_request(&redemption_test_message("核销 1234", None, -1001, "supergroup"), &bot),
+            None
+        );
+        assert_eq!(
+            parse_group_redeem_request(&redemption_test_message("/hx 1234", None, -1001, "private"), &bot),
+            None
+        );
+    }
+
     fn mk_entry(uid: i64, ts: i64) -> LotteryEntry {
         LotteryEntry {
             id: uid.to_string(),
@@ -1321,6 +1499,7 @@ mod tests {
             redeem_status: String::new(),
             redeemed_by: String::new(),
             redeemed_at: None,
+            redeem_code_expires_at: None,
             created_at: ts,
         }
     }

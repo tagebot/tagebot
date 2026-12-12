@@ -1,6 +1,6 @@
 use crate::api::middleware::AuthUser;
 use crate::crypto::{encrypt_aes_gcm, random_hex_token};
-use crate::engine::default_bot_commands;
+use crate::engine::private_bot_commands;
 use crate::error::{AppError, AppResult};
 use crate::models::{AuditLog, BotRecord};
 use crate::state::AppState;
@@ -396,6 +396,39 @@ pub async fn sync_commands(
         .await?
         .ok_or_else(|| AppError::NotFound("Bot not found".into()))?;
     let tg = state.tg_client(&bot)?;
-    reception_succeeded(tg.set_my_commands(&default_bot_commands()).await?, "setting bot commands")?;
-    Ok(Json(json!({ "ok": true })))
+    // Clear broad legacy scopes first so old all-group menus cannot expose
+    // management commands while per-group menus are being rebuilt.
+    tg.delete_my_commands_scoped(&crate::telegram::BotCommandScope::AllGroupChats).await?;
+    tg.delete_my_commands_scoped(&crate::telegram::BotCommandScope::AllChatAdministrators).await?;
+    tg.delete_my_commands_scoped(&crate::telegram::BotCommandScope::Default).await?;
+    reception_succeeded(
+        tg.set_my_commands_scoped(&crate::telegram::BotCommandScope::AllPrivateChats, &private_bot_commands()).await?,
+        "setting private bot commands",
+    )?;
+
+    let groups = state.storage.list_groups(Some(&id), None).await?;
+    let mut synced = 0usize;
+    let mut failed = Vec::new();
+    for group in groups {
+        if !matches!(group.chat_type.as_str(), "group" | "supergroup") {
+            continue;
+        }
+        let member_scope = crate::telegram::BotCommandScope::Chat { chat_id: group.tg_chat_id };
+        let admin_scope = crate::telegram::BotCommandScope::ChatAdministrators { chat_id: group.tg_chat_id };
+        let result = if group.is_active && !group.settings.removed_from_management && matches!(group.chat_type.as_str(), "group" | "supergroup") {
+            crate::engine::sync_group_bot_commands(&tg, group.tg_chat_id, &group.settings.bot_commands).await
+        } else {
+            let first = tg.delete_my_commands_scoped(&member_scope).await;
+            let second = tg.delete_my_commands_scoped(&admin_scope).await;
+            first.and(second).map(|_| ())
+        };
+        match result {
+            Ok(()) => synced += 1,
+            Err(error) => {
+                tracing::warn!(bot_id=%id,group_id=%group.id,error=%error,"Failed to sync one group's Telegram command scopes");
+                failed.push(json!({"group_id":group.id,"title":group.title,"error":error.to_string()}));
+            }
+        }
+    }
+    Ok(Json(json!({ "ok": failed.is_empty(), "groups_synced": synced, "failures": failed })))
 }

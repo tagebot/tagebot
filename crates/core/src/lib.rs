@@ -20,3 +20,6 @@ pub const GROUP_ACCESS_GRANTS_SQL: &str = include_str!("../../../migrations/0010
 pub const LEVEL_PERMISSION_WHITELIST_SQL: &str = include_str!("../../../migrations/0011_level_permission_whitelist.sql");
 pub const GROUP_CURFEW_SQL: &str = include_str!("../../../migrations/0012_group_curfew.sql");
 pub const TELEGRAM_GROUP_ACCESS_REQUESTS_SQL: &str = include_str!("../../../migrations/0013_telegram_group_access_requests.sql");
+pub const LOTTERY_REDEEM_CODES_SQL: &str = include_str!("../../../migrations/0014_lottery_redeem_codes.sql");
+pub const SERVICE_FEEDBACK_SQL: &str = include_str!("../../../migrations/0015_service_feedback.sql");
+pub const LOGIN_SECURITY_SQL: &str = include_str!("../../../migrations/0017_login_security.sql");

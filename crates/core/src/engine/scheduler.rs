@@ -113,6 +113,8 @@ pub async fn run_due_jobs(state: &AppState) -> AppResult<usize> {
         processed += 1;
     }
 
+    processed += crate::engine::service_feedback::process_due_cases(state).await?;
+
     Ok(processed)
 }
 

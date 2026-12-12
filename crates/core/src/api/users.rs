@@ -270,6 +270,15 @@ pub async fn update_system_settings(
     Json(settings): Json<SystemSettings>,
 ) -> AppResult<Json<Value>> {
     auth.require_super_admin()?;
+    let login_security = &settings.login_security;
+    if !(0..=20).contains(&login_security.captcha_after_failures)
+        || !(1..=20).contains(&login_security.max_failed_attempts)
+        || !(1..=1440).contains(&login_security.failure_window_minutes)
+        || !(1..=10080).contains(&login_security.ban_duration_minutes)
+        || !(5..=1440).contains(&login_security.telegram_link_ttl_minutes)
+    {
+        return Err(AppError::BadRequest("登录安全配置无效：验证码触发次数应为 0–20，失败次数为 1–20，统计窗口为 1–1440 分钟，封禁时长为 1–10080 分钟，Telegram 登录链接有效期为 5–1440 分钟".into()));
+    }
     if settings.telegram_login_enabled {
         let bot_id = settings.telegram_login_bot_id.as_deref().filter(|id| !id.trim().is_empty())
             .ok_or_else(|| AppError::BadRequest("开启 Telegram 登录前请先选择登录机器人".into()))?;

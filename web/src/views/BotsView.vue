@@ -28,6 +28,12 @@ const webhookModal = ref<{ show: boolean; botId: string; url: string }>({
   url: window.location.origin,
 })
 const groupSync = ref({ show: false, botId: '', chatId: '' })
+const copyModal = ref({ show: false, sourceBotId: '', targetBotId: '' })
+const copySourceGroups = ref<any[]>([])
+const copyTargetGroups = ref<any[]>([])
+const copyMappings = ref<Array<{ source_group_id: string; target_group_id: string }>>([])
+const copyLoading = ref(false)
+const copySaving = ref(false)
 const webhookSaving = ref(false)
 const webhookError = ref('')
 const editing = ref(false)
@@ -153,8 +159,9 @@ async function toggleActive(bot: any) {
 
 async function syncCommands(botId: string) {
   try {
-    await apiFetch(`/api/bots/${botId}/sync-commands`, { method: 'POST' })
-    message.success('命令菜单已同步至 Telegram')
+    const result = await apiFetch(`/api/bots/${botId}/sync-commands`, { method: 'POST' })
+    if (result.failures?.length) message.warning(`已同步 ${result.groups_synced || 0} 个群，${result.failures.length} 个群失败；可在群内指令设置中重试`)
+    else message.success(`命令菜单已同步至 Telegram（${result.groups_synced || 0} 个群）`)
   } catch (e: any) {
     message.error(e.message)
   }
@@ -186,6 +193,90 @@ async function syncGroup() {
     try { await groupStore.loadGroups() } catch { message.warning('群组已同步，但列表刷新失败，请手动刷新') }
   } catch (e: any) {
     message.error(e.message)
+  }
+}
+
+async function loadCopyGroups() {
+  if (!copyModal.value.sourceBotId || !copyModal.value.targetBotId) return
+  copyLoading.value = true
+  try {
+    const [source, target] = await Promise.all([
+      apiFetch(`/api/groups?bot_id=${encodeURIComponent(copyModal.value.sourceBotId)}`),
+      apiFetch(`/api/groups?bot_id=${encodeURIComponent(copyModal.value.targetBotId)}`),
+    ])
+    copySourceGroups.value = (source.groups || []).filter((g: any) => ['group', 'supergroup'].includes(g.chat_type))
+    copyTargetGroups.value = (target.groups || []).filter((g: any) => g.is_active && ['group', 'supergroup'].includes(g.chat_type))
+  } catch (e: any) {
+    message.error(e.message || '加载机器人群组失败')
+  } finally {
+    copyLoading.value = false
+  }
+}
+
+function openCopy(bot: any) {
+  const sourceBot = bots.value.find(candidate => candidate.id !== bot.id) || bot
+  copyModal.value = { show: true, sourceBotId: sourceBot.id, targetBotId: bot.id }
+  copyMappings.value = []
+  void loadCopyGroups()
+}
+
+function changeCopySourceBot(value: string) {
+  copyModal.value.sourceBotId = value
+  copyMappings.value = []
+  void loadCopyGroups()
+}
+
+function changeCopyTargetBot(value: string) {
+  copyModal.value.targetBotId = value
+  copyMappings.value = []
+  void loadCopyGroups()
+}
+
+function autoMatchCopyGroups() {
+  const targetByChatId = new Map(copyTargetGroups.value.map(group => [String(group.tg_chat_id), group]))
+  copyMappings.value = copySourceGroups.value.flatMap(source => {
+    const target = targetByChatId.get(String(source.tg_chat_id))
+    return target && target.id !== source.id ? [{ source_group_id: source.id, target_group_id: target.id }] : []
+  })
+  if (!copyMappings.value.length) message.warning('没有找到可自动匹配的目标群，请手动添加映射')
+  else message.success(`已匹配 ${copyMappings.value.length} 个同一 Telegram 群组`)
+}
+
+function addCopyMapping() {
+  copyMappings.value.push({ source_group_id: '', target_group_id: '' })
+}
+
+function removeCopyMapping(index: number) {
+  copyMappings.value.splice(index, 1)
+}
+
+async function copyGroupSettings() {
+  if (copySaving.value) return
+  const mappings = copyMappings.value.filter(mapping => mapping.source_group_id && mapping.target_group_id)
+  if (!mappings.length) {
+    message.warning('请至少选择一组源群和目标群')
+    return
+  }
+  copySaving.value = true
+  try {
+    const result = await apiFetch('/api/admin/group-settings-copy', {
+      method: 'POST',
+      body: JSON.stringify({
+        source_bot_id: copyModal.value.sourceBotId,
+        target_bot_id: copyModal.value.targetBotId,
+        mappings,
+      }),
+    })
+    const failures = result.failures || []
+    const syncWarnings = (result.copied || []).filter((item: any) => item.command_sync_warning)
+    if (failures.length) message.warning(`已复制 ${result.copied?.length || 0} 组，${failures.length} 组失败；请检查群组映射后重试`)
+    else if (syncWarnings.length) message.warning(`已复制 ${result.copied.length} 组配置，部分 Telegram 指令菜单同步失败，请在群指令设置中重试`)
+    else message.success(`已复制 ${result.copied?.length || 0} 组配置`)
+    if (!failures.length) copyModal.value.show = false
+  } catch (e: any) {
+    message.error(e.message || '复制群组配置失败')
+  } finally {
+    copySaving.value = false
   }
 }
 
@@ -290,6 +381,7 @@ async function deleteBot(id: string) {
           <NButton size="small" secondary @click="syncCommands(bot.id)">
             同步命令菜单
           </NButton>
+          <NButton size="small" secondary @click="openCopy(bot)">复制群组配置到此机器人</NButton>
           <NButton size="small" secondary @click="syncProfile(bot.id)">同步机器人身份</NButton>
           <NButton size="small" secondary @click="checkReception(bot.id)">检查接收状态</NButton>
           <NButton size="small" secondary @click="groupSync = { show: true, botId: bot.id, chatId: '' }">
@@ -387,6 +479,58 @@ async function deleteBot(id: string) {
         </NFormItem>
         <NButton type="primary" block @click="syncGroup">同步群组或频道</NButton>
       </NForm>
+    </NModal>
+
+    <NModal v-model:show="copyModal.show" preset="card" title="复制机器人 / 群组配置" class="max-w-3xl">
+      <div class="space-y-4">
+        <NAlert type="warning">
+          只复制所选群组的配置，不复制群成员、积分余额与流水、签到记录、商城订单、红包或抽奖活动。AI 配置和正在生效的宵禁保留目标群现有值；自定义标签定义会合并以保留目标群成员已有标签。黑名单、强制关注和通知目标等群组引用会按源配置复制，请提交前核对。
+        </NAlert>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <NFormItem label="源机器人">
+            <NSelect
+              :value="copyModal.sourceBotId"
+              :options="bots.map(b => ({ label: `${b.name}${b.username ? ' · @' + b.username : ''}`, value: b.id }))"
+              @update:value="changeCopySourceBot"
+            />
+          </NFormItem>
+          <NFormItem label="目标机器人">
+            <NSelect
+              :value="copyModal.targetBotId"
+              :options="bots.map(b => ({ label: `${b.name}${b.username ? ' · @' + b.username : ''}`, value: b.id }))"
+              @update:value="changeCopyTargetBot"
+            />
+          </NFormItem>
+        </div>
+        <div class="flex flex-wrap justify-between gap-2">
+          <p class="text-xs text-slate-500">“自动匹配同一 Telegram 群”适合把配置复制到新 Bot；也可手动选择不同群，实现群组间配置复制。</p>
+          <NSpace>
+            <NButton size="small" secondary :loading="copyLoading" @click="autoMatchCopyGroups">自动匹配同一 Telegram 群</NButton>
+            <NButton size="small" dashed :disabled="copyLoading" @click="addCopyMapping">添加群组映射</NButton>
+          </NSpace>
+        </div>
+        <NAlert v-if="copyLoading" type="info">正在加载源群和目标群…</NAlert>
+        <NEmpty v-else-if="!copyMappings.length" description="暂无映射，请自动匹配或添加群组映射" />
+        <div v-for="(mapping, index) in copyMappings" :key="index" class="grid grid-cols-1 md:grid-cols-[1fr_1fr_auto] gap-2 items-center rounded-lg border border-slate-100 p-3">
+          <NSelect
+            v-model:value="mapping.source_group_id"
+            :options="copySourceGroups.map(g => ({ label: `${g.title} (${g.tg_chat_id})`, value: g.id }))"
+            placeholder="选择源群"
+            filterable
+          />
+          <NSelect
+            v-model:value="mapping.target_group_id"
+            :options="copyTargetGroups.map(g => ({ label: `${g.title} (${g.tg_chat_id})`, value: g.id, disabled: g.id === mapping.source_group_id }))"
+            placeholder="选择目标群"
+            filterable
+          />
+          <NButton type="error" quaternary @click="removeCopyMapping(index)">移除</NButton>
+        </div>
+        <NSpace justify="end">
+          <NButton @click="copyModal.show = false">取消</NButton>
+          <NButton type="primary" :loading="copySaving" :disabled="copyLoading || copySaving" @click="copyGroupSettings">执行复制</NButton>
+        </NSpace>
+      </div>
     </NModal>
   </div>
 </template>

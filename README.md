@@ -1,6 +1,6 @@
-# TageBot
+# TegetBot
 
-TageBot 是面向 Telegram 群组和频道的运营管理平台，提供机器人接入、群管理、积分、商城和抽奖功能。项目使用 Rust 和 Vue 3，支持 Docker 部署，可使用 SQLite 或外部 PostgreSQL。
+TegetBot 是面向 Telegram 群组和频道的运营管理平台，提供机器人接入、群管理、积分、商城和抽奖功能。项目使用 Rust 和 Vue 3，支持 Docker 部署，可使用 SQLite 或外部 PostgreSQL。
 
 查看[更新记录](CHANGELOG.md)。
 
@@ -39,6 +39,8 @@ bash scripts/upgrade.sh
 默认镜像为 `ghcr.io/tagebot/tagebot:edge`，也可在 `.env` 中配置其他标签，或在执行脚本时指定已发布的镜像版本。镜像不可公开拉取时，请先执行 `docker login ghcr.io`。需要从源码构建时，使用 `docker compose up -d --build`。
 
 启动后访问 `http://服务器地址:8080`，初始化超级管理员，并在后台添加 Telegram 机器人。Webhook 模式要求 `PUBLIC_URL` 可从公网访问；也可在后台选择 Polling 模式。
+
+后台登录默认在同一 IP 15 分钟内失败 5 次后封禁 30 分钟；失败 3 次后要求完成算术验证码。超级管理员可在全局系统配置中调整阈值、时长、验证码开关，并手动封禁或解封 IP。Telegram 私聊 `/admin` 提供的一次性登录链接默认有效 120 分钟；仍会核验该账号当前是对应群管理员，并遵守该群现有授权审批和账号两步验证设置。若 Docker 服务位于反向代理后，只有在代理会覆盖客户端提供的转发 IP 请求头时才设置 `TRUST_PROXY_HEADERS=true`；否则请保持默认值，以避免伪造来源地址。
 
 ### PostgreSQL
 

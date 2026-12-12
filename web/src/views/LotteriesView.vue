@@ -3,7 +3,7 @@ import TelegramEditor from '../components/TelegramEditor.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   NCard, NButton, NModal, NForm, NFormItem, NInput, NInputNumber, NSelect,
-  NTag, NSpace, NEmpty, NTable, NDivider, NSwitch, NPopconfirm, useMessage
+  NTag, NSpace, NEmpty, NTable, NDivider, NSwitch, NPopconfirm, NAlert, useMessage
 } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
 import { apiFetch } from '../api/client'
@@ -30,6 +30,8 @@ const entries = ref<any[]>([])
 const entriesTitle = ref('')
 const commandModal = ref({ show: false, id: '', title: '', command: '', cost_points: 0 })
 const savingCommand = ref(false)
+const quickTemplateKey = ref('basic_lottery_template')
+const defaultDrawTemplate='🎉 <b>开奖结果：{title}</b>\n\n👥 参与人数：<b>{total}</b> 人 · 🏆 中奖人数：<b>{winnerCount}</b> 人\n\n{winnersList}\n{sponsorLine}\n\n📩 中奖者请私聊本群机器人发送「中奖码」获取 15 分钟有效核销码；过期后可重新获取。\n🤝 赞助商或群管理员请在本群回复机器人消息发送「核销 1234」，或使用 <code>/hx 1234</code>。'
 
 // Post-creation prize management modal
 const prizeModal = ref<{ show: boolean; lottery: any; name: string; quantity: number }>({
@@ -53,6 +55,9 @@ const form = ref({
     join_command: '',
     announcement_template: '',
     draw_announcement_template: '',
+    require_service_feedback: false,
+    use_group_silent_blacklist: true,
+    silent_blacklist_user_ids: '',
     lottery_mode: 'basic',
     min_join_days: 0,
     min_messages: 0,
@@ -68,6 +73,58 @@ const form = ref({
   },
 })
 const selectedTarget = computed(() => groups.value.find(g => g.id === form.value.group_id && g.is_active))
+watch(
+  () => [selectedTarget.value?.id, selectedTarget.value?.settings?.lottery?.silent_blacklist_enabled],
+  ([groupId, enabled]) => {
+    if (groupId) form.value.conditions.use_group_silent_blacklist = Boolean(enabled)
+  },
+)
+const quickTemplateOptions = [
+  { label: '基础抽奖模板', value: 'basic_lottery_template' },
+  { label: '任务抽奖模板', value: 'task_lottery_template' },
+  { label: '积分抽奖模板', value: 'points_lottery_template' },
+  { label: '乐透抽奖模板', value: 'lotto_lottery_template' },
+  { label: '发言抽奖模板', value: 'speech_lottery_template' },
+]
+
+function applyGroupLotteryDefaults() {
+  const cfg = selectedTarget.value?.settings?.lottery || {}
+  form.value.conditions.sponsor = cfg.default_sponsor || ''
+  form.value.min_points = Number(cfg.default_min_points || 0)
+  form.value.conditions.min_continuous_speech = Number(cfg.default_continuous_speech || 0)
+  form.value.conditions.use_group_silent_blacklist = Boolean(cfg.silent_blacklist_enabled)
+  message.success('已套用本群默认赞助商、积分门槛和黑名单开关，可继续调整')
+}
+
+function applyActivityTemplate() {
+  const cfg = selectedTarget.value?.settings?.lottery || {}
+  const template = String(cfg[quickTemplateKey.value] || '')
+  if (!template.trim()) { message.warning('本群尚未配置此模板'); return }
+  form.value.conditions.announcement_template = template
+  message.success('已套用群组模板，可在下方继续编辑')
+}
+
+function applyDrawTemplate() {
+  const template = String(selectedTarget.value?.settings?.lottery?.draw_result_template || '').trim()
+  form.value.conditions.draw_announcement_template = template || defaultDrawTemplate
+  message.success('已套用开奖公告模板，可在下方继续编辑')
+}
+
+function importGroupBlacklist() {
+  const ids = String(selectedTarget.value?.settings?.lottery?.silent_blacklist_user_ids || '')
+  if (!ids.trim()) { message.warning('本群尚未配置黑名单用户 ID'); return }
+  form.value.conditions.silent_blacklist_user_ids = ids
+  message.success('已复制群级名单到本场，可编辑本场名单')
+}
+
+watch(() => form.value.conditions.lottery_mode, (mode) => {
+  const templateByMode: Record<string, string> = {
+    basic: 'basic_lottery_template', task: 'task_lottery_template', points: 'points_lottery_template',
+    lotto: 'lotto_lottery_template', speech: 'speech_lottery_template', speech_rank: 'speech_lottery_template',
+    invite_rank: 'basic_lottery_template',
+  }
+  quickTemplateKey.value = templateByMode[mode] || 'basic_lottery_template'
+})
 
 function openCreate() {
   const selectedGroupId = groups.value.some(g => g.id === groupStore.currentGroupId && g.is_active)
@@ -83,7 +140,8 @@ function openCreate() {
     max_participants: 20,
     draw_minutes: 60,
     conditions: {
-      join_command: '', announcement_template: '', draw_announcement_template: '', lottery_mode: 'basic',
+      join_command: '', announcement_template: '', draw_announcement_template: '', lottery_mode: 'basic', require_service_feedback: false,
+      use_group_silent_blacklist: true, silent_blacklist_user_ids: '',
       min_join_days: 0, min_messages: 0, min_continuous_speech: 0, min_checkins: 0, min_invites: 0,
       require_username: false, forbid_admins: false, recheck_on_draw: true, min_participants_to_draw: 0,
       sponsor: '', required_chats: [],
@@ -195,6 +253,9 @@ function lotteryPayload() {
         join_command: normalizeLotteryCommand(form.value.conditions.join_command),
         announcement_template: form.value.conditions.announcement_template,
         draw_announcement_template: form.value.conditions.draw_announcement_template,
+        require_service_feedback: form.value.conditions.require_service_feedback,
+        use_group_silent_blacklist: form.value.conditions.use_group_silent_blacklist,
+        silent_blacklist_user_ids: form.value.conditions.silent_blacklist_user_ids,
         lottery_mode: form.value.conditions.lottery_mode,
         min_join_days: form.value.conditions.min_join_days,
         min_messages: form.value.conditions.min_messages,
@@ -489,6 +550,20 @@ async function viewEntries(id: string) {
         <p class="mb-4 text-sm text-slate-600">发布目标：{{ selectedTarget ? `${selectedTarget.title}（${selectedTarget.tg_chat_id}）` : '请选择目标群组' }}</p>
         <p v-if="selectedTarget" class="mb-4 text-sm text-slate-600">执行机器人：{{ selectedTarget.bot_username ? '@' + selectedTarget.bot_username : (selectedTarget.bot_name || '未知 Bot') }}</p>
 
+        <NCard v-if="selectedTarget" title="⚡ 快速套用本群全局配置" size="small" class="mb-4 rounded-lg border border-sky-100">
+          <div class="space-y-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <NButton size="small" secondary @click="applyGroupLotteryDefaults">套用默认赞助商、积分门槛和黑名单开关</NButton>
+              <NButton size="small" secondary @click="applyDrawTemplate">套用开奖公告模板</NButton>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_auto] gap-2">
+              <NSelect v-model:value="quickTemplateKey" :options="quickTemplateOptions" />
+              <NButton secondary @click="applyActivityTemplate">套用活动消息模板</NButton>
+            </div>
+            <p class="text-xs text-slate-500">模板和默认值套用后会写入本场表单，支持继续编辑；留空的活动/开奖模板将继承目标群的全局模板。</p>
+          </div>
+        </NCard>
+
         <NFormItem label="活动说明（可选）">
           <NInput v-model:value="form.description" type="textarea" :rows="2" />
         </NFormItem>
@@ -524,8 +599,8 @@ async function viewEntries(id: string) {
               ]"
             />
           </NFormItem>
-          <NFormItem label="开奖赞助商（用户名或 TG ID，可私信机器人核销）">
-            <NInput v-model:value="form.conditions.sponsor" placeholder="例如：@SponsorName 或 123456789" />
+          <NFormItem label="开奖赞助商（用户名或 TG ID，可在开奖群核销）">
+            <NInput v-model:value="form.conditions.sponsor" placeholder="例如：@SponsorName 或 123456789；核销需在本场开奖群操作" />
           </NFormItem>
         </div>
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -587,7 +662,26 @@ async function viewEntries(id: string) {
             <NSwitch v-model:value="form.conditions.recheck_on_draw" />
             <span>开奖二次复检（退群/取关自动递补）</span>
           </NSpace>
+          <NSpace align="center">
+            <NSwitch v-model:value="form.conditions.require_service_feedback" :disabled="!selectedTarget?.settings?.service_feedback?.enabled" />
+            <span>兑奖后要求中奖者提交服务体验报告</span>
+          </NSpace>
         </div>
+        <NAlert v-if="form.conditions.require_service_feedback && selectedTarget?.settings?.service_feedback?.enabled" class="mb-4" type="info">兑奖后将创建独立反馈任务；截止时间和逾期处理按“老师服务体验报告”后台设置执行。</NAlert>
+        <NAlert v-else-if="!selectedTarget?.settings?.service_feedback?.enabled" class="mb-4" type="warning">如需此活动要求中奖者兑奖后反馈，请先在左侧“老师服务体验报告”中启用并配置该群策略。</NAlert>
+
+        <NDivider title-placement="left">🛡 本场静默黑名单</NDivider>
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-2">
+          <NSpace align="center">
+            <NSwitch v-model:value="form.conditions.use_group_silent_blacklist" />
+            <span class="text-sm">同时沿用本群全局静默黑名单</span>
+          </NSpace>
+          <NButton size="small" secondary :disabled="!selectedTarget" @click="importGroupBlacklist">导入群级黑名单到本场</NButton>
+        </div>
+        <NFormItem label="本场静默黑名单用户 ID">
+          <NInput v-model:value="form.conditions.silent_blacklist_user_ids" type="textarea" :rows="2" placeholder="多个 Telegram User ID，用逗号、空格或换行分隔；本场独立生效，可编辑" />
+        </NFormItem>
+        <p class="mb-4 text-xs text-slate-500">开奖时会跳过本场名单中的用户；开启“沿用本群全局名单”后，还会合并群配置中的名单。导入操作会复制一份本场快照，因此后续可独立修改。</p>
 
         <div class="space-y-2 mb-4">
           <div class="text-xs font-semibold text-slate-600">必须关注的频道或指定群组（机器人需在目标频道/群中以校验成员）：</div>

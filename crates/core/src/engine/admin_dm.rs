@@ -9,6 +9,7 @@ use crate::telegram::{
     TelegramClient, User,
 };
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const PAGE_SIZE: i64 = 8;
@@ -93,6 +94,21 @@ fn url_button(text: String, url: String) -> InlineKeyboardButton {
     InlineKeyboardButton { text, callback_data: None, url: Some(url), copy_text: None }
 }
 
+async fn issue_web_login_ticket(state: &AppState, bot_id: &str, group_id: &str, telegram_id: i64, ttl_minutes: i64) -> AppResult<String> {
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let now = Utc::now().timestamp();
+    state.storage.create_telegram_login_ticket(&crate::models::TelegramLoginTicket {
+        token_hash,
+        bot_id: bot_id.to_string(),
+        group_id: group_id.to_string(),
+        telegram_id,
+        expires_at: now.saturating_add(ttl_minutes.clamp(5, 24 * 60).saturating_mul(60)),
+        consumed_at: None,
+    }).await?;
+    Ok(token)
+}
+
 async fn show_page(
     state: &AppState,
     bot: &BotRecord,
@@ -134,7 +150,10 @@ async fn show_page(
                 };
                 let mut row = vec![button(title, format!("adm:g:{}", group.id))];
                 if let Some(base) = login_base {
-                    row.push(url_button("🌐 网页管理".into(), format!("{base}/login?group_id={}", group.id)));
+                    match issue_web_login_ticket(state, &bot.id, &group.id, user.id, settings.login_security.telegram_link_ttl_minutes).await {
+                        Ok(ticket) => row.push(url_button("🌐 网页管理（免重复登录）".into(), format!("{base}/login?group_id={}&ticket={ticket}", group.id))),
+                        Err(error) => tracing::warn!(group_id = %group.id, error = %error, "Unable to issue private admin login link"),
+                    }
                 }
                 rows.push(row);
             }
@@ -150,7 +169,7 @@ async fn show_page(
     if !nav.is_empty() {
         rows.push(nav);
     }
-    let text = "🛠 <b>群管理</b>\n\n请选择要管理的群；列表仅显示您当前担任管理员的群。若本页没有可管理的群，可翻页继续查找。";
+    let text = "🛠 <b>群管理</b>\n\n请选择要管理的群；列表仅显示您当前担任管理员的群。网页管理链接可直接登录，有效期按后台配置（默认 120 分钟），每个链接仅可使用一次。若本页没有可管理的群，可翻页继续查找。";
     let kb = if rows.is_empty() && message.is_none() {
         None
     } else {

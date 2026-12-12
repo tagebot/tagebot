@@ -21,7 +21,8 @@ export async function apiFetch<T = any>(
   })
 
   const data = await resp.json().catch(() => ({ ok: false, error: resp.statusText }))
-  if (resp.status === 401 && !path.startsWith('/api/auth/login')) {
+  const publicAuthEndpoint = ['/api/auth/login', '/api/auth/setup', '/api/auth/telegram', '/api/auth/telegram/ticket-login'].some((endpoint) => path === endpoint)
+  if (resp.status === 401 && !publicAuthEndpoint) {
     removeMigratingStorageItem('tagebot_token', 'teleops_token')
     if (window.location.pathname !== '/login') {
       window.location.href = '/login'

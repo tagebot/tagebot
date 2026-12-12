@@ -55,6 +55,28 @@ struct CountRow {
 }
 
 #[derive(Deserialize)]
+struct LoginIpRow {
+    ip_address: String,
+    failure_count: i64,
+    window_started_at: i64,
+    blocked_until: i64,
+    manual_block: i64,
+    reason: String,
+    updated_at: i64,
+}
+
+impl From<LoginIpRow> for LoginIpSecurityState {
+    fn from(r: LoginIpRow) -> Self {
+        Self { ip_address: r.ip_address, failure_count: r.failure_count,
+            window_started_at: r.window_started_at, blocked_until: r.blocked_until,
+            manual_block: r.manual_block != 0, reason: r.reason, updated_at: r.updated_at }
+    }
+}
+
+#[derive(Deserialize)]
+struct IdRow { id: String }
+
+#[derive(Deserialize)]
 struct UserRow {
     id: String,
     username: String,
@@ -434,11 +456,15 @@ struct LotteryEntryRow {
     #[serde(default)]
     redeem_code: String,
     #[serde(default)]
+    current_redeem_code: String,
+    #[serde(default)]
     redeem_status: String,
     #[serde(default)]
     redeemed_by: String,
     #[serde(default)]
     redeemed_at: Option<i64>,
+    #[serde(default)]
+    redeem_code_expires_at: Option<i64>,
     created_at: i64,
 }
 
@@ -452,10 +478,11 @@ impl From<LotteryEntryRow> for LotteryEntry {
             display_name: r.display_name,
             is_winner: r.is_winner != 0,
             prize_name: r.prize_name,
-            redeem_code: r.redeem_code,
+            redeem_code: if r.current_redeem_code.is_empty(){r.redeem_code}else{r.current_redeem_code},
             redeem_status: r.redeem_status,
             redeemed_by: r.redeemed_by,
             redeemed_at: r.redeemed_at,
+            redeem_code_expires_at: r.redeem_code_expires_at,
             created_at: r.created_at,
         }
     }
@@ -572,6 +599,68 @@ impl StorageRepo for D1Storage {
             vec![Self::jv_str(&val), Self::jv_i64(chrono::Utc::now().timestamp())]
         )?;
         Ok(())
+    }
+
+    async fn get_login_ip_security(&self, ip: &str) -> AppResult<Option<LoginIpSecurityState>> {
+        Ok(d1_first!(self, "SELECT * FROM login_ip_security WHERE ip_address=?", vec![Self::jv_str(ip)], LoginIpRow)?.map(Into::into))
+    }
+
+    async fn record_login_ip_failure(&self, ip: &str, now: i64, window: i64, max_failures: i64, ban: i64) -> AppResult<LoginIpSecurityState> {
+        d1_exec!(self, "DELETE FROM login_captcha_challenges WHERE expires_at<=?", vec![Self::jv_i64(now)])?;
+        d1_exec!(self, "DELETE FROM login_ip_security WHERE manual_block=0 AND updated_at<? AND blocked_until<?", vec![Self::jv_i64(now.saturating_sub(30*86400)),Self::jv_i64(now)])?;
+        d1_exec!(self, "INSERT INTO login_ip_security(ip_address,failure_count,window_started_at,blocked_until,manual_block,reason,updated_at) VALUES(?,1,?,CASE WHEN ?<=1 THEN ?+? ELSE 0 END,0,'',?) ON CONFLICT(ip_address) DO UPDATE SET failure_count=CASE WHEN login_ip_security.window_started_at<=?-? THEN 1 ELSE login_ip_security.failure_count+1 END, window_started_at=CASE WHEN login_ip_security.window_started_at<=?-? THEN excluded.window_started_at ELSE login_ip_security.window_started_at END, blocked_until=CASE WHEN login_ip_security.manual_block=1 THEN login_ip_security.blocked_until WHEN login_ip_security.window_started_at<=?-? THEN CASE WHEN ?<=1 THEN ?+? ELSE 0 END WHEN login_ip_security.failure_count+1>=? THEN MAX(login_ip_security.blocked_until,?+?) ELSE login_ip_security.blocked_until END, updated_at=excluded.updated_at",
+            vec![Self::jv_str(ip),Self::jv_i64(now),Self::jv_i64(max_failures),Self::jv_i64(now),Self::jv_i64(ban),Self::jv_i64(now),
+                Self::jv_i64(now),Self::jv_i64(window),Self::jv_i64(now),Self::jv_i64(window),Self::jv_i64(now),Self::jv_i64(window),
+                Self::jv_i64(max_failures),Self::jv_i64(now),Self::jv_i64(ban),Self::jv_i64(max_failures),Self::jv_i64(now),Self::jv_i64(ban)])?;
+        self.get_login_ip_security(ip).await?.ok_or_else(|| AppError::Storage("Login IP state was not persisted".into()))
+    }
+
+    async fn clear_login_ip_failures(&self, ip: &str, _now: i64) -> AppResult<()> {
+        d1_exec!(self, "DELETE FROM login_ip_security WHERE ip_address=? AND manual_block=0", vec![Self::jv_str(ip)])?;
+        Ok(())
+    }
+
+    async fn list_login_ip_security(&self, limit: i64) -> AppResult<Vec<LoginIpSecurityState>> {
+        Ok(d1_all!(self, "SELECT * FROM login_ip_security ORDER BY manual_block DESC, blocked_until DESC, updated_at DESC LIMIT ?", vec![Self::jv_i64(limit.clamp(1,500))], LoginIpRow)?.into_iter().map(Into::into).collect())
+    }
+
+    async fn set_login_ip_block(&self, ip: &str, blocked: bool, reason: &str, now: i64) -> AppResult<()> {
+        if blocked {
+            d1_exec!(self, "INSERT INTO login_ip_security(ip_address,manual_block,reason,updated_at) VALUES(?,1,?,?) ON CONFLICT(ip_address) DO UPDATE SET manual_block=1,reason=excluded.reason,updated_at=excluded.updated_at", vec![Self::jv_str(ip),Self::jv_str(reason),Self::jv_i64(now)])?;
+        } else {
+            d1_exec!(self, "UPDATE login_ip_security SET manual_block=0,reason='',failure_count=0,window_started_at=0,blocked_until=0,updated_at=? WHERE ip_address=?", vec![Self::jv_i64(now),Self::jv_str(ip)])?;
+        }
+        Ok(())
+    }
+
+    async fn create_login_captcha(&self, challenge: &LoginCaptchaChallenge) -> AppResult<()> {
+        d1_exec!(self, "DELETE FROM login_captcha_challenges WHERE expires_at<=?", vec![Self::jv_i64(chrono::Utc::now().timestamp())])?;
+        d1_exec!(self, "INSERT INTO login_captcha_challenges(id,ip_address,answer_hash,question,expires_at) VALUES(?,?,?,?,?)", vec![Self::jv_str(&challenge.id),Self::jv_str(&challenge.ip_address),Self::jv_str(&challenge.answer_hash),Self::jv_str(&challenge.question),Self::jv_i64(challenge.expires_at)])?;
+        Ok(())
+    }
+
+    async fn get_active_login_captcha(&self, ip: &str, now: i64) -> AppResult<Option<LoginCaptchaChallenge>> {
+        d1_first!(self, "SELECT id,ip_address,answer_hash,question,expires_at FROM login_captcha_challenges WHERE ip_address=? AND expires_at>? AND consumed_at IS NULL ORDER BY expires_at DESC LIMIT 1", vec![Self::jv_str(ip),Self::jv_i64(now)], LoginCaptchaChallenge)
+    }
+
+    async fn consume_login_captcha(&self, id: &str, ip: &str, answer_hash: &str, now: i64) -> AppResult<bool> {
+        Ok(d1_first!(self, "UPDATE login_captcha_challenges SET consumed_at=? WHERE id=? AND ip_address=? AND answer_hash=? AND expires_at>? AND consumed_at IS NULL RETURNING id", vec![Self::jv_i64(now),Self::jv_str(id),Self::jv_str(ip),Self::jv_str(answer_hash),Self::jv_i64(now)], IdRow)?
+            .is_some_and(|row| !row.id.is_empty()))
+    }
+
+    async fn create_telegram_login_ticket(&self, ticket: &TelegramLoginTicket) -> AppResult<()> {
+        let now = chrono::Utc::now().timestamp();
+        d1_exec!(self, "DELETE FROM telegram_login_tickets WHERE expires_at<=? OR consumed_at IS NOT NULL", vec![Self::jv_i64(now)])?;
+        d1_exec!(self, "INSERT INTO telegram_login_tickets(token_hash,bot_id,group_id,telegram_id,expires_at,consumed_at) VALUES(?,?,?,?,?,NULL)", vec![Self::jv_str(&ticket.token_hash),Self::jv_str(&ticket.bot_id),Self::jv_str(&ticket.group_id),Self::jv_i64(ticket.telegram_id),Self::jv_i64(ticket.expires_at)])?;
+        Ok(())
+    }
+
+    async fn get_telegram_login_ticket(&self, token_hash: &str, now: i64) -> AppResult<Option<TelegramLoginTicket>> {
+        d1_first!(self, "SELECT * FROM telegram_login_tickets WHERE token_hash=? AND expires_at>? AND consumed_at IS NULL", vec![Self::jv_str(token_hash),Self::jv_i64(now)], TelegramLoginTicket)
+    }
+
+    async fn consume_telegram_login_ticket(&self, token_hash: &str, now: i64) -> AppResult<Option<TelegramLoginTicket>> {
+        d1_first!(self, "UPDATE telegram_login_tickets SET consumed_at=? WHERE token_hash=? AND expires_at>? AND consumed_at IS NULL RETURNING token_hash,bot_id,group_id,telegram_id,expires_at,consumed_at", vec![Self::jv_i64(now),Self::jv_str(token_hash),Self::jv_i64(now)], TelegramLoginTicket)
     }
 
     async fn count_users(&self) -> AppResult<i64> {
@@ -1835,45 +1924,24 @@ impl StorageRepo for D1Storage {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn mark_lottery_winners(&self, lottery_id: &str, winners: &[(i64, String, String)]) -> AppResult<()> {
-        for (uid, prize_name, redeem_code) in winners {
-            d1_exec!(
-                self,
-                "UPDATE lottery_entries SET is_winner = 1, prize_name = ?, redeem_code = ?, redeem_status = 'pending' WHERE lottery_id = ? AND tg_user_id = ?",
-                vec![Self::jv_str(prize_name), Self::jv_str(redeem_code), Self::jv_str(lottery_id), Self::jv_i64(*uid)]
-            )?;
-        }
-        Ok(())
-    }
-
-    async fn list_user_winning_entries(&self, tg_user_id: i64, limit: i64) -> AppResult<Vec<LotteryEntry>> {
-        let rows = d1_all!(
-            self,
-            "SELECT * FROM lottery_entries WHERE tg_user_id = ? AND is_winner = 1 ORDER BY created_at DESC LIMIT ?",
-            vec![Self::jv_i64(tg_user_id), Self::jv_i64(limit)],
-            LotteryEntryRow
-        )?;
-        Ok(rows.into_iter().map(Into::into).collect())
-    }
-
-    async fn get_lottery_entry_by_redeem_code(&self, code: &str) -> AppResult<Option<LotteryEntry>> {
-        let row = d1_first!(
-            self,
-            "SELECT * FROM lottery_entries WHERE redeem_code = ? AND is_winner = 1 LIMIT 1",
-            vec![Self::jv_str(code)],
-            LotteryEntryRow
-        )?;
-        Ok(row.map(Into::into))
-    }
-
-    async fn mark_lottery_entry_redeemed(&self, entry_id: &str, redeemed_by: &str, redeemed_at: i64) -> AppResult<()> {
-        d1_exec!(
-            self,
-            "UPDATE lottery_entries SET redeem_status = 'used', redeemed_by = ?, redeemed_at = ? WHERE id = ?",
-            vec![Self::jv_str(redeemed_by), Self::jv_i64(redeemed_at), Self::jv_str(entry_id)]
-        )?;
-        Ok(())
-    }
+    async fn mark_lottery_winners(&self,lottery_id:&str,winners:&[(i64,String)])->AppResult<()> {for(uid,prize)in winners{d1_exec!(self,"UPDATE lottery_entries SET is_winner=1,prize_name=?,redeem_code='',redeem_status='pending',redeemed_by='',redeemed_at=NULL WHERE lottery_id=? AND tg_user_id=?",vec![Self::jv_str(prize),Self::jv_str(lottery_id),Self::jv_i64(*uid)])?;}Ok(())}
+    async fn list_user_winning_entries(&self,bot_id:&str,user_id:i64,limit:i64)->AppResult<Vec<LotteryEntry>> {let rows=d1_all!(self,"SELECT e.*,COALESCE(c.code,'') AS current_redeem_code,c.expires_at AS redeem_code_expires_at FROM lottery_entries e JOIN lotteries l ON l.id=e.lottery_id LEFT JOIN lottery_redeem_codes c ON c.entry_id=e.id AND c.bot_id=l.bot_id AND c.group_id=l.group_id WHERE l.bot_id=? AND e.tg_user_id=? AND e.is_winner=1 ORDER BY e.created_at DESC LIMIT ?",vec![Self::jv_str(bot_id),Self::jv_i64(user_id),Self::jv_i64(limit)],LotteryEntryRow)?;Ok(rows.into_iter().map(Into::into).collect())}
+    async fn get_current_lottery_redeem_code(&self,bot_id:&str,group_id:&str,entry_id:&str,now:i64)->AppResult<Option<(String,i64)>>{#[derive(Deserialize)]struct Row{code:String,expires_at:i64}Ok(d1_first!(self,"SELECT code,expires_at FROM lottery_redeem_codes WHERE bot_id=? AND group_id=? AND entry_id=? AND expires_at>? AND redeemed_at IS NULL",vec![Self::jv_str(bot_id),Self::jv_str(group_id),Self::jv_str(entry_id),Self::jv_i64(now)],Row)?.map(|r|(r.code,r.expires_at)))}
+    async fn issue_lottery_redeem_code(&self,bot_id:&str,group_id:&str,entry_id:&str,code:&str,now:i64,expires_at:i64)->AppResult<bool>{d1_exec!(self,"DELETE FROM lottery_redeem_codes WHERE bot_id=? AND group_id=? AND entry_id=? AND redeemed_at IS NULL AND expires_at<=?",vec![Self::jv_str(bot_id),Self::jv_str(group_id),Self::jv_str(entry_id),Self::jv_i64(now)])?;let r=d1_exec!(self,"INSERT OR IGNORE INTO lottery_redeem_codes(bot_id,group_id,code,entry_id,expires_at,created_at) SELECT l.bot_id,l.group_id,?,?,?,? FROM lottery_entries e JOIN lotteries l ON l.id=e.lottery_id WHERE e.id=? AND e.is_winner=1 AND e.redeem_status='pending' AND l.bot_id=? AND l.group_id=?",vec![Self::jv_str(code),Self::jv_str(entry_id),Self::jv_i64(expires_at),Self::jv_i64(now),Self::jv_str(entry_id),Self::jv_str(bot_id),Self::jv_str(group_id)])?;Ok(r.meta().map_err(d1_err)?.and_then(|m|m.changes).unwrap_or(0)==1)}
+    async fn get_lottery_entry_by_redeem_code(&self,bot_id:&str,group_id:&str,code:&str)->AppResult<Option<LotteryEntry>>{Ok(d1_first!(self,"SELECT e.*,c.code AS current_redeem_code,c.expires_at AS redeem_code_expires_at FROM lottery_redeem_codes c JOIN lottery_entries e ON e.id=c.entry_id JOIN lotteries l ON l.id=e.lottery_id AND l.bot_id=c.bot_id AND l.group_id=c.group_id WHERE c.bot_id=? AND c.group_id=? AND c.code=? LIMIT 1",vec![Self::jv_str(bot_id),Self::jv_str(group_id),Self::jv_str(code)],LotteryEntryRow)?.map(Into::into))}
+    async fn mark_lottery_entry_redeemed(&self,bot_id:&str,group_id:&str,entry_id:&str,code:&str,operator:&str,now:i64)->AppResult<bool>{let r=d1_exec!(self,"UPDATE lottery_entries SET redeem_status='used',redeemed_by=?,redeemed_at=? WHERE id=? AND is_winner=1 AND redeem_status='pending' AND EXISTS(SELECT 1 FROM lotteries l JOIN lottery_redeem_codes c ON c.bot_id=l.bot_id AND c.group_id=l.group_id WHERE l.id=lottery_entries.lottery_id AND l.bot_id=? AND l.group_id=? AND c.entry_id=lottery_entries.id AND c.code=? AND c.expires_at>? AND c.redeemed_at IS NULL)",vec![Self::jv_str(operator),Self::jv_i64(now),Self::jv_str(entry_id),Self::jv_str(bot_id),Self::jv_str(group_id),Self::jv_str(code),Self::jv_i64(now)])?;let changed=r.meta().map_err(d1_err)?.and_then(|m|m.changes).unwrap_or(0)==1;if changed{d1_exec!(self,"UPDATE lottery_redeem_codes SET redeemed_at=? WHERE bot_id=? AND group_id=? AND entry_id=? AND code=? AND redeemed_at IS NULL",vec![Self::jv_i64(now),Self::jv_str(bot_id),Self::jv_str(group_id),Self::jv_str(entry_id),Self::jv_str(code)])?;}Ok(changed)}
+    async fn create_service_feedback_case(&self,c:&ServiceFeedbackCase)->AppResult<()>{d1_exec!(self,"INSERT OR IGNORE INTO service_feedback_cases(id,group_id,bot_id,tg_chat_id,tg_user_id,display_name,source_type,source_id,service_name,service_provider,due_at,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?)",vec![Self::jv_str(&c.id),Self::jv_str(&c.group_id),Self::jv_str(&c.bot_id),Self::jv_i64(c.tg_chat_id),Self::jv_i64(c.tg_user_id),Self::jv_str(&c.display_name),Self::jv_str(&c.source_type),Self::jv_str(&c.source_id),Self::jv_str(&c.service_name),Self::jv_str(&c.service_provider),Self::jv_i64(c.due_at),Self::jv_i64(c.created_at)])?;Ok(())}
+    async fn get_service_feedback_case(&self,id:&str)->AppResult<Option<ServiceFeedbackCase>>{d1_first!(self,"SELECT * FROM service_feedback_cases WHERE id=?",vec![Self::jv_str(id)],ServiceFeedbackCase)}
+    async fn list_service_feedback_cases(&self,bot_id:&str,group_id:&str,user_id:Option<i64>,limit:i64)->AppResult<Vec<ServiceFeedbackCase>>{if let Some(uid)=user_id{d1_all!(self,"SELECT * FROM service_feedback_cases WHERE bot_id=? AND group_id=? AND tg_user_id=? ORDER BY due_at ASC LIMIT ?",vec![Self::jv_str(bot_id),Self::jv_str(group_id),Self::jv_i64(uid),Self::jv_i64(limit)],ServiceFeedbackCase)}else{d1_all!(self,"SELECT * FROM service_feedback_cases WHERE bot_id=? AND group_id=? ORDER BY created_at DESC LIMIT ?",vec![Self::jv_str(bot_id),Self::jv_str(group_id),Self::jv_i64(limit)],ServiceFeedbackCase)}}
+    async fn list_due_service_feedback_cases(&self,now:i64,limit:i64)->AppResult<Vec<ServiceFeedbackCase>>{d1_all!(self,"SELECT * FROM service_feedback_cases WHERE status='pending' AND due_at<=? ORDER BY due_at ASC LIMIT ?",vec![Self::jv_i64(now),Self::jv_i64(limit)],ServiceFeedbackCase)}
+    async fn claim_service_feedback_case(&self,id:&str,bot_id:&str,group_id:&str,now:i64)->AppResult<bool>{let r=d1_exec!(self,"UPDATE service_feedback_cases SET status='processing' WHERE id=? AND bot_id=? AND group_id=? AND status='pending' AND due_at<=?",vec![Self::jv_str(id),Self::jv_str(bot_id),Self::jv_str(group_id),Self::jv_i64(now)])?;Ok(r.meta().map_err(d1_err)?.and_then(|m|m.changes).unwrap_or(0)==1)}
+    async fn mark_service_feedback_penalty_applied(&self,id:&str,bot_id:&str,group_id:&str,at:i64)->AppResult<()>{d1_exec!(self,"UPDATE service_feedback_cases SET penalty_applied_at=? WHERE id=? AND bot_id=? AND group_id=? AND status='processing' AND penalty_applied_at IS NULL",vec![Self::jv_i64(at),Self::jv_str(id),Self::jv_str(bot_id),Self::jv_str(group_id)])?;Ok(())}
+    async fn release_service_feedback_case(&self,id:&str,bot_id:&str,group_id:&str)->AppResult<()>{d1_exec!(self,"UPDATE service_feedback_cases SET status='pending' WHERE id=? AND bot_id=? AND group_id=? AND status='processing'",vec![Self::jv_str(id),Self::jv_str(bot_id),Self::jv_str(group_id)])?;Ok(())}
+    async fn finish_service_feedback_overdue(&self,id:&str,bot_id:&str,group_id:&str,notice:i64,penalty:Option<i64>)->AppResult<()>{d1_exec!(self,"UPDATE service_feedback_cases SET status='overdue',notice_sent_at=?,penalty_applied_at=COALESCE(?,penalty_applied_at) WHERE id=? AND bot_id=? AND group_id=? AND status='processing'",vec![Self::jv_i64(notice),Self::jv_opt_i64(penalty),Self::jv_str(id),Self::jv_str(bot_id),Self::jv_str(group_id)])?;Ok(())}
+    async fn get_service_feedback_session(&self,bot_id:&str,user_id:i64)->AppResult<Option<ServiceFeedbackSession>>{d1_first!(self,"SELECT * FROM service_feedback_sessions WHERE bot_id=? AND tg_user_id=?",vec![Self::jv_str(bot_id),Self::jv_i64(user_id)],ServiceFeedbackSession)}
+    async fn save_service_feedback_session(&self,s:&ServiceFeedbackSession)->AppResult<()>{d1_exec!(self,"INSERT INTO service_feedback_sessions(bot_id,group_id,tg_user_id,case_id,satisfaction_rating,service_quality_rating,staff_quality_rating,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(bot_id,tg_user_id) DO UPDATE SET group_id=excluded.group_id,case_id=excluded.case_id,satisfaction_rating=excluded.satisfaction_rating,service_quality_rating=excluded.service_quality_rating,staff_quality_rating=excluded.staff_quality_rating,updated_at=excluded.updated_at",vec![Self::jv_str(&s.bot_id),Self::jv_str(&s.group_id),Self::jv_i64(s.tg_user_id),Self::jv_str(&s.case_id),Self::jv_opt_i64(s.satisfaction_rating),Self::jv_opt_i64(s.service_quality_rating),Self::jv_opt_i64(s.staff_quality_rating),Self::jv_i64(s.updated_at)])?;Ok(())}
+    async fn submit_service_feedback_report(&self,r:&ServiceFeedbackReport)->AppResult<bool>{let q=d1_exec!(self,"INSERT OR IGNORE INTO service_feedback_reports(id,case_id,group_id,bot_id,tg_user_id,satisfaction_rating,service_quality_rating,staff_quality_rating,report_text,created_at) SELECT ?,c.id,c.group_id,c.bot_id,c.tg_user_id,?,?,?,?,? FROM service_feedback_cases c JOIN service_feedback_sessions s ON s.case_id=c.id AND s.bot_id=c.bot_id AND s.group_id=c.group_id AND s.tg_user_id=c.tg_user_id WHERE c.id=? AND c.tg_user_id=? AND c.bot_id=? AND c.group_id=?",vec![Self::jv_str(&r.id),Self::jv_i64(r.satisfaction_rating),Self::jv_i64(r.service_quality_rating),Self::jv_i64(r.staff_quality_rating),Self::jv_str(&r.report_text),Self::jv_i64(r.created_at),Self::jv_str(&r.case_id),Self::jv_i64(r.tg_user_id),Self::jv_str(&r.bot_id),Self::jv_str(&r.group_id)])?;let changed=q.meta().map_err(d1_err)?.and_then(|m|m.changes).unwrap_or(0)==1;if changed{d1_exec!(self,"UPDATE service_feedback_cases SET status=CASE WHEN due_at<? THEN 'submitted_late' ELSE 'submitted' END WHERE id=? AND tg_user_id=? AND bot_id=? AND group_id=? AND status IN ('pending','processing','overdue')",vec![Self::jv_i64(r.created_at),Self::jv_str(&r.case_id),Self::jv_i64(r.tg_user_id),Self::jv_str(&r.bot_id),Self::jv_str(&r.group_id)])?;d1_exec!(self,"DELETE FROM service_feedback_sessions WHERE bot_id=? AND tg_user_id=?",vec![Self::jv_str(&r.bot_id),Self::jv_i64(r.tg_user_id)])?;}Ok(changed)}
+    async fn list_service_feedback_reports(&self,bot_id:&str,group_id:&str,limit:i64)->AppResult<Vec<ServiceFeedbackReport>>{d1_all!(self,"SELECT * FROM service_feedback_reports WHERE bot_id=? AND group_id=? ORDER BY created_at DESC LIMIT ?",vec![Self::jv_str(bot_id),Self::jv_str(group_id),Self::jv_i64(limit)],ServiceFeedbackReport)}
 
     async fn save_level_sync_job(&self, group_id: &str, after_user_id: i64, run_at: i64, error: Option<&str>) -> AppResult<()> {
         let payload = serde_json::json!({"group_id":group_id,"after_user_id":after_user_id}).to_string();

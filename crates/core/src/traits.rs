@@ -23,6 +23,17 @@ pub trait StorageRepo: Send + Sync {
     // --- Global System Settings (Super Admin) ---
     async fn get_system_settings(&self) -> AppResult<SystemSettings>;
     async fn save_system_settings(&self, settings: &SystemSettings) -> AppResult<()>;
+    async fn get_login_ip_security(&self, ip_address: &str) -> AppResult<Option<LoginIpSecurityState>>;
+    async fn record_login_ip_failure(&self, ip_address: &str, now: i64, window_seconds: i64, max_failures: i64, ban_seconds: i64) -> AppResult<LoginIpSecurityState>;
+    async fn clear_login_ip_failures(&self, ip_address: &str, now: i64) -> AppResult<()>;
+    async fn list_login_ip_security(&self, limit: i64) -> AppResult<Vec<LoginIpSecurityState>>;
+    async fn set_login_ip_block(&self, ip_address: &str, blocked: bool, reason: &str, now: i64) -> AppResult<()>;
+    async fn create_login_captcha(&self, challenge: &LoginCaptchaChallenge) -> AppResult<()>;
+    async fn get_active_login_captcha(&self, ip_address: &str, now: i64) -> AppResult<Option<LoginCaptchaChallenge>>;
+    async fn consume_login_captcha(&self, id: &str, ip_address: &str, answer_hash: &str, now: i64) -> AppResult<bool>;
+    async fn create_telegram_login_ticket(&self, ticket: &TelegramLoginTicket) -> AppResult<()>;
+    async fn get_telegram_login_ticket(&self, token_hash: &str, now: i64) -> AppResult<Option<TelegramLoginTicket>>;
+    async fn consume_telegram_login_ticket(&self, token_hash: &str, now: i64) -> AppResult<Option<TelegramLoginTicket>>;
 
     // --- Users ---
     async fn count_users(&self) -> AppResult<i64>;
@@ -244,10 +255,25 @@ pub trait StorageRepo: Send + Sync {
     async fn set_lottery_join_command(&self, id: &str, command: &str) -> AppResult<bool>;
 
     async fn list_lottery_entries(&self, lottery_id: &str) -> AppResult<Vec<LotteryEntry>>;
-    async fn mark_lottery_winners(&self, lottery_id: &str, winners: &[(i64, String, String)]) -> AppResult<()>;
-    async fn list_user_winning_entries(&self, tg_user_id: i64, limit: i64) -> AppResult<Vec<LotteryEntry>>;
-    async fn get_lottery_entry_by_redeem_code(&self, code: &str) -> AppResult<Option<LotteryEntry>>;
-    async fn mark_lottery_entry_redeemed(&self, entry_id: &str, redeemed_by: &str, redeemed_at: i64) -> AppResult<()>;
+    async fn mark_lottery_winners(&self, lottery_id: &str, winners: &[(i64, String)]) -> AppResult<()>;
+    async fn list_user_winning_entries(&self, bot_id: &str, tg_user_id: i64, limit: i64) -> AppResult<Vec<LotteryEntry>>;
+    async fn get_current_lottery_redeem_code(&self, bot_id: &str, group_id: &str, entry_id: &str, now: i64) -> AppResult<Option<(String, i64)>>;
+    async fn issue_lottery_redeem_code(&self, bot_id: &str, group_id: &str, entry_id: &str, code: &str, now: i64, expires_at: i64) -> AppResult<bool>;
+    async fn get_lottery_entry_by_redeem_code(&self, bot_id: &str, group_id: &str, code: &str) -> AppResult<Option<LotteryEntry>>;
+    async fn mark_lottery_entry_redeemed(&self, bot_id: &str, group_id: &str, entry_id: &str, code: &str, redeemed_by: &str, redeemed_at: i64) -> AppResult<bool>;
+
+    async fn create_service_feedback_case(&self, case: &ServiceFeedbackCase) -> AppResult<()>;
+    async fn get_service_feedback_case(&self, case_id: &str) -> AppResult<Option<ServiceFeedbackCase>>;
+    async fn list_service_feedback_cases(&self, bot_id: &str, group_id: &str, tg_user_id: Option<i64>, limit: i64) -> AppResult<Vec<ServiceFeedbackCase>>;
+    async fn list_due_service_feedback_cases(&self, now: i64, limit: i64) -> AppResult<Vec<ServiceFeedbackCase>>;
+    async fn claim_service_feedback_case(&self, case_id: &str, bot_id: &str, group_id: &str, now: i64) -> AppResult<bool>;
+    async fn mark_service_feedback_penalty_applied(&self, case_id: &str, bot_id: &str, group_id: &str, applied_at: i64) -> AppResult<()>;
+    async fn release_service_feedback_case(&self, case_id: &str, bot_id: &str, group_id: &str) -> AppResult<()>;
+    async fn finish_service_feedback_overdue(&self, case_id: &str, bot_id: &str, group_id: &str, notice_sent_at: i64, penalty_applied_at: Option<i64>) -> AppResult<()>;
+    async fn get_service_feedback_session(&self, bot_id: &str, tg_user_id: i64) -> AppResult<Option<ServiceFeedbackSession>>;
+    async fn save_service_feedback_session(&self, session: &ServiceFeedbackSession) -> AppResult<()>;
+    async fn submit_service_feedback_report(&self, report: &ServiceFeedbackReport) -> AppResult<bool>;
+    async fn list_service_feedback_reports(&self, bot_id: &str, group_id: &str, limit: i64) -> AppResult<Vec<ServiceFeedbackReport>>;
 
     // --- Scheduled Jobs ---
     async fn due_level_sync_jobs(&self, now: i64) -> AppResult<Vec<ScheduledJob>>;
