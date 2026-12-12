@@ -38,10 +38,6 @@ fn default_max_bots() -> i64 {
     5
 }
 
-fn default_true() -> bool {
-    true
-}
-
 impl Default for SystemSettings {
     fn default() -> Self {
         Self {
